@@ -1,0 +1,12 @@
+CODE_SIGN_STYLE = Automatic
+CURRENT_PROJECT_VERSION = 1
+GENERATE_INFOPLIST_FILE = YES
+INFOPLIST_KEY_NSCameraUsageDescription = 读取外接 USB 摄像头画面，诊断 TB-4117 在 iPad 上的采集情况。
+INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES
+INFOPLIST_KEY_UILaunchScreen_Generation = YES
+INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+MARKETING_VERSION = 0.1.0
+PRODUCT_BUNDLE_IDENTIFIER = com.jiangnangenius.tb4117probe
+PRODUCT_NAME = TB4117Probe
+SUPPORTS_MACCATALYST = NO
+SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO

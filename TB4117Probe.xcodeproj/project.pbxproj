@@ -1,0 +1,143 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+		A10000000000000000000001 /* TB4117ProbeApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000011 /* TB4117ProbeApp.swift */; };
+		A10000000000000000000002 /* ProbeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000012 /* ProbeView.swift */; };
+		A10000000000000000000003 /* ProbeDiagnostics.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000013 /* ProbeDiagnostics.swift */; };
+		A10000000000000000000004 /* CameraCapture.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000014 /* CameraCapture.swift */; };
+
+		A10000000000000000000011 /* TB4117ProbeApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TB4117ProbeApp.swift; sourceTree = "<group>"; };
+		A10000000000000000000012 /* ProbeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProbeView.swift; sourceTree = "<group>"; };
+		A10000000000000000000013 /* ProbeDiagnostics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProbeDiagnostics.swift; sourceTree = "<group>"; };
+		A10000000000000000000014 /* CameraCapture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraCapture.swift; sourceTree = "<group>"; };
+		A10000000000000000000015 /* TB4117Probe.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = TB4117Probe.app; sourceTree = BUILT_PRODUCTS_DIR; };
+
+		A10000000000000000000021 = {
+			isa = PBXGroup;
+			children = (
+				A10000000000000000000022 /* TB4117Probe */,
+				A10000000000000000000023 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		A10000000000000000000022 /* TB4117Probe */ = {
+			isa = PBXGroup;
+			children = (
+				A10000000000000000000011 /* TB4117ProbeApp.swift */,
+				A10000000000000000000012 /* ProbeView.swift */,
+				A10000000000000000000013 /* ProbeDiagnostics.swift */,
+				A10000000000000000000014 /* CameraCapture.swift */,
+				A10000000000000000000016 /* Probe.xcconfig */,
+			);
+			path = TB4117Probe;
+			sourceTree = "<group>";
+		};
+		A10000000000000000000023 /* Products */ = {
+			isa = PBXGroup;
+			children = (A10000000000000000000015 /* TB4117Probe.app */,);
+			name = Products;
+			sourceTree = "<group>";
+		};
+
+		A10000000000000000000031 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000000000000000000001 /* TB4117ProbeApp.swift in Sources */,
+				A10000000000000000000002 /* ProbeView.swift in Sources */,
+				A10000000000000000000003 /* ProbeDiagnostics.swift in Sources */,
+				A10000000000000000000004 /* CameraCapture.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+
+		A10000000000000000000041 /* TB4117Probe */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A10000000000000000000063;
+			buildPhases = (A10000000000000000000031 /* Sources */,);
+			buildRules = ();
+			dependencies = ();
+			name = TB4117Probe;
+			productName = TB4117Probe;
+			productReference = A10000000000000000000015 /* TB4117Probe.app */;
+			productType = "com.apple.product-type.application";
+		};
+
+		A10000000000000000000051 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {LastUpgradeCheck = 2600;};
+			buildConfigurationList = A10000000000000000000062;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = "zh-Hans";
+			hasScannedForEncodings = 0;
+			knownRegions = ("zh-Hans", Base, en,);
+			mainGroup = A10000000000000000000021;
+			productRefGroup = A10000000000000000000023 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (A10000000000000000000041 /* TB4117Probe */,);
+		};
+
+		A10000000000000000000062 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (A10000000000000000000071, A10000000000000000000072,);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A10000000000000000000063 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (A10000000000000000000073, A10000000000000000000074,);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A10000000000000000000071 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 2;
+			};
+			name = Debug;
+		};
+		A10000000000000000000072 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 2;
+			};
+			name = Release;
+		};
+		A10000000000000000000073 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = A10000000000000000000016 /* Probe.xcconfig */;
+			buildSettings = { ENABLE_PREVIEWS = YES; };
+			name = Debug;
+		};
+		A10000000000000000000074 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = A10000000000000000000016 /* Probe.xcconfig */;
+			buildSettings = {};
+			name = Release;
+		};
+		A10000000000000000000016 /* Probe.xcconfig */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.xcconfig;
+			path = Probe.xcconfig;
+			sourceTree = "<group>";
+		};
+	};
+	rootObject = A10000000000000000000051 /* Project object */;
+}

@@ -1,0 +1,14 @@
+.DS_Store
+DerivedData/
+build/
+xcuserdata/
+_private/
+*.apk
+*.ipa
+*.p12
+*.p8
+*.cer
+*.mobileprovision
+*.provisionprofile
+*.so
+*.zip
