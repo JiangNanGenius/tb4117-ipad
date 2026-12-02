@@ -88,7 +88,8 @@ struct ProbeView: View {
 
             if !model.state.cameras.isEmpty {
                 Picker("外接摄像头", selection: Binding(
-                    get: { model.state.selectedCamera?.id }, set: model.selectCamera
+                    get: { model.state.selectedCamera?.id },
+                    set: { model.selectCamera($0) }
                 )) {
                     ForEach(model.state.cameras) { camera in
                         Text(camera.name).tag(Optional(camera.id))
@@ -98,14 +99,16 @@ struct ProbeView: View {
             if !model.state.modes.isEmpty {
                 Group {
                     Picker("输入档位", selection: Binding(
-                        get: { model.state.selectedMode?.id }, set: model.selectMode
+                        get: { model.state.selectedMode?.id },
+                        set: { model.selectMode($0) }
                     )) {
                         ForEach(model.state.modes) { mode in
                             Text(mode.title).tag(Optional(mode.id))
                         }
                     }
                     Picker("目标帧率", selection: Binding(
-                        get: { model.state.selectedRate?.id }, set: model.selectRate
+                        get: { model.state.selectedRate?.id },
+                        set: { model.selectRate($0) }
                     )) {
                         Text("系统默认").tag(String?.none)
                         ForEach(model.state.selectedMode?.rates ?? []) { rate in
