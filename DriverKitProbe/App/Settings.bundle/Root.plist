@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>PreferenceSpecifiers</key>
+    <array>
+        <dict>
+            <key>Type</key>
+            <string>PSGroupSpecifier</string>
+            <key>Title</key>
+            <string>TB-4117 热像</string>
+            <key>FooterText</key>
+            <string>在本页启用系统列出的驱动，再拔插 USB 模组并返回 App 开始预览。</string>
+        </dict>
+        <dict>
+            <key>Type</key>
+            <string>PSTitleValueSpecifier</string>
+            <key>Title</key>
+            <string>USB 模组</string>
+            <key>Key</key>
+            <string>TB4117DeviceModel</string>
+            <key>DefaultValue</key>
+            <string>TB-4117</string>
+        </dict>
+    </array>
+</dict>
+</plist>

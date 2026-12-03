@@ -31,6 +31,6 @@ GitHub Actions 同时验证驱动扩展被嵌入 iPad App。
 | 宿主 | `com.jiangnangenius.tb4117usbprobe` | DriverKit Communicates with Drivers，iOS App Development |
 | 驱动 | `com.jiangnangenius.tb4117usbprobe.driver` | DriverKit (development)，DriverKit USB Transport (development)，DriverKit App Development |
 
-工程接受 `DEVELOPMENT_TEAM`、`CODE_SIGN_IDENTITY`、`TB4117_HOST_PROFILE` 和 `TB4117_DRIVER_PROFILE`。后两个值分别为宿主和驱动描述文件的 UUID 或名称。签好的 App 安装后，在「设置 → 通用 → 驱动程序」启用 TB4117 USB Probe，重新插拔模组，再在 App 点「开始预览」。如果没有画面，复制诊断可定位到匹配、打开接口、UVC 协商、接收载荷或 JPEG 解码。
+工程接受 `DEVELOPMENT_TEAM`、`CODE_SIGN_IDENTITY`、`TB4117_HOST_PROFILE` 和 `TB4117_DRIVER_PROFILE`。后两个值分别为宿主和驱动描述文件的 UUID 或名称。签好的 App 安装后，点 App 内的「打开驱动设置」，进入系统列出的「驱动程序」并启用 TB4117 USB Probe。重新插拔模组，再在 App 点「开始预览」。如果没有画面，复制诊断可定位到匹配、打开接口、UVC 协商、接收载荷或 JPEG 解码。
 
 [Apple iPadOS DriverKit 指南](https://developer.apple.com/documentation/driverkit/creating-drivers-for-ipados) · [Apple DriverKit 开发描述文件](https://developer.apple.com/help/account/provisioning-profiles/create-a-driverkit-development-provisioning-profile/) · [同型号的 USB 协议参考](https://github.com/vilicvane/hik-tb4117/blob/master/docs/hcusb-uvc-protocol.md)

@@ -12,6 +12,7 @@ struct TB4117USBProbeApp: App {
 
 private struct USBPreviewView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openURL) private var openURL
     @State private var requested = false
     @State private var frame: CGImage?
     @State private var liveJPEG: Data?
@@ -63,12 +64,10 @@ private struct USBPreviewView: View {
                             }
                         }
                         .buttonStyle(.borderedProminent)
-                        if !report.isEmpty {
-                            Button("复制诊断", systemImage: "doc.on.doc") {
-                                UIPasteboard.general.string = report
-                            }
-                            .buttonStyle(.bordered)
+                        Button("复制诊断", systemImage: "doc.on.doc") {
+                            UIPasteboard.general.string = report.isEmpty ? USBPreview.installationReport() : report
                         }
+                        .buttonStyle(.bordered)
                     }
 
                     if frame != nil {
@@ -107,8 +106,14 @@ private struct USBPreviewView: View {
                         }
                     }
 
-                    if !requested && report.isEmpty {
-                        Text("在「设置 → 通用 → 驱动程序」启用 TB4117 USB Probe，再重新插入模组。")
+                    if frame == nil {
+                        Button("打开驱动设置", systemImage: "gearshape") {
+                            if let settings = URL(string: UIApplication.openSettingsURLString) {
+                                openURL(settings)
+                            }
+                        }
+                        Text("在 App 的系统设置里打开「驱动程序」，启用 TB4117 后重新插入模组。")
+                            .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
                     if !report.isEmpty {
@@ -333,8 +338,40 @@ private enum USBPreview {
         return CGImageSourceCreateImageAtIndex(source, 0, options)
     }
 
+    static func installationReport() -> String {
+        let bundle = Bundle.main
+        let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
+        let build = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "—"
+        let driverID = (bundle.bundleIdentifier ?? "com.jiangnangenius.tb4117usbprobe") + ".driver"
+        let driverFolder = bundle.bundleURL
+            .appendingPathComponent("SystemExtensions", isDirectory: true)
+            .appendingPathComponent(driverID + ".dext", isDirectory: true)
+        let manifestURL = driverFolder.appendingPathComponent("Info.plist")
+        let manifest = try? Data(contentsOf: manifestURL)
+        let details = manifest.flatMap {
+            (try? PropertyListSerialization.propertyList(from: $0, options: [], format: nil)) as? [String: Any]
+        }
+
+        var driverState = "缺少可读取的驱动包"
+        if let details {
+            if details["CFBundleIdentifier"] as? String != driverID {
+                driverState = "驱动包的 Bundle ID 不符"
+            } else if let executable = details["CFBundleExecutable"] as? String,
+                      FileManager.default.isReadableFile(atPath: driverFolder.appendingPathComponent(executable).path) {
+                driverState = "驱动包和可执行文件均可读取"
+            } else {
+                driverState = "驱动包存在，可执行文件不可读"
+            }
+        }
+        return [
+            "TB4117 USB Probe \(version) (\(build))",
+            ProcessInfo.processInfo.operatingSystemVersionString,
+            driverState
+        ].joined(separator: "\n")
+    }
+
     private static func describe(_ info: TB4117StreamInfo) -> String {
-        var lines = ["USB 2BDF:0101 · 视频接口 1"]
+        var lines = [installationReport(), "USB 2BDF:0101 · 视频接口 1"]
         if info.hostStage != UInt32(TB4117HostComplete) {
             let stages = ["未找到已注册的驱动服务", "打开 UserClient", "读取驱动状态"]
             let stage = Int(info.hostStage)
