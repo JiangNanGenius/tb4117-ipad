@@ -1,6 +1,6 @@
 # TB4117 USB Probe
 
-这是 M 系列 iPad 的 TB-4117 直接 USB 预览。驱动按 USB 厂商 ID、产品 ID、配置和接口号匹配 `2BDF:0101` 的 VideoStreaming 接口 1，使用 UVC PROBE/COMMIT 启动批量端点，再把原始 USB 载荷交给 App。App 去除 UVC 载荷头、重组 JPEG 并实时解码。该路径基于同型号模组通过 UVC 发送 JPEG 的实测。[实测源码](https://github.com/vilicvane/hik-tb4117/blob/master/src/lib.rs)
+这是 M 系列 iPad 的 TB-4117 直接 USB 预览。驱动按 USB 厂商 ID、产品 ID、配置 1 和接口号匹配 `2BDF:0101` 的 VideoStreaming 接口 1。若接口驱动未启动或无法打开，App 会尝试设备级匹配，由驱动从当前 USB 配置查找视频接口。驱动使用 UVC PROBE/COMMIT 启动批量端点，再把原始 USB 载荷交给 App。App 去除 UVC 载荷头、重组 JPEG 并实时解码。该路径基于同型号模组通过 UVC 发送 JPEG 的实测。[实测源码](https://github.com/vilicvane/hik-tb4117/blob/master/src/lib.rs)
 
 驱动优先尝试描述符中明示的 240×320 / 30 fps YUY2 或 MJPEG 档，协商失败时再试同型号实测的 UVC 格式和帧索引 2/2。App 的诊断会记录驱动是否匹配、协商结果、收到的 USB 载荷和 JPEG 解码数量。需要在目标 iPad 上验证系统是否允许打开视频接口，以及这块模组是否送出可用 JPEG。
 

@@ -380,34 +380,58 @@ private enum USBPreview {
     }
 
     private static func describe(_ info: TB4117StreamInfo) -> String {
+        let hostStages = ["未找到已注册的驱动服务", "打开 UserClient", "读取驱动状态", "已打开驱动服务"]
+        let usbStages = ["未知", "打开 USB 接口", "查找视频端点", "设置 UVC PROBE",
+                         "读取 UVC PROBE", "提交 UVC COMMIT", "分配接收缓冲区",
+                         "视频端点已就绪", "从 USB 设备查找视频接口"]
+        let route = info.route == UInt32(TB4117RouteDevice) ? "USB 设备" : "视频接口"
         var lines = [installationReport(), "USB 2BDF:0101 · 视频接口 1"]
+
         if info.hostStage != UInt32(TB4117HostComplete) {
-            let stages = ["未找到已注册的驱动服务", "打开 UserClient", "读取驱动状态"]
             let stage = Int(info.hostStage)
-            lines.append(stages.indices.contains(stage) ? stages[stage] : "宿主状态未知")
+            lines.append(hostStages.indices.contains(stage) ? hostStages[stage] : "宿主状态未知")
             lines.append(String(format: "IOKit 0x%08X", info.hostStatus))
-            if info.hostStage == UInt32(TB4117HostMatch) {
-                let registry = TB4117CheckUSBRegistry()
-                if registry.status != 0 {
-                    lines.append(String(format: "USB 设备查询失败 · 0x%08X", registry.status))
-                } else if registry.found == 1 {
-                    lines.append("系统 USB 注册表看到了 TB-4117")
-                } else {
-                    lines.append("App 可访问的 USB 注册表未列出 TB-4117")
-                }
+        } else {
+            let stage = Int(info.usbStage)
+            lines.append("\(route)驱动 · \(usbStages.indices.contains(stage) ? usbStages[stage] : "状态未知")")
+            lines.append(String(format: "USB 0x%08X · 配置 %u · 端点 0x%02X",
+                                info.usbStatus, info.configuration, info.endpoint))
+            if info.format != 0 {
+                lines.append("UVC 格式/帧 \(info.format)/\(info.frame) · 间隔 \(info.interval) × 100 ns")
+                lines.append("设备报告最大载荷 \(info.maxPayload) 字节")
             }
-            return lines.joined(separator: "\n")
         }
 
-        let stages = ["未知", "打开 USB 接口", "查找视频端点", "设置 UVC PROBE",
-                      "读取 UVC PROBE", "提交 UVC COMMIT", "分配接收缓冲区", "视频端点已就绪"]
-        let stage = Int(info.usbStage)
-        lines.append(stages.indices.contains(stage) ? stages[stage] : "驱动状态未知")
-        lines.append(String(format: "USB 0x%08X · 配置 %u · 端点 0x%02X",
-                            info.usbStatus, info.configuration, info.endpoint))
-        if info.format != 0 {
-            lines.append("UVC 格式/帧 \(info.format)/\(info.frame) · 间隔 \(info.interval) × 100 ns")
-            lines.append("设备报告最大载荷 \(info.maxPayload) 字节")
+        if info.interfaceRouteStatus != 0 || info.deviceRouteStatus != 0 {
+            lines.append(String(format: "接口驱动 0x%08X · 设备级驱动 0x%08X",
+                                info.interfaceRouteStatus, info.deviceRouteStatus))
+            let other = Int(info.otherRouteStage)
+            let otherUSB = Int(info.otherUSBStage)
+            if other == Int(TB4117HostComplete), usbStages.indices.contains(otherUSB) {
+                lines.append("另一驱动停在：\(usbStages[otherUSB])")
+            } else if hostStages.indices.contains(other) {
+                lines.append("另一驱动：\(hostStages[other])")
+            }
+
+            var registry = TB4117CheckUSBRegistry()
+            if registry.status != 0 {
+                lines.append(String(format: "USB 设备查询失败 · 0x%08X", registry.status))
+            } else if registry.found == 1 {
+                lines.append("系统 USB 注册表看到了 TB-4117 · 配置 \(registry.configuration)")
+                if registry.interfaceQueryStatus == 0 {
+                    lines.append("可读取 USB 接口 \(registry.interfaces) 个 · 接口 1 \(registry.videoInterface == 1 ? "可见" : "未列出")")
+                    let client = withUnsafeBytes(of: &registry.videoInterfaceClient) {
+                        String(decoding: $0.prefix(while: { $0 != 0 }), as: UTF8.self)
+                    }
+                    if !client.isEmpty {
+                        lines.append("接口 1 已发布的子服务类型 \(client)")
+                    }
+                } else {
+                    lines.append(String(format: "USB 接口查询失败 · 0x%08X", registry.interfaceQueryStatus))
+                }
+            } else {
+                lines.append("App 可访问的 USB 注册表未列出 TB-4117")
+            }
         }
         return lines.joined(separator: "\n")
     }

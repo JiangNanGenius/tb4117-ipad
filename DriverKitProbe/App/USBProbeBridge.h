@@ -23,11 +23,21 @@ typedef struct {
     uint32_t interval;
     uint32_t maxPayload;
     uint32_t configuration;
+    uint32_t route;
+    uint32_t interfaceRouteStatus;
+    uint32_t deviceRouteStatus;
+    uint32_t otherRouteStage;
+    uint32_t otherUSBStage;
 } TB4117StreamInfo;
 
 typedef struct {
     uint32_t status;
     uint32_t found;
+    uint32_t configuration;
+    uint32_t interfaces;
+    uint32_t interfaceQueryStatus;
+    uint32_t videoInterface;
+    char videoInterfaceClient[128];
 } TB4117USBRegistryInfo;
 
 typedef struct {

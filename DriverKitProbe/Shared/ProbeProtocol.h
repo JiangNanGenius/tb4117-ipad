@@ -3,6 +3,8 @@
 
 #define TB4117_DRIVER_NAME "com.jiangnangenius.tb4117usbprobe.driver"
 #define TB4117_SERVICE_PROPERTY "TB4117ServiceIdentifier"
+#define TB4117_ROUTE_PROPERTY "TB4117USBRoute"
+#define TB4117_DEVICE_SERVICE_NAME TB4117_DRIVER_NAME ".device"
 
 enum {
     TB4117ReadStreamInfo = 0,
@@ -35,6 +37,7 @@ enum {
     TB4117InfoInterval,
     TB4117InfoMaxPayload,
     TB4117InfoConfiguration,
+    TB4117InfoRoute,
     TB4117InfoCount
 };
 
@@ -45,7 +48,14 @@ enum {
     TB4117StageProbeGet,
     TB4117StageCommit,
     TB4117StageAllocate,
-    TB4117StageStreaming
+    TB4117StageStreaming,
+    TB4117StageFindInterface
+};
+
+
+enum {
+    TB4117RouteInterface = 1,
+    TB4117RouteDevice = 2
 };
 
 #endif

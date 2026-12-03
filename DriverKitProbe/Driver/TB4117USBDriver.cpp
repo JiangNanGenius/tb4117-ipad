@@ -5,6 +5,7 @@
 
 #include <DriverKit/IOBufferMemoryDescriptor.h>
 #include <DriverKit/IOLib.h>
+#include <USBDriverKit/IOUSBHostDevice.h>
 #include <USBDriverKit/IOUSBHostInterface.h>
 #include <USBDriverKit/IOUSBHostPipe.h>
 #include <USBDriverKit/USBDriverKit.h>
@@ -13,11 +14,14 @@
 
 struct TB4117USBDriver_IVars {
     IOUSBHostInterface* interface;
+    IOUSBHostDevice* device;
     IOUSBHostPipe* pipe;
     IOBufferMemoryDescriptor* buffer;
     IOAddressSegment range;
     uint64_t info[TB4117InfoCount];
     bool opened;
+    bool preparing;
+    bool streamReady;
     bool stopping;
     bool reading;
     bool controlling;
@@ -158,6 +162,95 @@ kern_return_t prepareStream(TB4117USBDriver_IVars* state) {
     }
     if (status == kIOReturnSuccess) {
         info[TB4117InfoStage] = TB4117StageStreaming;
+    }
+    return status;
+}
+
+// The device-level service runs alongside the USB composite driver. Use the
+// configuration already selected by the system and open only the video interface.
+kern_return_t findVideoInterface(IOUSBHostDevice* device, IOService* client,
+                                 IOUSBHostInterface** found, uint64_t* info) {
+    uintptr_t iterator = 0;
+    bool openedDevice = false;
+    auto status = device->CreateInterfaceIterator(&iterator);
+    if (status == kIOReturnNotOpen) {
+        status = device->Open(client, 0, 0);
+        if (status == kIOReturnSuccess) {
+            openedDevice = true;
+            status = device->CreateInterfaceIterator(&iterator);
+        }
+    }
+
+    if (status == kIOReturnSuccess) {
+        status = kIOReturnNotFound;
+        for (unsigned index = 0; index < 32; ++index) {
+            IOUSBHostInterface* candidate = nullptr;
+            const auto next = device->CopyInterface(iterator, &candidate);
+            if (next != kIOReturnSuccess) {
+                status = next;
+                OSSafeReleaseNULL(candidate);
+                break;
+            }
+            if (candidate == nullptr) {
+                break;
+            }
+
+            const auto* configuration = candidate->CopyConfigurationDescriptor();
+            const auto* descriptor = configuration ? candidate->GetInterfaceDescriptor(configuration) : nullptr;
+            const bool video = descriptor && descriptor->bInterfaceNumber == uvc::VideoStreamingInterface &&
+                               descriptor->bInterfaceClass == 14 && descriptor->bInterfaceSubClass == 2;
+            if (configuration) {
+                info[TB4117InfoConfiguration] = configuration->bConfigurationValue;
+                IOUSBHostFreeDescriptor(configuration);
+            }
+            if (video) {
+                *found = candidate;
+                status = kIOReturnSuccess;
+                break;
+            }
+            candidate->release();
+        }
+        device->DestroyInterfaceIterator(iterator);
+    }
+    if (openedDevice) {
+        device->Close(client, 0);
+    }
+    return status;
+}
+
+void closeVideoInterface(TB4117USBDriver_IVars* state, IOService* client) {
+    if (__atomic_exchange_n(&state->opened, false, __ATOMIC_ACQ_REL)) {
+        state->interface->Close(client, 0);
+    }
+}
+
+kern_return_t openVideoStream(TB4117USBDriver_IVars* state, IOService* client) {
+    if (__atomic_load_n(&state->stopping, __ATOMIC_ACQUIRE)) {
+        return kIOReturnNoDevice;
+    }
+    if (state->interface == nullptr) {
+        state->info[TB4117InfoStage] = TB4117StageFindInterface;
+        const auto status = findVideoInterface(state->device, client, &state->interface, state->info);
+        if (status != kIOReturnSuccess) {
+            return status;
+        }
+    }
+
+    state->info[TB4117InfoStage] = TB4117StageOpen;
+    auto status = state->interface->Open(client, 0, nullptr);
+    if (status != kIOReturnSuccess) {
+        return status;
+    }
+    __atomic_store_n(&state->opened, true, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&state->stopping, __ATOMIC_ACQUIRE)) {
+        closeVideoInterface(state, client);
+        return kIOReturnNoDevice;
+    }
+    status = prepareStream(state);
+    if (status != kIOReturnSuccess) {
+        closeVideoInterface(state, client);
+        OSSafeReleaseNULL(state->buffer);
+        OSSafeReleaseNULL(state->pipe);
     }
     return status;
 }
@@ -307,6 +400,7 @@ void TB4117USBDriver::free() {
         OSSafeReleaseNULL(ivars->buffer);
         OSSafeReleaseNULL(ivars->pipe);
         OSSafeReleaseNULL(ivars->interface);
+        OSSafeReleaseNULL(ivars->device);
         IOSafeDeleteNULL(ivars, TB4117USBDriver_IVars, 1);
     }
     super::free();
@@ -319,39 +413,34 @@ kern_return_t TB4117USBDriver::Start_Impl(IOService* provider) {
     }
 
     auto* interface = OSDynamicCast(IOUSBHostInterface, provider);
-    auto& info = ivars->info;
-    os_log(OS_LOG_DEFAULT, "TB4117: video interface matched");
-    info[TB4117InfoStage] = TB4117StageOpen;
-    auto status = interface ? interface->Open(this, 0, nullptr) : kIOReturnUnsupported;
-    if (status == kIOReturnSuccess) {
+    const char* name = nullptr;
+    if (interface != nullptr) {
         interface->retain();
         ivars->interface = interface;
-        ivars->opened = true;
-        status = prepareStream(ivars);
-        if (status != kIOReturnSuccess) {
-            interface->Close(this, 0);
-            ivars->opened = false;
-        }
+        ivars->info[TB4117InfoRoute] = TB4117RouteInterface;
+        name = TB4117_DRIVER_NAME;
+    } else if (auto* device = OSDynamicCast(IOUSBHostDevice, provider)) {
+        device->retain();
+        ivars->device = device;
+        ivars->info[TB4117InfoRoute] = TB4117RouteDevice;
+        name = TB4117_DEVICE_SERVICE_NAME;
+    } else {
+        return kIOReturnUnsupported;
     }
-    info[TB4117InfoStatus] = static_cast<uint32_t>(status);
-    const auto named = SetName(TB4117_DRIVER_NAME);
+
+    // Publish before USB I/O so callers can distinguish matching from opening
+    // the interface and negotiating video.
+    const auto named = SetName(name);
     const auto published = RegisterService();
-    os_log(OS_LOG_DEFAULT, "TB4117: USB stage %u, error 0x%08x, name 0x%08x, register 0x%08x",
-           static_cast<unsigned>(info[TB4117InfoStage]), static_cast<unsigned>(status),
+    os_log(OS_LOG_DEFAULT, "TB4117: route %u, name 0x%08x, register 0x%08x",
+           static_cast<unsigned>(ivars->info[TB4117InfoRoute]),
            static_cast<unsigned>(named), static_cast<unsigned>(published));
-    if (published != kIOReturnSuccess && ivars->opened) {
-        interface->Close(this, 0);
-        ivars->opened = false;
-    }
     return published;
 }
 
 kern_return_t TB4117USBDriver::Stop_Impl(IOService* provider) {
     __atomic_store_n(&ivars->stopping, true, __ATOMIC_RELEASE);
-    if (ivars->opened) {
-        ivars->interface->Close(this, 0);
-        ivars->opened = false;
-    }
+    closeVideoInterface(ivars, this);
     return Stop(provider, SUPERDISPATCH);
 }
 
@@ -375,8 +464,23 @@ kern_return_t TB4117USBDriver::NewUserClient_Impl(uint32_t type, IOUserClient** 
 }
 
 void TB4117USBDriver::CopyStreamInfo(uint64_t* output) {
-    // The info is immutable after RegisterService.
+    if (__atomic_exchange_n(&ivars->preparing, true, __ATOMIC_ACQUIRE)) {
+        memset(output, 0, sizeof(ivars->info));
+        output[TB4117InfoRoute] = ivars->info[TB4117InfoRoute];
+        output[TB4117InfoStatus] = static_cast<uint32_t>(kIOReturnBusy);
+        return;
+    }
+
+    if (!__atomic_load_n(&ivars->streamReady, __ATOMIC_ACQUIRE)) {
+        const auto status = openVideoStream(ivars, this);
+        ivars->info[TB4117InfoStatus] = static_cast<uint32_t>(status);
+        __atomic_store_n(&ivars->streamReady, status == kIOReturnSuccess, __ATOMIC_RELEASE);
+        os_log(OS_LOG_DEFAULT, "TB4117: route %u, USB stage %u, error 0x%08x",
+               static_cast<unsigned>(ivars->info[TB4117InfoRoute]),
+               static_cast<unsigned>(ivars->info[TB4117InfoStage]), static_cast<unsigned>(status));
+    }
     memcpy(output, ivars->info, sizeof(ivars->info));
+    __atomic_store_n(&ivars->preparing, false, __ATOMIC_RELEASE);
 }
 
 kern_return_t TB4117USBDriver::ReadPayload(void* output, uint32_t* length) {
@@ -384,7 +488,7 @@ kern_return_t TB4117USBDriver::ReadPayload(void* output, uint32_t* length) {
     if (__atomic_load_n(&ivars->stopping, __ATOMIC_ACQUIRE)) {
         return kIOReturnNoDevice;
     }
-    if (ivars->info[TB4117InfoStage] != TB4117StageStreaming) {
+    if (!__atomic_load_n(&ivars->streamReady, __ATOMIC_ACQUIRE)) {
         return kIOReturnNotReady;
     }
     if (__atomic_exchange_n(&ivars->reading, true, __ATOMIC_ACQUIRE)) {
@@ -408,7 +512,7 @@ kern_return_t TB4117USBDriver::CameraSetting(uint64_t setting, uint64_t request,
     if (setting > TB4117CalibrateBackground) {
         return kIOReturnBadArgument;
     }
-    if (ivars->info[TB4117InfoStage] != TB4117StageStreaming) {
+    if (!__atomic_load_n(&ivars->streamReady, __ATOMIC_ACQUIRE)) {
         return kIOReturnNotReady;
     }
     ControlAccess access(ivars);
@@ -450,7 +554,7 @@ kern_return_t TB4117USBDriver::CameraSetting(uint64_t setting, uint64_t request,
 
 kern_return_t TB4117USBDriver::CaptureThermal(uint8_t* output, uint32_t* length) {
     *length = 0;
-    if (ivars->info[TB4117InfoStage] != TB4117StageStreaming) {
+    if (!__atomic_load_n(&ivars->streamReady, __ATOMIC_ACQUIRE)) {
         return kIOReturnNotReady;
     }
     ControlAccess access(ivars);
