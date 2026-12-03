@@ -1,5 +1,6 @@
 #include "USBProbeBridge.h"
 
+#include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
 
