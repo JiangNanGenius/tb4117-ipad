@@ -140,7 +140,9 @@ struct ThermalWorkspace: View {
             brandMark
             Text("TB‑4117").font(.system(.headline, design: .monospaced).weight(.semibold))
             Spacer()
-            ConnectionPill(phase: session.phase)
+            if page == .controls || page == .measurement {
+                ConnectionPill(phase: session.phase)
+            }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
