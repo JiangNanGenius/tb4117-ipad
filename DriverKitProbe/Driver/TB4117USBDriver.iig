@@ -13,6 +13,8 @@ public:
 
     void CopyStreamInfo(uint64_t* output) LOCALONLY;
     kern_return_t ReadPayload(void* output, uint32_t* length) LOCALONLY;
+    kern_return_t CameraSetting(uint64_t setting, uint64_t request, uint64_t* value) LOCALONLY;
+    kern_return_t CaptureThermal(uint8_t* output, uint32_t* length) LOCALONLY;
 };
 
 #endif

@@ -30,7 +30,15 @@ typedef struct {
     uint32_t retry;
 } TB4117PayloadResult;
 
+typedef struct {
+    uint32_t status;
+    uint32_t value;
+} TB4117SettingResult;
+
 TB4117StreamInfo TB4117Open(uint32_t* connection);
+TB4117SettingResult TB4117ReadSetting(uint32_t connection, uint32_t setting);
+TB4117SettingResult TB4117WriteSetting(uint32_t connection, uint32_t setting, uint32_t value);
+TB4117PayloadResult TB4117ReadThermal(uint32_t connection, void* bytes, size_t capacity);
 TB4117PayloadResult TB4117ReadPayload(uint32_t connection, void* bytes, size_t capacity);
 void TB4117Close(uint32_t connection);
 

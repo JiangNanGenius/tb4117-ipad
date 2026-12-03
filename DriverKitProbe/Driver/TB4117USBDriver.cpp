@@ -19,6 +19,8 @@ struct TB4117USBDriver_IVars {
     bool opened;
     bool stopping;
     bool reading;
+    bool controlling;
+    bool thermalReady;
 };
 
 namespace {
@@ -35,7 +37,8 @@ constexpr uint32_t ControlTimeoutMS = 750;
 constexpr uint32_t ReadTimeoutMS = 250;
 
 kern_return_t control(IOUSBHostInterface* interface, uint8_t direction, uint8_t request,
-                      uint16_t selector, uint8_t* bytes, uint16_t length) {
+                      uint16_t selector, uint8_t* bytes, uint16_t length,
+                      uint16_t index = uvc::VideoStreamingInterface) {
     const bool input = direction == ClassInterfaceIn;
     IOBufferMemoryDescriptor* buffer = nullptr;
     auto status = interface->CreateIOBuffer(input ? kIOMemoryDirectionIn : kIOMemoryDirectionOut,
@@ -54,7 +57,7 @@ kern_return_t control(IOUSBHostInterface* interface, uint8_t direction, uint8_t 
             memcpy(mapped, bytes, length);
         }
         uint16_t transferred = 0;
-        status = interface->DeviceRequest(direction, request, selector, uvc::VideoStreamingInterface,
+        status = interface->DeviceRequest(direction, request, selector, index,
                                           length, buffer, &transferred, ControlTimeoutMS);
         if (status == kIOReturnSuccess && transferred != length) {
             status = kIOReturnUnderrun;
@@ -153,6 +156,103 @@ kern_return_t prepareStream(TB4117USBDriver_IVars* state) {
     }
     return status;
 }
+
+constexpr uint16_t ThermalUnitIndex = 0x0a00;
+constexpr uint8_t ImageCommandGroup = 2;
+constexpr uint8_t ThermalCommandGroup = 3;
+constexpr uint16_t ThermalChunkSize = 512;
+constexpr uint8_t ThermalChunkHeader = 5;
+
+struct CameraField {
+    uint8_t command;
+    uint8_t offset;
+    uint8_t wireSize;
+    uint8_t limit;
+};
+
+constexpr CameraField CameraFields[TB4117SettingCount] = {
+    {1, 1, 2, 100}, // Brightness
+    {2, 1, 2, 100}, // Contrast
+    {5, 5, 24, 22}, // Image enhancement / palette
+    {6, 1, 29, 3},  // Video adjustment / flip
+};
+
+kern_return_t xu(TB4117USBDriver_IVars* state, uint8_t direction, uint8_t request,
+                 uint8_t selector, uint8_t* bytes, uint16_t length) {
+    if (__atomic_load_n(&state->stopping, __ATOMIC_ACQUIRE)) {
+        return kIOReturnNoDevice;
+    }
+    return control(state->interface, direction, request, static_cast<uint16_t>(selector) << 8,
+                   bytes, length, ThermalUnitIndex);
+}
+
+kern_return_t xuLength(TB4117USBDriver_IVars* state, uint8_t selector, uint32_t& length) {
+    uint8_t bytes[4]{};
+    const auto status = xu(state, ClassInterfaceIn, GetLength, selector, bytes, sizeof(bytes));
+    if (status == kIOReturnSuccess) {
+        length = uvc::readLE32(bytes);
+    }
+    return status;
+}
+
+kern_return_t initializeThermal(TB4117USBDriver_IVars* state) {
+    if (state->thermalReady) {
+        return kIOReturnSuccess;
+    }
+    uint32_t length = 0;
+    const auto query = xuLength(state, 4, length);
+    if (query != kIOReturnSuccess || length != 4) {
+        return query != kIOReturnSuccess ? query : kIOReturnUnsupported;
+    }
+    uint8_t version[4]{};
+    const auto status = xu(state, ClassInterfaceIn, GetCurrent, 4, version, sizeof(version));
+    if (status != kIOReturnSuccess) {
+        return status;
+    }
+    if (memcmp(version, "2.0", sizeof(version)) != 0) {
+        return kIOReturnUnsupported;
+    }
+    state->thermalReady = true;
+    return kIOReturnSuccess;
+}
+
+kern_return_t selectThermalCommand(TB4117USBDriver_IVars* state, uint8_t group, uint8_t command) {
+    const auto status = initializeThermal(state);
+    if (status != kIOReturnSuccess) {
+        return status;
+    }
+    uint8_t selection[] = {group, command};
+    return xu(state, ClassInterfaceOut, SetCurrent, 5, selection, sizeof(selection));
+}
+
+kern_return_t readCameraField(TB4117USBDriver_IVars* state, CameraField field, uint8_t* bytes) {
+    auto status = selectThermalCommand(state, ImageCommandGroup, field.command);
+    if (status != kIOReturnSuccess) {
+        return status;
+    }
+    uint32_t length = 0;
+    status = xuLength(state, ImageCommandGroup, length);
+    if (status != kIOReturnSuccess || length != field.wireSize) {
+        return status != kIOReturnSuccess ? status : kIOReturnUnsupported;
+    }
+    return xu(state, ClassInterfaceIn, GetCurrent, ImageCommandGroup, bytes, field.wireSize);
+}
+
+class ControlAccess {
+public:
+    explicit ControlAccess(TB4117USBDriver_IVars* state) : state(state),
+        acquired(!__atomic_exchange_n(&state->controlling, true, __ATOMIC_ACQUIRE)) {}
+    ~ControlAccess() {
+        if (acquired) {
+            __atomic_store_n(&state->controlling, false, __ATOMIC_RELEASE);
+        }
+    }
+    explicit operator bool() const { return acquired; }
+
+private:
+    TB4117USBDriver_IVars* state;
+    bool acquired;
+};
 } // namespace
 
 bool TB4117USBDriver::init() {
@@ -258,4 +358,100 @@ kern_return_t TB4117USBDriver::ReadPayload(void* output, uint32_t* length) {
     }
     __atomic_store_n(&ivars->reading, false, __ATOMIC_RELEASE);
     return status;
+}
+
+kern_return_t TB4117USBDriver::CameraSetting(uint64_t setting, uint64_t request, uint64_t* value) {
+    if (setting >= TB4117SettingCount) {
+        return kIOReturnBadArgument;
+    }
+    const auto field = CameraFields[setting];
+    const bool readOnly = request == UINT64_MAX;
+    if (!readOnly && (request > field.limit || (setting == TB4117Palette && request == 0))) {
+        return kIOReturnBadArgument;
+    }
+    if (ivars->info[TB4117InfoStage] != TB4117StageStreaming) {
+        return kIOReturnNotReady;
+    }
+    ControlAccess access(ivars);
+    if (!access) {
+        return kIOReturnBusy;
+    }
+
+    uint8_t bytes[29]{};
+    auto status = readCameraField(ivars, field, bytes);
+    if (status != kIOReturnSuccess) {
+        return status;
+    }
+    if (!readOnly && bytes[field.offset] != request) {
+        // The first byte of a GET is not the channel byte expected by SET.
+        bytes[0] = 1;
+        bytes[field.offset] = static_cast<uint8_t>(request);
+        status = xu(ivars, ClassInterfaceOut, SetCurrent, ImageCommandGroup, bytes, field.wireSize);
+        if (status == kIOReturnSuccess) {
+            status = readCameraField(ivars, field, bytes);
+        }
+    }
+    if (status == kIOReturnSuccess) {
+        *value = bytes[field.offset];
+    }
+    return status;
+}
+
+kern_return_t TB4117USBDriver::CaptureThermal(uint8_t* output, uint32_t* length) {
+    *length = 0;
+    if (ivars->info[TB4117InfoStage] != TB4117StageStreaming) {
+        return kIOReturnNotReady;
+    }
+    ControlAccess access(ivars);
+    if (!access) {
+        return kIOReturnBusy;
+    }
+
+    auto status = selectThermalCommand(ivars, ThermalCommandGroup, 9);
+    if (status != kIOReturnSuccess) {
+        return status;
+    }
+    // Channel 1 is the thermal channel. A nonzero year is sufficient for this request.
+    uint8_t request[13]{1, 0xea, 0x07};
+    status = xu(ivars, ClassInterfaceOut, SetCurrent, ThermalCommandGroup, request, sizeof(request));
+    if (status != kIOReturnSuccess) {
+        return status;
+    }
+    uint32_t headerLength = 0;
+    status = xuLength(ivars, ThermalCommandGroup, headerLength);
+    if (status != kIOReturnSuccess || headerLength != ThermalChunkHeader) {
+        return status != kIOReturnSuccess ? status : kIOReturnUnsupported;
+    }
+    uint8_t chunk[ThermalChunkSize]{};
+    status = xu(ivars, ClassInterfaceIn, GetCurrent, ThermalCommandGroup, chunk, ThermalChunkHeader);
+    if (status != kIOReturnSuccess || chunk[0] != 1) {
+        return status != kIOReturnSuccess ? status : kIOReturnBadMedia;
+    }
+
+    const auto total = uvc::readLE32(chunk + 1);
+    if (total < 27 || total > TB4117ThermalCapacity) {
+        return kIOReturnNoSpace;
+    }
+    uint32_t expectedSequence = 0;
+    for (uint32_t offset = 0; offset < total; ++expectedSequence) {
+        const auto remaining = total - offset;
+        const uint16_t maxBody = ThermalChunkSize - ThermalChunkHeader;
+        const uint16_t body = remaining > maxBody ? maxBody : static_cast<uint16_t>(remaining);
+        status = xu(ivars, ClassInterfaceIn, GetCurrent, ThermalCommandGroup, chunk, body + ThermalChunkHeader);
+        if (status != kIOReturnSuccess) {
+            return status;
+        }
+        const auto sequence = uvc::readLE32(chunk + 1);
+        // Firmware revisions can number the first packet 0 or 1.
+        if (offset == 0 && sequence == 1) {
+            expectedSequence = 1;
+        }
+        if (chunk[0] != 2 || sequence != expectedSequence) {
+            return kIOReturnBadMedia;
+        }
+        memcpy(output + offset, chunk + ThermalChunkHeader, body);
+        offset += body;
+    }
+    *length = total;
+    return kIOReturnSuccess;
 }

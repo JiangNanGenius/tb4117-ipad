@@ -6,7 +6,18 @@
 enum {
     TB4117ReadStreamInfo = 0,
     TB4117ReadVideoPayload = 1,
-    TB4117PayloadCapacity = 65536
+    TB4117CameraSetting = 2,
+    TB4117CaptureThermal = 3,
+    TB4117PayloadCapacity = 65536,
+    TB4117ThermalCapacity = 512 * 1024
+};
+
+enum {
+    TB4117Brightness = 0,
+    TB4117Contrast,
+    TB4117Palette,
+    TB4117Flip,
+    TB4117SettingCount
 };
 
 enum {

@@ -60,6 +60,22 @@ kern_return_t TB4117USBClient::ExternalMethod(uint64_t selector,
             .checkScalarOutputCount = 1,
             .checkStructureOutputSize = TB4117PayloadCapacity,
         },
+        {
+            .function = &TB4117USBClient::HandleCameraSetting,
+            .checkCompletionExists = false,
+            .checkScalarInputCount = 2,
+            .checkStructureInputSize = 0,
+            .checkScalarOutputCount = 1,
+            .checkStructureOutputSize = 0,
+        },
+        {
+            .function = &TB4117USBClient::SendPayload,
+            .checkCompletionExists = false,
+            .checkScalarInputCount = 0,
+            .checkStructureInputSize = 0,
+            .checkScalarOutputCount = 1,
+            .checkStructureOutputSize = TB4117ThermalCapacity,
+        },
     };
     if (arguments == nullptr || selector >= sizeof(methods) / sizeof(methods[0])) {
         return kIOReturnUnsupported;
@@ -77,24 +93,42 @@ kern_return_t TB4117USBClient::SendStreamInfo(OSObject* target, void*,
     return kIOReturnSuccess;
 }
 
+kern_return_t TB4117USBClient::HandleCameraSetting(OSObject* target, void*,
+                                                    IOUserClientMethodArguments* arguments) {
+    auto* client = OSDynamicCast(TB4117USBClient, target);
+    if (client == nullptr || client->ivars->driver == nullptr || arguments->scalarInput == nullptr ||
+        arguments->scalarOutput == nullptr) {
+        return kIOReturnBadArgument;
+    }
+    return client->ivars->driver->CameraSetting(arguments->scalarInput[0], arguments->scalarInput[1],
+                                                arguments->scalarOutput);
+}
+
 kern_return_t TB4117USBClient::SendPayload(OSObject* target, void*,
                                            IOUserClientMethodArguments* arguments) {
     auto* client = OSDynamicCast(TB4117USBClient, target);
     auto* descriptor = arguments->structureOutputDescriptor;
+    const auto capacity = arguments->structureOutputMaximumSize;
     if (client == nullptr || client->ivars->driver == nullptr || descriptor == nullptr ||
-        arguments->structureOutputMaximumSize != TB4117PayloadCapacity || arguments->scalarOutput == nullptr) {
+        (capacity != TB4117PayloadCapacity && capacity != TB4117ThermalCapacity) ||
+        arguments->scalarOutput == nullptr) {
         return kIOReturnBadArgument;
     }
 
     IOMemoryMap* map = nullptr;
-    auto status = descriptor->CreateMapping(0, 0, 0, TB4117PayloadCapacity, 0, &map);
+    auto status = descriptor->CreateMapping(0, 0, 0, capacity, 0, &map);
     if (status != kIOReturnSuccess || map == nullptr) {
         return status != kIOReturnSuccess ? status : kIOReturnNoMemory;
     }
     const auto address = map->GetAddress();
     uint32_t length = 0;
-    status = address && map->GetLength() >= TB4117PayloadCapacity ?
-        client->ivars->driver->ReadPayload(reinterpret_cast<void*>(address), &length) : kIOReturnNoSpace;
+    status = kIOReturnNoSpace;
+    if (address && map->GetLength() >= capacity) {
+        auto* output = reinterpret_cast<uint8_t*>(address);
+        status = capacity == TB4117ThermalCapacity ?
+            client->ivars->driver->CaptureThermal(output, &length) :
+            client->ivars->driver->ReadPayload(output, &length);
+    }
     arguments->scalarOutput[0] = length;
     map->release();
     return status;

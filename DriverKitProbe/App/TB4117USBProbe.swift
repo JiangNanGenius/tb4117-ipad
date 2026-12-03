@@ -14,6 +14,16 @@ private struct USBPreviewView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var requested = false
     @State private var frame: CGImage?
+    @State private var liveJPEG: Data?
+    @State private var snapshot: ThermalSnapshot?
+    @State private var snapshotImage: CGImage?
+    @State private var spot: Float?
+    @State private var capturing = false
+    @State private var captureMessage = ""
+    @State private var zoom = 1
+    @State private var sessionID = UUID()
+    @State private var exportFile: ThermalExport?
+    @State private var exporting = false
     @State private var message = "连接模组后开始预览"
     @State private var report = ""
 
@@ -28,6 +38,7 @@ private struct USBPreviewView: View {
                                 .resizable()
                                 .interpolation(.none)
                                 .scaledToFit()
+                                .scaleEffect(CGFloat(zoom))
                                 .accessibilityLabel("实时热像")
                         } else {
                             Text(message)
@@ -45,6 +56,9 @@ private struct USBPreviewView: View {
                             if requested {
                                 stopPreview()
                             } else {
+                                sessionID = UUID()
+                                liveJPEG = nil
+                                captureMessage = ""
                                 requested = true
                             }
                         }
@@ -54,6 +68,42 @@ private struct USBPreviewView: View {
                                 UIPasteboard.general.string = report
                             }
                             .buttonStyle(.bordered)
+                        }
+                    }
+
+                    if frame != nil {
+                        Picker("预览缩放", selection: $zoom) {
+                            ForEach([1, 2, 4], id: \.self) { Text("\($0)×").tag($0) }
+                        }
+                        .pickerStyle(.segmented)
+
+                        HStack {
+                            if let liveJPEG {
+                                Button("保存预览帧", systemImage: "square.and.arrow.down") {
+                                    save(liveJPEG, type: .jpeg, title: "TB4117-Preview")
+                                }
+                            }
+                            Button("获取测温快照", systemImage: "thermometer.medium") {
+                                captureSnapshot()
+                            }
+                            .disabled(capturing)
+                        }
+                        .buttonStyle(.bordered)
+
+                        ThermalControls(enabled: requested && !capturing)
+                            .id(sessionID)
+                    }
+                    if capturing {
+                        ProgressView("正在从模组读取温度矩阵…")
+                    }
+                    if !captureMessage.isEmpty {
+                        Text(captureMessage).font(.footnote).foregroundStyle(.secondary)
+                    }
+                    if let snapshot, let snapshotImage {
+                        ThermalSnapshotView(snapshot: snapshot, image: snapshotImage, spot: $spot) {
+                            save(snapshot.jpeg, type: .jpeg, title: "TB4117-Thermal")
+                        } saveCSV: {
+                            save(snapshot.csv(), type: .commaSeparatedText, title: "TB4117-Temperatures")
                         }
                     }
 
@@ -80,7 +130,10 @@ private struct USBPreviewView: View {
             message = "正在连接 USB 视频驱动…"
             for await update in USBPreview.updates() {
                 guard !Task.isCancelled else { return }
-                if let image = update.image { frame = image }
+                if let image = update.image {
+                    frame = image
+                    liveJPEG = update.jpeg
+                }
                 if let diagnostic = update.report { report = diagnostic }
                 if let state = update.message { message = state }
                 if update.finished {
@@ -89,8 +142,51 @@ private struct USBPreviewView: View {
                 }
             }
         }
+        .fileExporter(isPresented: $exporting, document: exportFile,
+                      contentType: exportFile?.type ?? .jpeg,
+                      defaultFilename: exportFile?.title ?? "TB4117") { result in
+            if case .failure(let error) = result {
+                captureMessage = "无法导出文件 · \(error.localizedDescription)"
+            }
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background && requested { stopPreview() }
+        }
+    }
+
+    private func save(_ data: Data, type: UTType, title: String) {
+        exportFile = ThermalExport(data: data, type: type, title: title)
+        exporting = true
+    }
+
+    private func captureSnapshot() {
+        capturing = true
+        captureMessage = ""
+        let session = sessionID
+        Task {
+            let (newSnapshot, status) = await Task.detached(priority: .userInitiated) {
+                var connection: UInt32 = 0
+                _ = TB4117Open(&connection)
+                defer { TB4117Close(connection) }
+                var data = Data(count: Int(TB4117ThermalCapacity))
+                let result = data.withUnsafeMutableBytes {
+                    TB4117ReadThermal(connection, $0.baseAddress, $0.count)
+                }
+                guard result.status == 0, result.length > 0 else {
+                    return (nil as ThermalSnapshot?, result.status)
+                }
+                return (ThermalSnapshot(payload: Data(data.prefix(Int(result.length)))), result.status)
+            }.value
+            capturing = false
+            guard session == sessionID else { return }
+            if let newSnapshot, let image = USBPreview.decodeJPEG(newSnapshot.jpeg) {
+                snapshot = newSnapshot
+                snapshotImage = image
+                spot = nil
+            } else {
+                captureMessage = status == 0 ? "模组返回的测温数据无法解析" :
+                    String(format: "读取测温快照失败 · 0x%08X", status)
+            }
         }
     }
 
@@ -104,6 +200,7 @@ private struct USBPreviewView: View {
 private enum USBPreview {
     struct Update: Sendable {
         var image: CGImage?
+        var jpeg: Data?
         var report: String?
         var message: String?
         var finished = false
@@ -158,6 +255,7 @@ private enum USBPreview {
             }
 
             var image: CGImage?
+            var imageJPEG: Data?
             if result.length != 0 {
                 payloads += 1
                 lastReadSize = Int(result.length)
@@ -172,6 +270,7 @@ private enum USBPreview {
                 if let jpeg {
                     image = decodeJPEG(jpeg)
                     if let image {
+                        imageJPEG = jpeg
                         lastDimensions = "\(image.width)×\(image.height)"
                         frames += 1
                         lastFrame = clock.now
@@ -213,14 +312,14 @@ private enum USBPreview {
             }
             if let image {
                 // Include the report so the newest frame can replace any queued update.
-                updates.yield(Update(image: image, report: report))
+                updates.yield(Update(image: image, jpeg: imageJPEG, report: report))
             } else if refreshReport {
                 updates.yield(Update(report: report))
             }
         }
     }
 
-    private static func decodeJPEG(_ data: Data) -> CGImage? {
+    static func decodeJPEG(_ data: Data) -> CGImage? {
         let options = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               CGImageSourceGetType(source) as String? == UTType.jpeg.identifier,

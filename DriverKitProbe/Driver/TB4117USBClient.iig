@@ -15,6 +15,8 @@ public:
 private:
     static kern_return_t SendStreamInfo(OSObject* target, void* reference,
                                         IOUserClientMethodArguments* arguments) LOCALONLY;
+    static kern_return_t HandleCameraSetting(OSObject* target, void* reference,
+                                              IOUserClientMethodArguments* arguments) LOCALONLY;
     static kern_return_t SendPayload(OSObject* target, void* reference,
                                       IOUserClientMethodArguments* arguments) LOCALONLY;
 };

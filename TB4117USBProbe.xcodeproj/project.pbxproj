@@ -4,6 +4,26 @@
 	classes = {};
 	objectVersion = 56;
 	objects = {
+		BD0000000000000000000036 /* ThermalSnapshot */ = {
+			isa = PBXFileReference;
+			path = ThermalSnapshot.swift;
+			lastKnownFileType = sourcecode.swift;
+			sourceTree = "<group>";
+		};
+		BD0000000000000000000037 /* ThermalSnapshotBuild */ = {
+			isa = PBXBuildFile;
+			fileRef = BD0000000000000000000036;
+		};
+		BD0000000000000000000034 /* ThermalControls */ = {
+			isa = PBXFileReference;
+			path = ThermalControls.swift;
+			lastKnownFileType = sourcecode.swift;
+			sourceTree = "<group>";
+		};
+		BD0000000000000000000035 /* ThermalControlsBuild */ = {
+			isa = PBXBuildFile;
+			fileRef = BD0000000000000000000034;
+		};
 		BD0000000000000000000031 /* UVCJPEGAssembler */ = {
 			isa = PBXFileReference;
 			path = UVCJPEGAssembler.swift;
@@ -143,7 +163,7 @@
 		};
 		BD0000000000000000000017 /* AppFiles */ = {
 			isa = PBXGroup;
-			children = (BD0000000000000000000031, BD0000000000000000000001, BD0000000000000000000003, BD0000000000000000000011, BD000000000000000000000D,);
+			children = (BD0000000000000000000031, BD0000000000000000000036, BD0000000000000000000034, BD0000000000000000000001, BD0000000000000000000003, BD0000000000000000000011, BD000000000000000000000D,);
 			sourceTree = "<group>";
 			path = "App";
 		};
@@ -185,7 +205,7 @@
 		BD000000000000000000001E /* AppCompile */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
-			files = (BD0000000000000000000032, BD0000000000000000000002, BD0000000000000000000004,);
+			files = (BD0000000000000000000032, BD0000000000000000000037, BD0000000000000000000035, BD0000000000000000000002, BD0000000000000000000004,);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		BD000000000000000000001F /* DriverCompile */ = {
@@ -270,8 +290,8 @@
 			buildSettings = {
 				CLANG_ENABLE_MODULES = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
-				CURRENT_PROJECT_VERSION = 2;
-				MARKETING_VERSION = 0.2.0;
+				CURRENT_PROJECT_VERSION = 3;
+				MARKETING_VERSION = 0.3.0;
 			};
 			name = Debug;
 		};
@@ -280,8 +300,8 @@
 			buildSettings = {
 				CLANG_ENABLE_MODULES = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
-				CURRENT_PROJECT_VERSION = 2;
-				MARKETING_VERSION = 0.2.0;
+				CURRENT_PROJECT_VERSION = 3;
+				MARKETING_VERSION = 0.3.0;
 			};
 			name = Release;
 		};

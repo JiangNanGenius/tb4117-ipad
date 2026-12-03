@@ -47,14 +47,14 @@ TB4117StreamInfo TB4117Open(uint32_t* connection) {
     return result;
 }
 
-TB4117PayloadResult TB4117ReadPayload(uint32_t connection, void* bytes, size_t capacity) {
-    if (bytes == NULL || capacity != TB4117PayloadCapacity) {
+static TB4117PayloadResult readPayload(uint32_t connection, uint32_t selector, void* bytes, size_t capacity) {
+    if (bytes == NULL) {
         return (TB4117PayloadResult){.status = (uint32_t)kIOReturnBadArgument};
     }
     uint64_t length = 0;
     uint32_t scalarCount = 1;
     size_t outputSize = capacity;
-    kern_return_t status = IOConnectCallMethod(connection, TB4117ReadVideoPayload,
+    kern_return_t status = IOConnectCallMethod(connection, selector,
                                               NULL, 0, NULL, 0, &length, &scalarCount,
                                               bytes, &outputSize);
     if (status == KERN_SUCCESS && (scalarCount != 1 || length > capacity || length > outputSize)) {
@@ -65,6 +65,39 @@ TB4117PayloadResult TB4117ReadPayload(uint32_t connection, void* bytes, size_t c
         .length = status == KERN_SUCCESS ? (uint32_t)length : 0,
         .retry = status == kIOReturnTimeout || status == kIOReturnUnderrun || status == kIOReturnBusy
     };
+}
+
+TB4117PayloadResult TB4117ReadPayload(uint32_t connection, void* bytes, size_t capacity) {
+    if (capacity != TB4117PayloadCapacity) {
+        return (TB4117PayloadResult){.status = (uint32_t)kIOReturnBadArgument};
+    }
+    return readPayload(connection, TB4117ReadVideoPayload, bytes, capacity);
+}
+
+TB4117PayloadResult TB4117ReadThermal(uint32_t connection, void* bytes, size_t capacity) {
+    if (capacity != TB4117ThermalCapacity) {
+        return (TB4117PayloadResult){.status = (uint32_t)kIOReturnBadArgument};
+    }
+    return readPayload(connection, TB4117CaptureThermal, bytes, capacity);
+}
+
+static TB4117SettingResult cameraSetting(uint32_t connection, uint32_t setting, uint64_t request) {
+    const uint64_t input[] = {setting, request};
+    uint64_t output = 0;
+    uint32_t count = 1;
+    kern_return_t status = IOConnectCallScalarMethod(connection, TB4117CameraSetting, input, 2, &output, &count);
+    if (status == KERN_SUCCESS && (count != 1 || output > UINT32_MAX)) {
+        status = kIOReturnUnderrun;
+    }
+    return (TB4117SettingResult){.status = (uint32_t)status, .value = (uint32_t)output};
+}
+
+TB4117SettingResult TB4117ReadSetting(uint32_t connection, uint32_t setting) {
+    return cameraSetting(connection, setting, UINT64_MAX);
+}
+
+TB4117SettingResult TB4117WriteSetting(uint32_t connection, uint32_t setting, uint32_t value) {
+    return cameraSetting(connection, setting, value);
 }
 
 void TB4117Close(uint32_t connection) {
