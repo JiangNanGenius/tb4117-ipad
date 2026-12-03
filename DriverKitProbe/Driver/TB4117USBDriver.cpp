@@ -9,6 +9,7 @@
 #include <USBDriverKit/IOUSBHostPipe.h>
 #include <USBDriverKit/USBDriverKit.h>
 #include <string.h>
+#include <os/log.h>
 
 struct TB4117USBDriver_IVars {
     IOUSBHostInterface* interface;
@@ -105,10 +106,14 @@ kern_return_t prepareStream(TB4117USBDriver_IVars* state) {
     if (const auto* config = interface->CopyConfigurationDescriptor()) {
         const auto* bytes = reinterpret_cast<const uint8_t*>(config);
         descriptors = uvc::parseConfiguration(bytes, uvc::readLE16(bytes + 2));
+        info[TB4117InfoConfiguration] = bytes[5];
         IOUSBHostFreeDescriptor(config);
     }
 
     info[TB4117InfoStage] = TB4117StageFindEndpoint;
+    if (!descriptors.hasVideoStreamingInterface) {
+        return kIOReturnUnsupported;
+    }
     const auto endpoint = descriptors.endpoint ? descriptors.endpoint : uvc::KnownBulkEndpoint;
     info[TB4117InfoEndpoint] = endpoint;
     auto status = interface->CopyPipe(endpoint, &state->pipe);
@@ -164,6 +169,7 @@ constexpr uint16_t ThermalChunkSize = 512;
 constexpr uint8_t ThermalChunkHeader = 5;
 
 struct CameraField {
+    uint8_t group;
     uint8_t command;
     uint8_t offset;
     uint8_t wireSize;
@@ -171,10 +177,13 @@ struct CameraField {
 };
 
 constexpr CameraField CameraFields[TB4117SettingCount] = {
-    {1, 1, 2, 100}, // Brightness
-    {2, 1, 2, 100}, // Contrast
-    {5, 5, 24, 22}, // Image enhancement / palette
-    {6, 1, 29, 3},  // Video adjustment / flip
+    {ImageCommandGroup, 1, 1, 2, 100}, // Brightness
+    {ImageCommandGroup, 2, 1, 2, 100}, // Contrast
+    {ImageCommandGroup, 5, 5, 24, 22}, // Image enhancement / palette
+    {ImageCommandGroup, 6, 1, 29, 3},  // Video adjustment / flip
+    {ThermalCommandGroup, 1, 2, 0, 1}, // Maximum overlay
+    {ThermalCommandGroup, 1, 3, 0, 1}, // Minimum overlay
+    {ThermalCommandGroup, 1, 4, 0, 1}, // Average overlay
 };
 
 kern_return_t xu(TB4117USBDriver_IVars* state, uint8_t direction, uint8_t request,
@@ -225,17 +234,26 @@ kern_return_t selectThermalCommand(TB4117USBDriver_IVars* state, uint8_t group, 
     return xu(state, ClassInterfaceOut, SetCurrent, 5, selection, sizeof(selection));
 }
 
-kern_return_t readCameraField(TB4117USBDriver_IVars* state, CameraField field, uint8_t* bytes) {
-    auto status = selectThermalCommand(state, ImageCommandGroup, field.command);
+kern_return_t readCameraField(TB4117USBDriver_IVars* state, CameraField field,
+                              uint8_t* bytes, uint16_t& wireSize) {
+    auto status = selectThermalCommand(state, field.group, field.command);
     if (status != kIOReturnSuccess) {
         return status;
     }
     uint32_t length = 0;
-    status = xuLength(state, ImageCommandGroup, length);
-    if (status != kIOReturnSuccess || length != field.wireSize) {
-        return status != kIOReturnSuccess ? status : kIOReturnUnsupported;
+    status = xuLength(state, field.group, length);
+    if (status != kIOReturnSuccess) {
+        return status;
     }
-    return xu(state, ClassInterfaceIn, GetCurrent, ImageCommandGroup, bytes, field.wireSize);
+    // ThermalV2 reports either the full 47-byte basic-thermometry block or
+    // the 32-byte layout observed on TB-4117-3/S.
+    const bool knownLayout = field.wireSize != 0 ? length == field.wireSize :
+        (length == 32 || length == 47);
+    if (!knownLayout) {
+        return kIOReturnUnsupported;
+    }
+    wireSize = static_cast<uint16_t>(length);
+    return xu(state, ClassInterfaceIn, GetCurrent, field.group, bytes, wireSize);
 }
 
 kern_return_t calibrate(TB4117USBDriver_IVars* state, bool background) {
@@ -302,6 +320,7 @@ kern_return_t TB4117USBDriver::Start_Impl(IOService* provider) {
 
     auto* interface = OSDynamicCast(IOUSBHostInterface, provider);
     auto& info = ivars->info;
+    os_log(OS_LOG_DEFAULT, "TB4117: video interface matched");
     info[TB4117InfoStage] = TB4117StageOpen;
     auto status = interface ? interface->Open(this, 0, nullptr) : kIOReturnUnsupported;
     if (status == kIOReturnSuccess) {
@@ -315,7 +334,11 @@ kern_return_t TB4117USBDriver::Start_Impl(IOService* provider) {
         }
     }
     info[TB4117InfoStatus] = static_cast<uint32_t>(status);
+    const auto named = SetName(TB4117_DRIVER_NAME);
     const auto published = RegisterService();
+    os_log(OS_LOG_DEFAULT, "TB4117: USB stage %u, error 0x%08x, name 0x%08x, register 0x%08x",
+           static_cast<unsigned>(info[TB4117InfoStage]), static_cast<unsigned>(status),
+           static_cast<unsigned>(named), static_cast<unsigned>(published));
     if (published != kIOReturnSuccess && ivars->opened) {
         interface->Close(this, 0);
         ivars->opened = false;
@@ -404,8 +427,9 @@ kern_return_t TB4117USBDriver::CameraSetting(uint64_t setting, uint64_t request,
     if (!readOnly && (request > field.limit || (setting == TB4117Palette && request == 0))) {
         return kIOReturnBadArgument;
     }
-    uint8_t bytes[29]{};
-    auto status = readCameraField(ivars, field, bytes);
+    uint8_t bytes[47]{};
+    uint16_t wireSize = 0;
+    auto status = readCameraField(ivars, field, bytes, wireSize);
     if (status != kIOReturnSuccess) {
         return status;
     }
@@ -413,9 +437,9 @@ kern_return_t TB4117USBDriver::CameraSetting(uint64_t setting, uint64_t request,
         // The first byte of a GET is not the channel byte expected by SET.
         bytes[0] = 1;
         bytes[field.offset] = static_cast<uint8_t>(request);
-        status = xu(ivars, ClassInterfaceOut, SetCurrent, ImageCommandGroup, bytes, field.wireSize);
+        status = xu(ivars, ClassInterfaceOut, SetCurrent, field.group, bytes, wireSize);
         if (status == kIOReturnSuccess) {
-            status = readCameraField(ivars, field, bytes);
+            status = readCameraField(ivars, field, bytes, wireSize);
         }
     }
     if (status == kIOReturnSuccess) {

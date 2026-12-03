@@ -3,6 +3,60 @@
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
 
+static io_service_t matchMarkedDriver(void) {
+    CFMutableDictionaryRef matching = IOServiceMatching("IOUserService");
+    if (matching == NULL) {
+        return IO_OBJECT_NULL;
+    }
+    const void* keys[] = {CFSTR(TB4117_SERVICE_PROPERTY)};
+    const void* values[] = {CFSTR(TB4117_DRIVER_NAME)};
+    CFDictionaryRef properties = CFDictionaryCreate(kCFAllocatorDefault, keys, values, 1,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    if (properties == NULL) {
+        CFRelease(matching);
+        return IO_OBJECT_NULL;
+    }
+    CFDictionarySetValue(matching, CFSTR("IOPropertyMatch"), properties);
+    CFRelease(properties);
+    return IOServiceGetMatchingService(kIOMainPortDefault, matching);
+}
+
+TB4117USBRegistryInfo TB4117CheckUSBRegistry(void) {
+    TB4117USBRegistryInfo result = {0};
+    CFMutableDictionaryRef matching = IOServiceMatching("IOUSBHostDevice");
+    if (matching == NULL) {
+        result.status = (uint32_t)kIOReturnNoMemory;
+        return result;
+    }
+    int vendor = 0x2bdf;
+    int product = 0x0101;
+    CFNumberRef vendorNumber = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &vendor);
+    CFNumberRef productNumber = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &product);
+    if (vendorNumber == NULL || productNumber == NULL) {
+        if (vendorNumber != NULL) { CFRelease(vendorNumber); }
+        if (productNumber != NULL) { CFRelease(productNumber); }
+        CFRelease(matching);
+        result.status = (uint32_t)kIOReturnNoMemory;
+        return result;
+    }
+    CFDictionarySetValue(matching, CFSTR("idVendor"), vendorNumber);
+    CFDictionarySetValue(matching, CFSTR("idProduct"), productNumber);
+    CFRelease(productNumber);
+    CFRelease(vendorNumber);
+
+    io_iterator_t iterator = IO_OBJECT_NULL;
+    result.status = (uint32_t)IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator);
+    if (result.status == 0 && iterator != IO_OBJECT_NULL) {
+        io_service_t device = IOIteratorNext(iterator);
+        if (device != IO_OBJECT_NULL) {
+            result.found = 1;
+            IOObjectRelease(device);
+        }
+        IOObjectRelease(iterator);
+    }
+    return result;
+}
+
 TB4117StreamInfo TB4117Open(uint32_t* connection) {
     *connection = IO_OBJECT_NULL;
     TB4117StreamInfo result = {.hostStage = TB4117HostMatch};
@@ -12,6 +66,9 @@ TB4117StreamInfo TB4117Open(uint32_t* connection) {
         return result;
     }
     io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, matching);
+    if (service == IO_OBJECT_NULL) {
+        service = matchMarkedDriver();
+    }
     if (service == IO_OBJECT_NULL) {
         result.hostStatus = (uint32_t)kIOReturnNoDevice;
         return result;
@@ -44,6 +101,7 @@ TB4117StreamInfo TB4117Open(uint32_t* connection) {
     result.frame = (uint32_t)values[TB4117InfoFrame];
     result.interval = (uint32_t)values[TB4117InfoInterval];
     result.maxPayload = (uint32_t)values[TB4117InfoMaxPayload];
+    result.configuration = (uint32_t)values[TB4117InfoConfiguration];
     return result;
 }
 

@@ -1,13 +1,13 @@
 # TB4117 USB Probe
 
-这是 M 系列 iPad 的 TB-4117 直接 USB 预览。驱动匹配 `2BDF:0101` 的 VideoStreaming 接口 1，使用 UVC PROBE/COMMIT 启动批量端点，再把原始 USB 载荷交给 App。App 去除 UVC 载荷头、重组 JPEG 并实时解码。该路径基于同型号模组通过 UVC 发送 JPEG 的实测。[实测源码](https://github.com/vilicvane/hik-tb4117/blob/master/src/lib.rs)
+这是 M 系列 iPad 的 TB-4117 直接 USB 预览。驱动按 USB 厂商 ID、产品 ID、配置和接口号匹配 `2BDF:0101` 的 VideoStreaming 接口 1，使用 UVC PROBE/COMMIT 启动批量端点，再把原始 USB 载荷交给 App。App 去除 UVC 载荷头、重组 JPEG 并实时解码。该路径基于同型号模组通过 UVC 发送 JPEG 的实测。[实测源码](https://github.com/vilicvane/hik-tb4117/blob/master/src/lib.rs)
 
 驱动优先尝试描述符中明示的 240×320 / 30 fps YUY2 或 MJPEG 档，协商失败时再试同型号实测的 UVC 格式和帧索引 2/2。App 的诊断会记录驱动是否匹配、协商结果、收到的 USB 载荷和 JPEG 解码数量。需要在目标 iPad 上验证系统是否允许打开视频接口，以及这块模组是否送出可用 JPEG。
 
 ## 热像功能
 
 - 在实时画面可用后，调整预览缩放或导出一帧原始 JPEG。
-- 在「设备画面设置」读取亮度、对比度、调色板和翻转模式。写入会保留设备返回的其他配置字段并读回新值。
+- 在「设备画面设置」读取亮度、对比度、调色板、翻转模式及最高、最低和平均温度的画面叠字开关。写入会保留设备返回的其他配置字段并读回新值。
 - 可手动发起平场或背景校正，界面显示设备是否接受请求。
 - 「获取测温快照」读取模组的 JPEG 及逐像素温度矩阵。快照显示最高、最低和平均温度，轻点图像可读取该点，支持导出 JPEG 和温度 CSV。
 

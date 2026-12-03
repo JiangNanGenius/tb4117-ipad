@@ -40,12 +40,12 @@
 			<integer>11231</integer>
 			<key>idProduct</key>
 			<integer>257</integer>
-			<key>bInterfaceClass</key>
-			<integer>14</integer>
-			<key>bInterfaceSubClass</key>
-			<integer>2</integer>
+			<key>bConfigurationValue</key>
+			<string>*</string>
 			<key>bInterfaceNumber</key>
 			<integer>1</integer>
+			<key>TB4117ServiceIdentifier</key>
+			<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
 			<key>UserClientProperties</key>
 			<dict>
 				<key>IOClass</key>

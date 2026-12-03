@@ -223,8 +223,17 @@ private enum USBPreview {
     private static func readVideo(_ updates: AsyncStream<Update>.Continuation) async {
         defer { updates.finish() }
         var connection: UInt32 = 0
-        let info = TB4117Open(&connection)
+        var info = TB4117Open(&connection)
         defer { TB4117Close(connection) }
+        for _ in 0..<8 {
+            guard info.hostStage == UInt32(TB4117HostMatch) else { break }
+            do {
+                try await Task.sleep(for: .milliseconds(400))
+            } catch {
+                return
+            }
+            info = TB4117Open(&connection)
+        }
         let connectionReport = describe(info)
         guard info.hostStage == UInt32(TB4117HostComplete),
               info.usbStage == UInt32(TB4117StageStreaming), info.usbStatus == 0 else {
@@ -377,6 +386,16 @@ private enum USBPreview {
             let stage = Int(info.hostStage)
             lines.append(stages.indices.contains(stage) ? stages[stage] : "宿主状态未知")
             lines.append(String(format: "IOKit 0x%08X", info.hostStatus))
+            if info.hostStage == UInt32(TB4117HostMatch) {
+                let registry = TB4117CheckUSBRegistry()
+                if registry.status != 0 {
+                    lines.append(String(format: "USB 设备查询失败 · 0x%08X", registry.status))
+                } else if registry.found == 1 {
+                    lines.append("系统 USB 注册表看到了 TB-4117")
+                } else {
+                    lines.append("App 可访问的 USB 注册表未列出 TB-4117")
+                }
+            }
             return lines.joined(separator: "\n")
         }
 
@@ -384,7 +403,8 @@ private enum USBPreview {
                       "读取 UVC PROBE", "提交 UVC COMMIT", "分配接收缓冲区", "视频端点已就绪"]
         let stage = Int(info.usbStage)
         lines.append(stages.indices.contains(stage) ? stages[stage] : "驱动状态未知")
-        lines.append(String(format: "USB 0x%08X · 端点 0x%02X", info.usbStatus, info.endpoint))
+        lines.append(String(format: "USB 0x%08X · 配置 %u · 端点 0x%02X",
+                            info.usbStatus, info.configuration, info.endpoint))
         if info.format != 0 {
             lines.append("UVC 格式/帧 \(info.format)/\(info.frame) · 间隔 \(info.interval) × 100 ns")
             lines.append("设备报告最大载荷 \(info.maxPayload) 字节")

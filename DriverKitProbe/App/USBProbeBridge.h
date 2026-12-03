@@ -22,7 +22,13 @@ typedef struct {
     uint32_t frame;
     uint32_t interval;
     uint32_t maxPayload;
+    uint32_t configuration;
 } TB4117StreamInfo;
+
+typedef struct {
+    uint32_t status;
+    uint32_t found;
+} TB4117USBRegistryInfo;
 
 typedef struct {
     uint32_t status;
@@ -36,6 +42,7 @@ typedef struct {
 } TB4117SettingResult;
 
 TB4117StreamInfo TB4117Open(uint32_t* connection);
+TB4117USBRegistryInfo TB4117CheckUSBRegistry(void);
 TB4117SettingResult TB4117ReadSetting(uint32_t connection, uint32_t setting);
 TB4117SettingResult TB4117WriteSetting(uint32_t connection, uint32_t setting, uint32_t value);
 TB4117PayloadResult TB4117ReadThermal(uint32_t connection, void* bytes, size_t capacity);

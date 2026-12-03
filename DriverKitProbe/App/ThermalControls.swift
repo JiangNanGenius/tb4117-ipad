@@ -2,7 +2,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 private enum CameraField: UInt32, CaseIterable, Sendable {
-    case brightness, contrast, palette, flip
+    case brightness, contrast, palette, flip, overlayMax, overlayMin, overlayAverage
 
     var title: String {
         switch self {
@@ -10,6 +10,9 @@ private enum CameraField: UInt32, CaseIterable, Sendable {
         case .contrast: "对比度"
         case .palette: "调色板"
         case .flip: "翻转"
+        case .overlayMax: "画面显示最高温"
+        case .overlayMin: "画面显示最低温"
+        case .overlayAverage: "画面显示平均温"
         }
     }
 
@@ -19,6 +22,9 @@ private enum CameraField: UInt32, CaseIterable, Sendable {
         case .contrast: UInt32(TB4117Contrast)
         case .palette: UInt32(TB4117Palette)
         case .flip: UInt32(TB4117Flip)
+        case .overlayMax: UInt32(TB4117OverlayMax)
+        case .overlayMin: UInt32(TB4117OverlayMin)
+        case .overlayAverage: UInt32(TB4117OverlayAverage)
         }
     }
 }
@@ -36,7 +42,7 @@ struct ThermalControls: View {
         (1, "白热"), (2, "黑热"), (10, "融合 1"), (11, "彩虹"),
         (12, "融合 2"), (13, "铁红 1"), (14, "铁红 2"), (15, "深褐色"),
         (16, "彩色 1"), (17, "彩色 2"), (18, "冰火"), (19, "19"),
-        (20, "红热"), (21, "绿热"), (22, "22")
+        (20, "红热"), (21, "绿热"), (22, "深蓝")
     ]
 
     var body: some View {
@@ -63,6 +69,14 @@ struct ThermalControls: View {
                 if let flip = values[.flip] {
                     Button("切换翻转（模式 \(flip)）", systemImage: "rotate.right") {
                         write(.flip, value: (flip + 1) % 4)
+                    }
+                }
+                ForEach([CameraField.overlayMax, .overlayMin, .overlayAverage], id: \.self) { field in
+                    if values[field] != nil {
+                        Toggle(field.title, isOn: Binding(
+                            get: { values[field] == 1 },
+                            set: { write(field, value: $0 ? 1 : 0) }
+                        ))
                     }
                 }
                 Menu("校正", systemImage: "viewfinder") {

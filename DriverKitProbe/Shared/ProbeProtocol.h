@@ -2,6 +2,7 @@
 #define TB4117_PROBE_PROTOCOL_H
 
 #define TB4117_DRIVER_NAME "com.jiangnangenius.tb4117usbprobe.driver"
+#define TB4117_SERVICE_PROPERTY "TB4117ServiceIdentifier"
 
 enum {
     TB4117ReadStreamInfo = 0,
@@ -17,6 +18,9 @@ enum {
     TB4117Contrast,
     TB4117Palette,
     TB4117Flip,
+    TB4117OverlayMax,
+    TB4117OverlayMin,
+    TB4117OverlayAverage,
     TB4117SettingCount,
     TB4117CalibrateManually = TB4117SettingCount,
     TB4117CalibrateBackground
@@ -30,6 +34,7 @@ enum {
     TB4117InfoFrame,
     TB4117InfoInterval,
     TB4117InfoMaxPayload,
+    TB4117InfoConfiguration,
     TB4117InfoCount
 };
 

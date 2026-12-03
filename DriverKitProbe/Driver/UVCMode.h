@@ -19,6 +19,7 @@ struct Descriptors {
     Mode yuy2;
     Mode mjpeg;
     uint8_t endpoint;
+    bool hasVideoStreamingInterface;
 };
 
 inline uint16_t readLE16(const uint8_t* bytes) {
@@ -75,6 +76,9 @@ inline Descriptors parseConfiguration(const uint8_t* bytes, size_t length) {
         if (descriptor[1] == 4) { // Standard interface descriptor
             streaming = size >= 9 && descriptor[2] == VideoStreamingInterface &&
                         descriptor[3] == 0 && descriptor[5] == 14 && descriptor[6] == 2;
+            if (streaming) {
+                result.hasVideoStreamingInterface = true;
+            }
             formatIndex = 0;
             frameSubtype = 0;
             continue;
