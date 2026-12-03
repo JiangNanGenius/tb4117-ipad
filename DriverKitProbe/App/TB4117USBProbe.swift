@@ -383,8 +383,8 @@ private enum USBPreview {
         let hostStages = ["未找到已注册的驱动服务", "打开 UserClient", "读取驱动状态", "已打开驱动服务"]
         let usbStages = ["未知", "打开 USB 接口", "查找视频端点", "设置 UVC PROBE",
                          "读取 UVC PROBE", "提交 UVC COMMIT", "分配接收缓冲区",
-                         "视频端点已就绪", "从 USB 设备查找视频接口"]
-        let route = info.route == UInt32(TB4117RouteDevice) ? "USB 设备" : "视频接口"
+                         "视频端点已就绪", "从 USB 设备查找视频接口", "打开整个 USB 设备",
+                         "读取 USB 配置描述符", "选择视频 USB 配置"]
         var lines = [installationReport(), "USB 2BDF:0101 · 视频接口 1"]
 
         if info.hostStage != UInt32(TB4117HostComplete) {
@@ -393,31 +393,25 @@ private enum USBPreview {
             lines.append(String(format: "IOKit 0x%08X", info.hostStatus))
         } else {
             let stage = Int(info.usbStage)
-            lines.append("\(route)驱动 · \(usbStages.indices.contains(stage) ? usbStages[stage] : "状态未知")")
-            lines.append(String(format: "USB 0x%08X · 配置 %u · 端点 0x%02X",
-                                info.usbStatus, info.configuration, info.endpoint))
+            lines.append("USB 设备驱动 · \(usbStages.indices.contains(stage) ? usbStages[stage] : "状态未知")")
+            let status = String(format: "0x%08X", info.usbStatus)
+            let statusName = info.usbStatus == 0xE00002CD ? "（未打开）" : ""
+            let configuration = info.configuration == 0 ? "尚未选定" : String(info.configuration)
+            let endpoint = info.endpoint == 0 ? "尚未选定" : String(format: "0x%02X", info.endpoint)
+            lines.append("USB \(status)\(statusName) · 驱动选择的配置 \(configuration) · 端点 \(endpoint)")
             if info.format != 0 {
                 lines.append("UVC 格式/帧 \(info.format)/\(info.frame) · 间隔 \(info.interval) × 100 ns")
                 lines.append("设备报告最大载荷 \(info.maxPayload) 字节")
             }
         }
 
-        if info.interfaceRouteStatus != 0 || info.deviceRouteStatus != 0 {
-            lines.append(String(format: "接口驱动 0x%08X · 设备级驱动 0x%08X",
-                                info.interfaceRouteStatus, info.deviceRouteStatus))
-            let other = Int(info.otherRouteStage)
-            let otherUSB = Int(info.otherUSBStage)
-            if other == Int(TB4117HostComplete), usbStages.indices.contains(otherUSB) {
-                lines.append("另一驱动停在：\(usbStages[otherUSB])")
-            } else if hostStages.indices.contains(other) {
-                lines.append("另一驱动：\(hostStages[other])")
-            }
-
+        if info.hostStatus != 0 || info.usbStatus != 0 {
             var registry = TB4117CheckUSBRegistry()
             if registry.status != 0 {
                 lines.append(String(format: "USB 设备查询失败 · 0x%08X", registry.status))
             } else if registry.found == 1 {
-                lines.append("系统 USB 注册表看到了 TB-4117 · 配置 \(registry.configuration)")
+                let configuration = registry.configuration == UInt32.max ? "未公开" : String(registry.configuration)
+                lines.append("系统 USB 注册表看到了 TB-4117 · 配置 \(configuration)")
                 if registry.interfaceQueryStatus == 0 {
                     lines.append("可读取 USB 接口 \(registry.interfaces) 个 · 接口 1 \(registry.videoInterface == 1 ? "可见" : "未列出")")
                     let client = withUnsafeBytes(of: &registry.videoInterfaceClient) {

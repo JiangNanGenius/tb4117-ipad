@@ -4,14 +4,14 @@
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
 
-static io_service_t matchMarkedDriver(CFStringRef route) {
+static io_service_t matchMarkedDriver(void) {
     CFMutableDictionaryRef matching = IOServiceMatching("IOUserService");
     if (matching == NULL) {
         return IO_OBJECT_NULL;
     }
-    const void* keys[] = {CFSTR(TB4117_SERVICE_PROPERTY), CFSTR(TB4117_ROUTE_PROPERTY)};
-    const void* values[] = {CFSTR(TB4117_DRIVER_NAME), route};
-    CFDictionaryRef properties = CFDictionaryCreate(kCFAllocatorDefault, keys, values, 2,
+    const void* keys[] = {CFSTR(TB4117_SERVICE_PROPERTY)};
+    const void* values[] = {CFSTR(TB4117_DRIVER_NAME)};
+    CFDictionaryRef properties = CFDictionaryCreate(kCFAllocatorDefault, keys, values, 1,
         &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     if (properties == NULL) {
         CFRelease(matching);
@@ -92,7 +92,7 @@ TB4117USBRegistryInfo TB4117CheckUSBRegistry(void) {
         io_service_t device = IOIteratorNext(iterator);
         if (device != IO_OBJECT_NULL) {
             result.found = 1;
-            result.configuration = registryNumber(device, CFSTR("bConfigurationValue"), 0);
+            result.configuration = registryNumber(device, CFSTR("bConfigurationValue"), UINT32_MAX);
             checkInterfaceChildren(device, &result);
             IOObjectRelease(device);
         }
@@ -101,17 +101,17 @@ TB4117USBRegistryInfo TB4117CheckUSBRegistry(void) {
     return result;
 }
 
-static TB4117StreamInfo openRoute(const char* name, CFStringRef route, uint32_t routeID, uint32_t* connection) {
+TB4117StreamInfo TB4117Open(uint32_t* connection) {
     *connection = IO_OBJECT_NULL;
-    TB4117StreamInfo result = {.hostStage = TB4117HostMatch, .route = routeID};
-    CFMutableDictionaryRef matching = IOServiceNameMatching(name);
+    TB4117StreamInfo result = {.hostStage = TB4117HostMatch};
+    CFMutableDictionaryRef matching = IOServiceNameMatching(TB4117_DRIVER_NAME);
     if (matching == NULL) {
         result.hostStatus = (uint32_t)kIOReturnNoMemory;
         return result;
     }
     io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, matching);
     if (service == IO_OBJECT_NULL) {
-        service = matchMarkedDriver(route);
+        service = matchMarkedDriver();
     }
     if (service == IO_OBJECT_NULL) {
         result.hostStatus = (uint32_t)kIOReturnNoDevice;
@@ -146,38 +146,11 @@ static TB4117StreamInfo openRoute(const char* name, CFStringRef route, uint32_t 
     result.interval = (uint32_t)values[TB4117InfoInterval];
     result.maxPayload = (uint32_t)values[TB4117InfoMaxPayload];
     result.configuration = (uint32_t)values[TB4117InfoConfiguration];
-    result.route = (uint32_t)values[TB4117InfoRoute];
+    if (result.usbStage != TB4117StageStreaming || result.usbStatus != 0) {
+        TB4117Close(*connection);
+        *connection = IO_OBJECT_NULL;
+    }
     return result;
-}
-
-TB4117StreamInfo TB4117Open(uint32_t* connection) {
-    uint32_t primaryConnection = IO_OBJECT_NULL;
-    TB4117StreamInfo primary = openRoute(TB4117_DRIVER_NAME, CFSTR("interface"),
-                                         TB4117RouteInterface, &primaryConnection);
-    if (primary.hostStage == TB4117HostComplete && primary.usbStage == TB4117StageStreaming &&
-        primary.usbStatus == 0) {
-        *connection = primaryConnection;
-        return primary;
-    }
-    TB4117Close(primaryConnection);
-
-    uint32_t deviceConnection = IO_OBJECT_NULL;
-    TB4117StreamInfo backup = openRoute(TB4117_DEVICE_SERVICE_NAME, CFSTR("device"),
-                                        TB4117RouteDevice, &deviceConnection);
-    if (backup.hostStage == TB4117HostComplete && backup.usbStage == TB4117StageStreaming &&
-        backup.usbStatus == 0) {
-        *connection = deviceConnection;
-        return backup;
-    }
-    TB4117Close(deviceConnection);
-    *connection = IO_OBJECT_NULL;
-
-    TB4117StreamInfo selected = primary.hostStage >= backup.hostStage ? primary : backup;
-    selected.interfaceRouteStatus = primary.hostStage == TB4117HostComplete ? primary.usbStatus : primary.hostStatus;
-    selected.deviceRouteStatus = backup.hostStage == TB4117HostComplete ? backup.usbStatus : backup.hostStatus;
-    selected.otherRouteStage = selected.route == TB4117RouteInterface ? backup.hostStage : primary.hostStage;
-    selected.otherUSBStage = selected.route == TB4117RouteInterface ? backup.usbStage : primary.usbStage;
-    return selected;
 }
 
 static TB4117PayloadResult readPayload(uint32_t connection, uint32_t selector, void* bytes, size_t capacity) {
