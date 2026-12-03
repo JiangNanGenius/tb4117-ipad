@@ -4,6 +4,46 @@
 	classes = {};
 	objectVersion = 56;
 	objects = {
+		BD0000000000000000000041 /* ThermalMeasurement */ = {
+			isa = PBXFileReference;
+			path = ThermalMeasurement.swift;
+			lastKnownFileType = sourcecode.swift;
+			sourceTree = "<group>";
+		};
+		BD0000000000000000000042 /* ThermalMeasurement Build */ = {
+			isa = PBXBuildFile;
+			fileRef = BD0000000000000000000041;
+		};
+		BD000000000000000000003F /* ThermalWorkspaceViews */ = {
+			isa = PBXFileReference;
+			path = ThermalWorkspaceViews.swift;
+			lastKnownFileType = sourcecode.swift;
+			sourceTree = "<group>";
+		};
+		BD0000000000000000000040 /* ThermalWorkspaceViews Build */ = {
+			isa = PBXBuildFile;
+			fileRef = BD000000000000000000003F;
+		};
+		BD000000000000000000003D /* USBPreview */ = {
+			isa = PBXFileReference;
+			path = USBPreview.swift;
+			lastKnownFileType = sourcecode.swift;
+			sourceTree = "<group>";
+		};
+		BD000000000000000000003E /* USBPreview Build */ = {
+			isa = PBXBuildFile;
+			fileRef = BD000000000000000000003D;
+		};
+		BD000000000000000000003B /* ConsoleAssets */ = {
+			isa = PBXFileReference;
+			path = Assets.xcassets;
+			lastKnownFileType = folder.assetcatalog;
+			sourceTree = "<group>";
+		};
+		BD000000000000000000003C /* ConsoleAssets Build */ = {
+			isa = PBXBuildFile;
+			fileRef = BD000000000000000000003B;
+		};
 		BD0000000000000000000038 /* Settings.bundle */ = {
 			isa = PBXFileReference;
 			path = Settings.bundle;
@@ -17,7 +57,7 @@
 		BD000000000000000000003A /* App Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
-			files = (BD0000000000000000000039,);
+			files = (BD0000000000000000000039, BD000000000000000000003C,);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		BD0000000000000000000036 /* ThermalSnapshot */ = {
@@ -179,7 +219,7 @@
 		};
 		BD0000000000000000000017 /* AppFiles */ = {
 			isa = PBXGroup;
-			children = (BD0000000000000000000038, BD0000000000000000000031, BD0000000000000000000036, BD0000000000000000000034, BD0000000000000000000001, BD0000000000000000000003, BD0000000000000000000011, BD000000000000000000000D,);
+			children = (BD0000000000000000000038, BD0000000000000000000041, BD000000000000000000003F, BD000000000000000000003D, BD000000000000000000003B, BD0000000000000000000031, BD0000000000000000000036, BD0000000000000000000034, BD0000000000000000000001, BD0000000000000000000003, BD0000000000000000000011, BD000000000000000000000D,);
 			sourceTree = "<group>";
 			path = "App";
 		};
@@ -221,7 +261,7 @@
 		BD000000000000000000001E /* AppCompile */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
-			files = (BD0000000000000000000032, BD0000000000000000000037, BD0000000000000000000035, BD0000000000000000000002, BD0000000000000000000004,);
+			files = (BD0000000000000000000032, BD0000000000000000000042, BD0000000000000000000040, BD000000000000000000003E, BD0000000000000000000037, BD0000000000000000000035, BD0000000000000000000002, BD0000000000000000000004,);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		BD000000000000000000001F /* DriverCompile */ = {
@@ -306,8 +346,8 @@
 			buildSettings = {
 				CLANG_ENABLE_MODULES = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
-				CURRENT_PROJECT_VERSION = 9;
-				MARKETING_VERSION = 0.3.6;
+				CURRENT_PROJECT_VERSION = 10;
+				MARKETING_VERSION = 0.4.0;
 			};
 			name = Debug;
 		};
@@ -316,8 +356,8 @@
 			buildSettings = {
 				CLANG_ENABLE_MODULES = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
-				CURRENT_PROJECT_VERSION = 9;
-				MARKETING_VERSION = 0.3.6;
+				CURRENT_PROJECT_VERSION = 10;
+				MARKETING_VERSION = 0.4.0;
 			};
 			name = Release;
 		};
@@ -330,12 +370,13 @@
 		BD000000000000000000002C /* HostDebug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = DriverKitProbe/App/Host.entitlements;
 				CODE_SIGN_STYLE = Manual;
 				PROVISIONING_PROFILE_SPECIFIER = "$(TB4117_HOST_PROFILE)";
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
-				INFOPLIST_KEY_CFBundleDisplayName = "TB4117 USB Probe";
+				INFOPLIST_KEY_CFBundleDisplayName = "TB4117 热像";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
@@ -354,12 +395,13 @@
 		BD000000000000000000002D /* HostRelease */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = DriverKitProbe/App/Host.entitlements;
 				CODE_SIGN_STYLE = Manual;
 				PROVISIONING_PROFILE_SPECIFIER = "$(TB4117_HOST_PROFILE)";
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
-				INFOPLIST_KEY_CFBundleDisplayName = "TB4117 USB Probe";
+				INFOPLIST_KEY_CFBundleDisplayName = "TB4117 热像";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
