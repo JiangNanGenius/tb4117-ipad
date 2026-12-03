@@ -2,7 +2,9 @@
 
 这是 M 系列 iPad 的 TB-4117 直接 USB 预览。驱动在设备级精确匹配 USB `2BDF:0101`，打开设备，根据描述符选定包含 VideoStreaming 接口 1 的配置，再打开该接口。USB 设备会话在驱动运行期间保留。驱动使用 UVC PROBE/COMMIT 启动批量端点，再把原始 USB 载荷交给 App。App 去除 UVC 载荷头、重组 JPEG 并实时解码。该路径基于同型号模组通过 UVC 发送 JPEG 的实测。[实测源码](https://github.com/vilicvane/hik-tb4117/blob/master/src/lib.rs)
 
-驱动优先尝试描述符中明示的 240×320 / 30 fps YUY2 或 MJPEG 档，协商失败时再试同型号实测的 UVC 格式和帧索引 2/2。App 的诊断会记录驱动是否匹配、协商结果、收到的 USB 载荷和 JPEG 解码数量。需要在目标 iPad 上验证系统是否允许打开视频接口，以及这块模组是否送出可用 JPEG。
+驱动先用同型号实测的 26 字节握手协商 240×320 / 30 fps MJPEG。遇到协商失败或长时间收不到可解码帧，会依次尝试按描述符查询的握手长度、安卓软件请求的 240×320 YUY2 档及描述符中支持的 120×160 MJPEG 档。App 记录协商结果、USB 载荷和 JPEG 解码数量。[同型号实测代码](https://github.com/vilicvane/hik-tb4117/blob/master/src/lib.rs)
+
+如果模组接受过视频 COMMIT，但实时取流失败，App 会通过 USB 设备的控制端点尝试读取一张测温快照，并提供手动刷新。部分固件要求先启动流才接受测温命令，快照能否在实时取流失败时读出也需在目标模组上验证。[USB 设备控制请求](https://developer.apple.com/documentation/usbdriverkit/iousbhostdevice/devicerequest) · [测温协议实测](https://github.com/vilicvane/hik-tb4117/blob/master/src/lib.rs)
 
 ## 热像功能
 

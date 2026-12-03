@@ -5,12 +5,13 @@
 #define TB4117_SERVICE_PROPERTY "TB4117ServiceIdentifier"
 
 enum {
-    TB4117ReadStreamInfo = 0,
+    TB4117StartVideo = 0,
     TB4117ReadVideoPayload = 1,
     TB4117CameraSetting = 2,
     TB4117CaptureThermal = 3,
     TB4117PayloadCapacity = 65536,
-    TB4117ThermalCapacity = 512 * 1024
+    TB4117ThermalCapacity = 512 * 1024,
+    TB4117VideoProfileCount = 6
 };
 
 enum {
@@ -35,6 +36,10 @@ enum {
     TB4117InfoInterval,
     TB4117InfoMaxPayload,
     TB4117InfoConfiguration,
+    TB4117InfoCommitted,
+    TB4117InfoProfileIndex,
+    TB4117InfoControlLength,
+    TB4117InfoFirstProbeError,
     TB4117InfoCount
 };
 
@@ -49,7 +54,8 @@ enum {
     TB4117StageFindInterface,
     TB4117StageOpenDevice,
     TB4117StageReadConfigurations,
-    TB4117StageSetConfiguration
+    TB4117StageSetConfiguration,
+    TB4117StageNoVideoProfile
 };
 
 #endif

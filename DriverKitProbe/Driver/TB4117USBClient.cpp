@@ -47,7 +47,7 @@ kern_return_t TB4117USBClient::ExternalMethod(uint64_t selector,
         {
             .function = &TB4117USBClient::SendStreamInfo,
             .checkCompletionExists = false,
-            .checkScalarInputCount = 0,
+            .checkScalarInputCount = 1,
             .checkStructureInputSize = 0,
             .checkScalarOutputCount = TB4117InfoCount,
             .checkStructureOutputSize = 0,
@@ -86,10 +86,11 @@ kern_return_t TB4117USBClient::ExternalMethod(uint64_t selector,
 kern_return_t TB4117USBClient::SendStreamInfo(OSObject* target, void*,
                                              IOUserClientMethodArguments* arguments) {
     auto* client = OSDynamicCast(TB4117USBClient, target);
-    if (client == nullptr || client->ivars->driver == nullptr || arguments->scalarOutput == nullptr) {
+    if (client == nullptr || client->ivars->driver == nullptr || arguments->scalarOutput == nullptr ||
+        arguments->scalarInput == nullptr || arguments->scalarInput[0] >= TB4117VideoProfileCount) {
         return kIOReturnBadArgument;
     }
-    client->ivars->driver->CopyStreamInfo(arguments->scalarOutput);
+    client->ivars->driver->StartVideo(arguments->scalarOutput, static_cast<unsigned>(arguments->scalarInput[0]));
     return kIOReturnSuccess;
 }
 

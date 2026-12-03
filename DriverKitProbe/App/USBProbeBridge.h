@@ -23,6 +23,10 @@ typedef struct {
     uint32_t interval;
     uint32_t maxPayload;
     uint32_t configuration;
+    uint32_t committed;
+    uint32_t profileIndex;
+    uint32_t controlLength;
+    uint32_t firstProbeError;
 } TB4117StreamInfo;
 
 typedef struct {
@@ -46,7 +50,8 @@ typedef struct {
     uint32_t value;
 } TB4117SettingResult;
 
-TB4117StreamInfo TB4117Open(uint32_t* connection);
+TB4117StreamInfo TB4117Connect(uint32_t* connection);
+TB4117StreamInfo TB4117NegotiateVideo(uint32_t connection, uint32_t startingIndex);
 TB4117USBRegistryInfo TB4117CheckUSBRegistry(void);
 TB4117SettingResult TB4117ReadSetting(uint32_t connection, uint32_t setting);
 TB4117SettingResult TB4117WriteSetting(uint32_t connection, uint32_t setting, uint32_t value);

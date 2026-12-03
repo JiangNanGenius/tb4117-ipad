@@ -5,9 +5,13 @@
 #include <stdint.h>
 
 namespace uvc {
+constexpr uint8_t VideoControlInterface = 0;
 constexpr uint8_t VideoStreamingInterface = 1;
+constexpr uint32_t Interval25FPS = 400000;
 constexpr uint32_t Interval30FPS = 333333; // 100 ns units
 constexpr uint8_t KnownBulkEndpoint = 0x81;
+constexpr uint16_t LegacyControlSize = 26;
+constexpr uint16_t MaximumControlSize = 48;
 
 struct Mode {
     uint8_t format;
@@ -18,7 +22,10 @@ struct Mode {
 struct Descriptors {
     Mode yuy2;
     Mode mjpeg;
+    Mode smallMJPEG;
+    uint16_t version;
     uint8_t endpoint;
+    uint8_t endpointAlternate;
     bool hasVideoStreamingInterface;
 };
 
@@ -36,7 +43,18 @@ inline void writeLE32(uint8_t* bytes, uint32_t value) {
     }
 }
 
-inline bool supports30FPS(const uint8_t* descriptor, size_t length) {
+inline uint16_t controlSizeForVersion(uint16_t version) {
+    if (version >= 0x0150) {
+        return MaximumControlSize;
+    }
+    return version >= 0x0110 ? 34 : LegacyControlSize;
+}
+
+inline bool isControlSize(uint16_t length) {
+    return length == LegacyControlSize || length == 34 || length == MaximumControlSize;
+}
+
+inline bool supportsInterval(const uint8_t* descriptor, size_t length, uint32_t interval) {
     const uint8_t count = descriptor[25];
     if (count == 0) {
         if (length < 38) {
@@ -45,14 +63,14 @@ inline bool supports30FPS(const uint8_t* descriptor, size_t length) {
         const auto minimum = readLE32(descriptor + 26);
         const auto maximum = readLE32(descriptor + 30);
         const auto step = readLE32(descriptor + 34);
-        return minimum <= Interval30FPS && Interval30FPS <= maximum &&
-               (step == 0 || (Interval30FPS - minimum) % step == 0);
+        return minimum <= interval && interval <= maximum &&
+               (step == 0 || (interval - minimum) % step == 0);
     }
     if (count > (length - 26) / 4) {
         return false;
     }
     for (unsigned index = 0; index < count; ++index) {
-        if (readLE32(descriptor + 26 + 4 * index) == Interval30FPS) {
+        if (readLE32(descriptor + 26 + 4 * index) == interval) {
             return true;
         }
     }
@@ -61,7 +79,9 @@ inline bool supports30FPS(const uint8_t* descriptor, size_t length) {
 
 inline Descriptors parseConfiguration(const uint8_t* bytes, size_t length) {
     Descriptors result{};
+    bool control = false;
     bool streaming = false;
+    uint8_t alternate = 0;
     uint8_t formatIndex = 0;
     uint8_t frameSubtype = 0;
 
@@ -74,25 +94,33 @@ inline Descriptors parseConfiguration(const uint8_t* bytes, size_t length) {
         offset += size;
 
         if (descriptor[1] == 4) { // Standard interface descriptor
+            control = size >= 9 && descriptor[2] == VideoControlInterface &&
+                      descriptor[5] == 14 && descriptor[6] == 1;
             streaming = size >= 9 && descriptor[2] == VideoStreamingInterface &&
-                        descriptor[3] == 0 && descriptor[5] == 14 && descriptor[6] == 2;
+                        descriptor[5] == 14 && descriptor[6] == 2;
             if (streaming) {
+                alternate = descriptor[3];
                 result.hasVideoStreamingInterface = true;
             }
             formatIndex = 0;
             frameSubtype = 0;
             continue;
         }
+        if (control && descriptor[1] == 0x24 && size >= 5 && descriptor[2] == 1) {
+            result.version = readLE16(descriptor + 3);
+        }
         if (!streaming) {
             continue;
         }
         if (descriptor[1] == 5 && size >= 7 && (descriptor[2] & 0x80) &&
             (descriptor[3] & 3) == 2) { // Standard bulk IN endpoint
-            if (result.endpoint == 0 || descriptor[2] == KnownBulkEndpoint) {
+            if (result.endpoint == 0 || alternate < result.endpointAlternate ||
+                (alternate == result.endpointAlternate && descriptor[2] == KnownBulkEndpoint)) {
                 result.endpoint = descriptor[2];
+                result.endpointAlternate = alternate;
             }
         }
-        if (descriptor[1] != 0x24 || size < 4) { // Class-specific interface descriptor
+        if (alternate != 0 || descriptor[1] != 0x24 || size < 4) { // Class-specific interface descriptor
             continue;
         }
 
@@ -104,15 +132,20 @@ inline Descriptors parseConfiguration(const uint8_t* bytes, size_t length) {
             frameSubtype = yuy2 ? 5 : (subtype == 6 ? 7 : 0);
             continue;
         }
-        if (frameSubtype == 0 || subtype != frameSubtype || size < 26 ||
-            readLE16(descriptor + 5) != 240 || readLE16(descriptor + 7) != 320 ||
-            !supports30FPS(descriptor, size)) {
+        if (frameSubtype == 0 || subtype != frameSubtype || size < 26) {
             continue;
         }
 
-        auto& mode = frameSubtype == 5 ? result.yuy2 : result.mjpeg;
-        if (mode.frame == 0) {
-            mode = {formatIndex, descriptor[3], Interval30FPS};
+        const auto width = readLE16(descriptor + 5);
+        const auto height = readLE16(descriptor + 7);
+        if (width == 240 && height == 320 && supportsInterval(descriptor, size, Interval30FPS)) {
+            auto& mode = frameSubtype == 5 ? result.yuy2 : result.mjpeg;
+            if (mode.frame == 0) {
+                mode = {formatIndex, descriptor[3], Interval30FPS};
+            }
+        } else if (frameSubtype == 7 && width == 120 && height == 160 &&
+                   result.smallMJPEG.frame == 0 && supportsInterval(descriptor, size, Interval25FPS)) {
+            result.smallMJPEG = {formatIndex, descriptor[3], Interval25FPS};
         }
     }
     return result;

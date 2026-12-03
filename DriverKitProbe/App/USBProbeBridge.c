@@ -101,7 +101,7 @@ TB4117USBRegistryInfo TB4117CheckUSBRegistry(void) {
     return result;
 }
 
-TB4117StreamInfo TB4117Open(uint32_t* connection) {
+TB4117StreamInfo TB4117Connect(uint32_t* connection) {
     *connection = IO_OBJECT_NULL;
     TB4117StreamInfo result = {.hostStage = TB4117HostMatch};
     CFMutableDictionaryRef matching = IOServiceNameMatching(TB4117_DRIVER_NAME);
@@ -126,14 +126,18 @@ TB4117StreamInfo TB4117Open(uint32_t* connection) {
         return result;
     }
 
-    result.hostStage = TB4117HostRead;
+    result.hostStage = TB4117HostComplete;
+    return result;
+}
+
+TB4117StreamInfo TB4117NegotiateVideo(uint32_t connection, uint32_t startingIndex) {
+    TB4117StreamInfo result = {.hostStage = TB4117HostRead};
+    const uint64_t input = startingIndex;
     uint64_t values[TB4117InfoCount] = {0};
     uint32_t count = TB4117InfoCount;
-    status = IOConnectCallScalarMethod(*connection, TB4117ReadStreamInfo, NULL, 0, values, &count);
+    const kern_return_t status = IOConnectCallScalarMethod(connection, TB4117StartVideo, &input, 1, values, &count);
     if (status != KERN_SUCCESS || count != TB4117InfoCount) {
         result.hostStatus = (uint32_t)(status != KERN_SUCCESS ? status : kIOReturnUnderrun);
-        TB4117Close(*connection);
-        *connection = IO_OBJECT_NULL;
         return result;
     }
 
@@ -146,10 +150,10 @@ TB4117StreamInfo TB4117Open(uint32_t* connection) {
     result.interval = (uint32_t)values[TB4117InfoInterval];
     result.maxPayload = (uint32_t)values[TB4117InfoMaxPayload];
     result.configuration = (uint32_t)values[TB4117InfoConfiguration];
-    if (result.usbStage != TB4117StageStreaming || result.usbStatus != 0) {
-        TB4117Close(*connection);
-        *connection = IO_OBJECT_NULL;
-    }
+    result.committed = (uint32_t)values[TB4117InfoCommitted];
+    result.profileIndex = (uint32_t)values[TB4117InfoProfileIndex];
+    result.controlLength = (uint32_t)values[TB4117InfoControlLength];
+    result.firstProbeError = (uint32_t)values[TB4117InfoFirstProbeError];
     return result;
 }
 

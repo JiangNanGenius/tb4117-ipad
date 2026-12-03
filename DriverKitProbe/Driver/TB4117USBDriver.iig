@@ -11,7 +11,7 @@ public:
     kern_return_t Stop(IOService* provider) override;
     kern_return_t NewUserClient(uint32_t type, IOUserClient** userClient) override;
 
-    void CopyStreamInfo(uint64_t* output) LOCALONLY;
+    void StartVideo(uint64_t* output, unsigned startingIndex) LOCALONLY;
     kern_return_t ReadPayload(void* output, uint32_t* length) LOCALONLY;
     kern_return_t CameraSetting(uint64_t setting, uint64_t request, uint64_t* value) LOCALONLY;
     kern_return_t CaptureThermal(uint8_t* output, uint32_t* length) LOCALONLY;

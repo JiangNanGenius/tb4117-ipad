@@ -114,10 +114,12 @@ struct ThermalControls: View {
         Task {
             let results = await Task.detached(priority: .userInitiated) {
                 var connection: UInt32 = 0
-                _ = TB4117Open(&connection)
+                let driver = TB4117Connect(&connection)
                 defer { TB4117Close(connection) }
-                return CameraField.allCases.map {
-                    ($0, TB4117ReadSetting(connection, $0.selector))
+                return CameraField.allCases.map { field in
+                    let value = driver.hostStatus == 0 ? TB4117ReadSetting(connection, field.selector) :
+                        TB4117SettingResult(status: driver.hostStatus, value: 0)
+                    return (field, value)
                 }
             }.value
             var issues: [String] = []
@@ -139,8 +141,11 @@ struct ThermalControls: View {
         Task {
             let result = await Task.detached(priority: .userInitiated) {
                 var connection: UInt32 = 0
-                _ = TB4117Open(&connection)
+                let driver = TB4117Connect(&connection)
                 defer { TB4117Close(connection) }
+                guard driver.hostStatus == 0 else {
+                    return TB4117SettingResult(status: driver.hostStatus, value: 0)
+                }
                 return TB4117WriteSetting(connection, field.selector, value)
             }.value
             if result.status == 0 {
@@ -161,8 +166,11 @@ struct ThermalControls: View {
         Task {
             let result = await Task.detached(priority: .userInitiated) {
                 var connection: UInt32 = 0
-                _ = TB4117Open(&connection)
+                let driver = TB4117Connect(&connection)
                 defer { TB4117Close(connection) }
+                guard driver.hostStatus == 0 else {
+                    return TB4117SettingResult(status: driver.hostStatus, value: 0)
+                }
                 return TB4117WriteSetting(connection, selector, 1)
             }.value
             message = result.status == 0 ? "模组已接受\(title)" : "\(title)未确认 · \(Self.hex(result.status))"

@@ -18,6 +18,7 @@ private struct USBPreviewView: View {
     @State private var liveJPEG: Data?
     @State private var snapshot: ThermalSnapshot?
     @State private var snapshotImage: CGImage?
+    @State private var snapshotMode = false
     @State private var spot: Float?
     @State private var capturing = false
     @State private var captureMessage = ""
@@ -32,24 +33,28 @@ private struct USBPreviewView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    ZStack {
-                        Color.black
-                        if let frame {
-                            Image(decorative: frame, scale: 1, orientation: .up)
-                                .resizable()
-                                .interpolation(.none)
-                                .scaledToFit()
-                                .scaleEffect(CGFloat(zoom))
-                                .accessibilityLabel("实时热像")
-                        } else {
-                            Text(message)
-                                .multilineTextAlignment(.center)
-                                .foregroundStyle(.white)
-                                .padding()
+                    if snapshotMode {
+                        Text(message).foregroundStyle(.secondary)
+                    } else {
+                        ZStack {
+                            Color.black
+                            if let frame {
+                                Image(decorative: frame, scale: 1, orientation: .up)
+                                    .resizable()
+                                    .interpolation(.none)
+                                    .scaledToFit()
+                                    .scaleEffect(CGFloat(zoom))
+                                    .accessibilityLabel("实时热像")
+                            } else {
+                                Text(message)
+                                    .multilineTextAlignment(.center)
+                                    .foregroundStyle(.white)
+                                    .padding()
+                            }
                         }
+                        .aspectRatio(1, contentMode: .fit)
+                        .clipShape(.rect(cornerRadius: 12))
                     }
-                    .aspectRatio(1, contentMode: .fit)
-                    .clipShape(.rect(cornerRadius: 12))
 
                     HStack {
                         Button(requested ? "停止预览" : "开始预览",
@@ -59,6 +64,9 @@ private struct USBPreviewView: View {
                             } else {
                                 sessionID = UUID()
                                 liveJPEG = nil
+                                snapshotMode = false
+                                snapshot = nil
+                                snapshotImage = nil
                                 captureMessage = ""
                                 requested = true
                             }
@@ -75,21 +83,24 @@ private struct USBPreviewView: View {
                             ForEach([1, 2, 4], id: \.self) { Text("\($0)×").tag($0) }
                         }
                         .pickerStyle(.segmented)
+                    }
 
+                    if frame != nil || snapshotMode {
                         HStack {
                             if let liveJPEG {
                                 Button("保存预览帧", systemImage: "square.and.arrow.down") {
                                     save(liveJPEG, type: .jpeg, title: "TB4117-Preview")
                                 }
                             }
-                            Button("获取测温快照", systemImage: "thermometer.medium") {
+                            Button(snapshotMode ? "刷新测温快照" : "获取测温快照",
+                                   systemImage: "thermometer.medium") {
                                 captureSnapshot()
                             }
                             .disabled(capturing)
                         }
                         .buttonStyle(.bordered)
 
-                        ThermalControls(enabled: requested && !capturing)
+                        ThermalControls(enabled: (requested || snapshotMode) && !capturing)
                             .id(sessionID)
                     }
                     if capturing {
@@ -106,7 +117,7 @@ private struct USBPreviewView: View {
                         }
                     }
 
-                    if frame == nil {
+                    if frame == nil && !snapshotMode {
                         Button("打开驱动设置", systemImage: "gearshape") {
                             if let settings = URL(string: UIApplication.openSettingsURLString) {
                                 openURL(settings)
@@ -135,14 +146,20 @@ private struct USBPreviewView: View {
             message = "正在连接 USB 视频驱动…"
             for await update in USBPreview.updates() {
                 guard !Task.isCancelled else { return }
-                if let image = update.image {
+                if let thermal = update.snapshot, let image = update.image {
+                    snapshot = thermal
+                    snapshotImage = image
+                    spot = nil
+                } else if let image = update.image {
                     frame = image
                     liveJPEG = update.jpeg
                 }
                 if let diagnostic = update.report { report = diagnostic }
                 if let state = update.message { message = state }
                 if update.finished {
+                    snapshotMode = update.snapshotMode
                     frame = nil
+                    liveJPEG = nil
                     requested = false
                 }
             }
@@ -171,16 +188,12 @@ private struct USBPreviewView: View {
         Task {
             let (newSnapshot, status) = await Task.detached(priority: .userInitiated) {
                 var connection: UInt32 = 0
-                _ = TB4117Open(&connection)
+                let driver = TB4117Connect(&connection)
                 defer { TB4117Close(connection) }
-                var data = Data(count: Int(TB4117ThermalCapacity))
-                let result = data.withUnsafeMutableBytes {
-                    TB4117ReadThermal(connection, $0.baseAddress, $0.count)
+                guard driver.hostStatus == 0 else {
+                    return (nil, driver.hostStatus) as (ThermalSnapshot?, UInt32)
                 }
-                guard result.status == 0, result.length > 0 else {
-                    return (nil as ThermalSnapshot?, result.status)
-                }
-                return (ThermalSnapshot(payload: Data(data.prefix(Int(result.length)))), result.status)
+                return USBPreview.readSnapshot(connection)
             }.value
             capturing = false
             guard session == sessionID else { return }
@@ -208,6 +221,8 @@ private enum USBPreview {
         var jpeg: Data?
         var report: String?
         var message: String?
+        var snapshot: ThermalSnapshot?
+        var snapshotMode = false
         var finished = false
     }
 
@@ -220,27 +235,92 @@ private enum USBPreview {
         }
     }
 
+    private struct VideoAttempt {
+        let report: String
+        let message: String
+        let frames: Int
+        let payloads: Int
+    }
+
     private static func readVideo(_ updates: AsyncStream<Update>.Continuation) async {
         defer { updates.finish() }
         var connection: UInt32 = 0
-        var info = TB4117Open(&connection)
+        var driver = TB4117Connect(&connection)
         defer { TB4117Close(connection) }
         for _ in 0..<8 {
-            guard info.hostStage == UInt32(TB4117HostMatch) else { break }
-            do {
-                try await Task.sleep(for: .milliseconds(400))
-            } catch {
-                return
-            }
-            info = TB4117Open(&connection)
+            guard driver.hostStage == UInt32(TB4117HostMatch) else { break }
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled else { return }
+            driver = TB4117Connect(&connection)
         }
-        let connectionReport = describe(info)
-        guard info.hostStage == UInt32(TB4117HostComplete),
-              info.usbStage == UInt32(TB4117StageStreaming), info.usbStatus == 0 else {
-            updates.yield(Update(report: connectionReport, message: "无法打开 USB 视频流", finished: true))
+        guard driver.hostStage == UInt32(TB4117HostComplete) else {
+            updates.yield(Update(report: describe(driver), message: "无法连接 USB 驱动", finished: true))
             return
         }
 
+        var nextProfile: UInt32 = 0
+        var committed = false
+        var previousAttempts: [String] = []
+        var report = installationReport()
+        var failure = "无法打开 USB 视频流"
+        while nextProfile < UInt32(TB4117VideoProfileCount), !Task.isCancelled {
+            var info = TB4117NegotiateVideo(connection, nextProfile)
+            for _ in 0..<3 {
+                guard info.usbStatus == 0xE00002D5 else { break } // kIOReturnBusy
+                try? await Task.sleep(for: .milliseconds(200))
+                guard !Task.isCancelled else { return }
+                info = TB4117NegotiateVideo(connection, nextProfile)
+            }
+            committed = committed || info.committed != 0
+            let connectionReport = ([describe(info)] + previousAttempts).joined(separator: "\n")
+            guard info.hostStage == UInt32(TB4117HostComplete),
+                  info.usbStage == UInt32(TB4117StageStreaming), info.usbStatus == 0 else {
+                report = connectionReport
+                break
+            }
+            guard let attempt = await receiveFrames(connection, report: connectionReport, updates: updates) else {
+                return
+            }
+            report = attempt.report
+            failure = attempt.message
+            guard attempt.frames == 0 else { break }
+            let profile = Int(info.profileIndex) + 1
+            previousAttempts.append("已试档位 \(profile) · USB 载荷 \(attempt.payloads) 个 · \(attempt.message)")
+            nextProfile = max(nextProfile, info.profileIndex) + 1
+        }
+        guard !Task.isCancelled else { return }
+
+        if committed {
+            updates.yield(Update(report: report, message: "正在尝试读取测温快照…"))
+            let (snapshot, status) = readSnapshot(connection)
+            guard !Task.isCancelled else { return }
+            if let snapshot, let image = decodeJPEG(snapshot.jpeg) {
+                report += "\n测温快照 \(snapshot.width)×\(snapshot.height)"
+                updates.yield(Update(image: image, report: report,
+                                     message: "实时流暂不可用，已显示测温快照。",
+                                     snapshot: snapshot, snapshotMode: true, finished: true))
+            } else {
+                report += "\n测温快照 \(status == 0 ? "数据无法解析" : String(format: "0x%08X", status))"
+                updates.yield(Update(report: report, message: failure, snapshotMode: true, finished: true))
+            }
+        } else {
+            updates.yield(Update(report: report, message: failure, finished: true))
+        }
+    }
+
+    static func readSnapshot(_ connection: UInt32) -> (ThermalSnapshot?, UInt32) {
+        var data = Data(count: Int(TB4117ThermalCapacity))
+        let result = data.withUnsafeMutableBytes {
+            TB4117ReadThermal(connection, $0.baseAddress, $0.count)
+        }
+        guard result.status == 0, result.length > 0 else { return (nil, result.status) }
+        return (ThermalSnapshot(payload: Data(data.prefix(Int(result.length)))), result.status)
+    }
+
+    private static func receiveFrames(
+        _ connection: UInt32, report connectionReport: String,
+        updates: AsyncStream<Update>.Continuation
+    ) async -> VideoAttempt? {
         var buffer = [UInt8](repeating: 0, count: Int(TB4117PayloadCapacity))
         var assembler = UVCJPEGAssembler()
         var payloads = 0
@@ -260,12 +340,11 @@ private enum USBPreview {
             let result = buffer.withUnsafeMutableBytes {
                 TB4117ReadPayload(connection, $0.baseAddress, $0.count)
             }
-            if Task.isCancelled { return }
+            if Task.isCancelled { return nil }
             if result.status != 0 && result.retry == 0 {
                 let error = String(format: "0x%08X", result.status)
-                updates.yield(Update(report: report + "\n读取错误 \(error)",
-                                     message: "USB 视频流已中断", finished: true))
-                return
+                return VideoAttempt(report: report + "\n读取错误 \(error)",
+                                    message: "USB 视频读取失败 \(error)", frames: frames, payloads: payloads)
             }
 
             var image: CGImage?
@@ -319,10 +398,9 @@ private enum USBPreview {
                 lastReportFrames = frames
             }
 
-            if lastFrame.duration(to: now) >= .seconds(6) {
+            if lastFrame.duration(to: now) >= .seconds(frames == 0 ? 4 : 6) {
                 let state = payloads == 0 ? "未收到 USB 视频载荷" : "未收到可解码的 JPEG 帧"
-                updates.yield(Update(report: report, message: state, finished: true))
-                return
+                return VideoAttempt(report: report, message: state, frames: frames, payloads: payloads)
             }
             if let image {
                 // Include the report so the newest frame can replace any queued update.
@@ -331,6 +409,7 @@ private enum USBPreview {
                 updates.yield(Update(report: report))
             }
         }
+        return nil
     }
 
     static func decodeJPEG(_ data: Data) -> CGImage? {
@@ -384,7 +463,7 @@ private enum USBPreview {
         let usbStages = ["未知", "打开 USB 接口", "查找视频端点", "设置 UVC PROBE",
                          "读取 UVC PROBE", "提交 UVC COMMIT", "分配接收缓冲区",
                          "视频端点已就绪", "从 USB 设备查找视频接口", "打开整个 USB 设备",
-                         "读取 USB 配置描述符", "选择视频 USB 配置"]
+                         "读取 USB 配置描述符", "选择视频 USB 配置", "没有更多匹配的视频档位"]
         var lines = [installationReport(), "USB 2BDF:0101 · 视频接口 1"]
 
         if info.hostStage != UInt32(TB4117HostComplete) {
@@ -401,7 +480,13 @@ private enum USBPreview {
             lines.append("USB \(status)\(statusName) · 驱动选择的配置 \(configuration) · 端点 \(endpoint)")
             if info.format != 0 {
                 lines.append("UVC 格式/帧 \(info.format)/\(info.frame) · 间隔 \(info.interval) × 100 ns")
-                lines.append("设备报告最大载荷 \(info.maxPayload) 字节")
+                lines.append("档位尝试 \(info.profileIndex + 1) · 协商长度 \(info.controlLength) 字节 · 最大载荷 \(info.maxPayload) 字节")
+            }
+            if info.firstProbeError != 0 {
+                lines.append(String(format: "同型号 26 字节协商失败 · 0x%08X", info.firstProbeError))
+            }
+            if info.committed != 0 && info.usbStage != UInt32(TB4117StageStreaming) {
+                lines.append("已提交过视频模式，可尝试测温快照")
             }
         }
 
