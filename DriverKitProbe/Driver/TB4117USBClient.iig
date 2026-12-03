@@ -1,0 +1,20 @@
+#ifndef TB4117_USB_CLIENT_H
+#define TB4117_USB_CLIENT_H
+
+#include <DriverKit/IOUserClient.iig>
+
+class TB4117USBClient : public IOUserClient {
+public:
+    bool init() override;
+    void free() override;
+    kern_return_t Start(IOService* provider) override;
+    kern_return_t ExternalMethod(uint64_t selector, IOUserClientMethodArguments* arguments,
+                                 const IOUserClientMethodDispatch* dispatch, OSObject* target,
+                                 void* reference) override;
+
+private:
+    static kern_return_t SendReceipt(OSObject* target, void* reference,
+                                     IOUserClientMethodArguments* arguments) LOCALONLY;
+};
+
+#endif

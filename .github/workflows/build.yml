@@ -29,3 +29,22 @@ jobs:
           -destination 'generic/platform=iOS'
           -derivedDataPath "$RUNNER_TEMP/tb4117-build"
           CODE_SIGNING_ALLOWED=NO
+
+  compile-driverkit:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Compile the iPad DriverKit probe
+        run: |
+          set -euo pipefail
+          build="$RUNNER_TEMP/tb4117-driverkit-build"
+          xcodebuild build -project TB4117USBProbe.xcodeproj -scheme TB4117USBProbe \
+            -configuration Debug -destination 'generic/platform=iOS' \
+            -derivedDataPath "$build" CODE_SIGNING_ALLOWED=NO
+          app="$build/Build/Products/Debug-iphoneos/TB4117USBProbe.app"
+          dext="$app/SystemExtensions/com.jiangnangenius.tb4117usbprobe.driver.dext"
+          test -d "$dext"
+          xcrun lipo "$dext/com.jiangnangenius.tb4117usbprobe.driver" -verify_arch arm64
