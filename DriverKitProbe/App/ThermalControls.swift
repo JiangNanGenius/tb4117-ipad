@@ -65,6 +65,10 @@ struct ThermalControls: View {
                         write(.flip, value: (flip + 1) % 4)
                     }
                 }
+                Menu("校正", systemImage: "viewfinder") {
+                    Button("手动校正") { runCalibration(background: false) }
+                    Button("背景校正") { runCalibration(background: true) }
+                }
                 if busy {
                     ProgressView()
                 }
@@ -132,6 +136,22 @@ struct ThermalControls: View {
                 message = "\(field.title)写入未确认 · \(Self.hex(result.status))，请重新读取设备设置"
                 values[field] = nil
             }
+            busy = false
+        }
+    }
+
+    private func runCalibration(background: Bool) {
+        busy = true
+        let title = background ? "背景校正" : "手动校正"
+        let selector = UInt32(background ? TB4117CalibrateBackground : TB4117CalibrateManually)
+        Task {
+            let result = await Task.detached(priority: .userInitiated) {
+                var connection: UInt32 = 0
+                _ = TB4117Open(&connection)
+                defer { TB4117Close(connection) }
+                return TB4117WriteSetting(connection, selector, 1)
+            }.value
+            message = result.status == 0 ? "模组已接受\(title)" : "\(title)未确认 · \(Self.hex(result.status))"
             busy = false
         }
     }

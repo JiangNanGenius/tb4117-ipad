@@ -238,6 +238,27 @@ kern_return_t readCameraField(TB4117USBDriver_IVars* state, CameraField field, u
     return xu(state, ClassInterfaceIn, GetCurrent, ImageCommandGroup, bytes, field.wireSize);
 }
 
+kern_return_t calibrate(TB4117USBDriver_IVars* state, bool background) {
+    // ThermalV2 places background and manual correction in image commands 3 and 4.
+    auto status = selectThermalCommand(state, ImageCommandGroup, background ? 3 : 4);
+    if (status != kIOReturnSuccess) {
+        return status;
+    }
+    uint32_t length = 0;
+    status = xuLength(state, ImageCommandGroup, length);
+    if (status != kIOReturnSuccess || length != 1) {
+        return status != kIOReturnSuccess ? status : kIOReturnUnsupported;
+    }
+    uint8_t channel = 1;
+    status = xu(state, ClassInterfaceOut, SetCurrent, ImageCommandGroup, &channel, sizeof(channel));
+    if (status != kIOReturnSuccess) {
+        return status;
+    }
+    uint8_t cameraError = 0;
+    status = xu(state, ClassInterfaceIn, GetCurrent, 6, &cameraError, sizeof(cameraError));
+    return status == kIOReturnSuccess && cameraError != 0 ? kIOReturnIOError : status;
+}
+
 class ControlAccess {
 public:
     explicit ControlAccess(TB4117USBDriver_IVars* state) : state(state),
@@ -361,12 +382,7 @@ kern_return_t TB4117USBDriver::ReadPayload(void* output, uint32_t* length) {
 }
 
 kern_return_t TB4117USBDriver::CameraSetting(uint64_t setting, uint64_t request, uint64_t* value) {
-    if (setting >= TB4117SettingCount) {
-        return kIOReturnBadArgument;
-    }
-    const auto field = CameraFields[setting];
-    const bool readOnly = request == UINT64_MAX;
-    if (!readOnly && (request > field.limit || (setting == TB4117Palette && request == 0))) {
+    if (setting > TB4117CalibrateBackground) {
         return kIOReturnBadArgument;
     }
     if (ivars->info[TB4117InfoStage] != TB4117StageStreaming) {
@@ -376,7 +392,18 @@ kern_return_t TB4117USBDriver::CameraSetting(uint64_t setting, uint64_t request,
     if (!access) {
         return kIOReturnBusy;
     }
+    if (setting >= TB4117SettingCount) {
+        if (request != 1) {
+            return kIOReturnBadArgument;
+        }
+        return calibrate(ivars, setting == TB4117CalibrateBackground);
+    }
 
+    const auto field = CameraFields[setting];
+    const bool readOnly = request == UINT64_MAX;
+    if (!readOnly && (request > field.limit || (setting == TB4117Palette && request == 0))) {
+        return kIOReturnBadArgument;
+    }
     uint8_t bytes[29]{};
     auto status = readCameraField(ivars, field, bytes);
     if (status != kIOReturnSuccess) {

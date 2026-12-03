@@ -17,7 +17,9 @@ enum {
     TB4117Contrast,
     TB4117Palette,
     TB4117Flip,
-    TB4117SettingCount
+    TB4117SettingCount,
+    TB4117CalibrateManually = TB4117SettingCount,
+    TB4117CalibrateBackground
 };
 
 enum {
