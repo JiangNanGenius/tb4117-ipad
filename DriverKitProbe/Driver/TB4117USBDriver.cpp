@@ -7,6 +7,7 @@
 #include <DriverKit/IOLib.h>
 #include <USBDriverKit/IOUSBHostInterface.h>
 #include <USBDriverKit/IOUSBHostPipe.h>
+#include <USBDriverKit/USBDriverKit.h>
 #include <string.h>
 
 struct TB4117USBDriver_IVars {
