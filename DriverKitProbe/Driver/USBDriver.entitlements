@@ -8,9 +8,7 @@
 	<array>
 		<dict>
 			<key>idVendor</key>
-			<integer>11231</integer>
-			<key>idProduct</key>
-			<integer>257</integer>
+			<string>*</string>
 		</dict>
 	</array>
 </dict>
