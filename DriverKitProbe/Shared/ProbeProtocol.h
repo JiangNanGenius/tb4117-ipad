@@ -55,7 +55,8 @@ enum {
     TB4117StageOpenDevice,
     TB4117StageReadConfigurations,
     TB4117StageSetConfiguration,
-    TB4117StageNoVideoProfile
+    TB4117StageNoVideoProfile,
+    TB4117StageSelectAlternate
 };
 
 #endif

@@ -155,7 +155,7 @@ kern_return_t negotiateVideo(TB4117USBDriver_IVars* state, unsigned startingInde
     const auto& descriptors = state->descriptors;
     const auto mjpeg = descriptors.mjpeg.format ? descriptors.mjpeg :
                        uvc::Mode{2, 2, uvc::Interval30FPS};
-    auto status = kIOReturnUnsupported;
+    kern_return_t status = kIOReturnUnsupported;
     if (startingIndex == 0) {
         // 26 bytes with no hint or GET_MAX matches the sequence tested on 2BDF:0101.
         status = negotiate(state, {mjpeg, uvc::LegacyControlSize, false}, 0);
@@ -365,9 +365,7 @@ kern_return_t openVideoStream(TB4117USBDriver_IVars* state, unsigned startingInd
     }
 
     state->info[TB4117InfoStage] = TB4117StageOpen;
-    auto alternate = state->descriptors.endpointAlternate;
-    status = alternate != 0 ? state->interface->Open(client, kUSBHostOpenOptionSelectAlternateSetting, &alternate) :
-                             state->interface->Open(client, 0, nullptr);
+    status = state->interface->Open(client, 0, nullptr);
     if (status != kIOReturnSuccess) {
         return status;
     }
@@ -376,7 +374,13 @@ kern_return_t openVideoStream(TB4117USBDriver_IVars* state, unsigned startingInd
         closeVideoInterface(state, client);
         return kIOReturnNoDevice;
     }
-    status = prepareVideoInput(state);
+    if (state->descriptors.endpointAlternate != 0) {
+        state->info[TB4117InfoStage] = TB4117StageSelectAlternate;
+        status = state->interface->SelectAlternateSetting(state->descriptors.endpointAlternate);
+    }
+    if (status == kIOReturnSuccess) {
+        status = prepareVideoInput(state);
+    }
     if (status == kIOReturnSuccess) {
         state->info[TB4117InfoStage] = TB4117StageStreaming;
     } else {

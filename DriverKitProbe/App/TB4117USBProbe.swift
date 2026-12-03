@@ -463,7 +463,8 @@ private enum USBPreview {
         let usbStages = ["未知", "打开 USB 接口", "查找视频端点", "设置 UVC PROBE",
                          "读取 UVC PROBE", "提交 UVC COMMIT", "分配接收缓冲区",
                          "视频端点已就绪", "从 USB 设备查找视频接口", "打开整个 USB 设备",
-                         "读取 USB 配置描述符", "选择视频 USB 配置", "没有更多匹配的视频档位"]
+                         "读取 USB 配置描述符", "选择视频 USB 配置", "没有更多匹配的视频档位",
+                         "选择视频接口备用设置"]
         var lines = [installationReport(), "USB 2BDF:0101 · 视频接口 1"]
 
         if info.hostStage != UInt32(TB4117HostComplete) {
