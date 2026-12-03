@@ -4,20 +4,30 @@
 #define TB4117_DRIVER_NAME "com.jiangnangenius.tb4117usbprobe.driver"
 
 enum {
-    TB4117ProbeReadReceipt = 0,
-    TB4117ReceiptStage = 0,
-    TB4117ReceiptStatus,
-    TB4117ReceiptDeclaredLength,
-    TB4117ReceiptReceivedLength,
-    TB4117ReceiptVersion,
-    TB4117ReceiptCount
+    TB4117ReadStreamInfo = 0,
+    TB4117ReadVideoPayload = 1,
+    TB4117PayloadCapacity = 65536
+};
+
+enum {
+    TB4117InfoStage = 0,
+    TB4117InfoStatus,
+    TB4117InfoEndpoint,
+    TB4117InfoFormat,
+    TB4117InfoFrame,
+    TB4117InfoInterval,
+    TB4117InfoMaxPayload,
+    TB4117InfoCount
 };
 
 enum {
     TB4117StageOpen = 1,
-    TB4117StageReadLength,
-    TB4117StageReadVersion,
-    TB4117StageComplete
+    TB4117StageFindEndpoint,
+    TB4117StageProbeSet,
+    TB4117StageProbeGet,
+    TB4117StageCommit,
+    TB4117StageAllocate,
+    TB4117StageStreaming
 };
 
 #endif

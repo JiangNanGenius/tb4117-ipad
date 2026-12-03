@@ -1,74 +1,258 @@
+import ImageIO
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 @main
 struct TB4117USBProbeApp: App {
     var body: some Scene {
-        WindowGroup { USBProbeView() }
+        WindowGroup { USBPreviewView() }
     }
 }
 
-private struct USBProbeView: View {
-    @State private var report: String?
-    @State private var checking = false
+private struct USBPreviewView: View {
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var requested = false
+    @State private var frame: CGImage?
+    @State private var message = "连接模组后开始预览"
+    @State private var report = ""
 
     var body: some View {
         NavigationStack {
-            List {
-                Section {
-                    Text("在「设置 → 通用 → 驱动程序」启用 TB4117 USB Probe，再重新插入模组。")
-                    Button("检查 USB 驱动", systemImage: "cable.connector") {
-                        checking = true
-                        Task {
-                            let receipt = await Task.detached { TB4117CheckDriver() }.value
-                            report = describe(receipt)
-                            checking = false
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    ZStack {
+                        Color.black
+                        if let frame {
+                            Image(decorative: frame, scale: 1, orientation: .up)
+                                .resizable()
+                                .interpolation(.none)
+                                .scaledToFit()
+                                .accessibilityLabel("实时热像")
+                        } else {
+                            Text(message)
+                                .multilineTextAlignment(.center)
+                                .foregroundStyle(.white)
+                                .padding()
                         }
                     }
-                    .disabled(checking)
+                    .aspectRatio(1, contentMode: .fit)
+                    .clipShape(.rect(cornerRadius: 12))
 
-                    if let report {
-                        Text(report).font(.system(.body, design: .monospaced)).textSelection(.enabled)
-                        Button("复制诊断", systemImage: "doc.on.doc") {
-                            UIPasteboard.general.string = report
+                    HStack {
+                        Button(requested ? "停止预览" : "开始预览",
+                               systemImage: requested ? "stop.fill" : "play.fill") {
+                            if requested {
+                                stopPreview()
+                            } else {
+                                requested = true
+                            }
                         }
+                        .buttonStyle(.borderedProminent)
+                        if !report.isEmpty {
+                            Button("复制诊断", systemImage: "doc.on.doc") {
+                                UIPasteboard.general.string = report
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+
+                    if !requested && report.isEmpty {
+                        Text("在「设置 → 通用 → 驱动程序」启用 TB4117 USB Probe，再重新插入模组。")
+                            .foregroundStyle(.secondary)
+                    }
+                    if !report.isEmpty {
+                        Text(report)
+                            .font(.system(.footnote, design: .monospaced))
+                            .textSelection(.enabled)
                     }
                 }
+                .frame(maxWidth: 540)
+                .padding()
+                .frame(maxWidth: .infinity)
             }
-            .navigationTitle("TB4117 USB Probe")
+            .navigationTitle("TB‑4117 热像")
+        }
+        .task(id: requested) {
+            guard requested else { return }
+            frame = nil
+            report = ""
+            message = "正在连接 USB 视频驱动…"
+            for await update in USBPreview.updates() {
+                guard !Task.isCancelled else { return }
+                if let image = update.image { frame = image }
+                if let diagnostic = update.report { report = diagnostic }
+                if let state = update.message { message = state }
+                if update.finished {
+                    frame = nil
+                    requested = false
+                }
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background && requested { stopPreview() }
         }
     }
 
-    private func describe(_ receipt: TB4117HostReceipt) -> String {
-        var lines = ["USB 2BDF:0101 · 控制接口 0"]
-        switch receipt.hostStage {
-        case UInt32(TB4117HostMatch):
-            lines.append("未找到已注册的驱动服务")
-        case UInt32(TB4117HostOpen):
-            lines.append("驱动已匹配，打开 UserClient 失败")
-        case UInt32(TB4117HostRead):
-            lines.append("UserClient 已打开，读取诊断失败")
-        case UInt32(TB4117HostComplete):
-            lines.append("驱动已匹配，UserClient 可读")
-            let stages = ["未知", "打开 USB 接口", "读取协议版本长度", "读取协议版本", "读取完成"]
-            let stage = Int(receipt.usbStage)
-            lines += [
-                "USB 阶段   \(stages.indices.contains(stage) ? stages[stage] : "未知")",
-                "USB 状态   \(String(format: "0x%08X", receipt.usbStatus))",
-                "声明长度   \(receipt.declaredLength)",
-                "实收字节   \(receipt.receivedLength)"
-            ]
-            if receipt.usbStage == UInt32(TB4117StageComplete) {
-                let bytes = [0, 8, 16, 24].map { UInt8(truncatingIfNeeded: receipt.version >> $0) }
-                let version = bytes.prefix(while: { (32...126).contains($0) })
-                lines.append("协议版本   \(String(decoding: version, as: UTF8.self))")
-                lines.append("返回字节   \(bytes.map { String(format: "%02X", $0) }.joined(separator: " "))")
+    private func stopPreview() {
+        frame = nil
+        message = "预览已停止"
+        requested = false
+    }
+}
+
+private enum USBPreview {
+    struct Update: Sendable {
+        var image: CGImage?
+        var report: String?
+        var message: String?
+        var finished = false
+    }
+
+    static func updates() -> AsyncStream<Update> {
+        AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            let worker = Task.detached(priority: .userInitiated) {
+                await readVideo(continuation)
             }
-            return lines.joined(separator: "\n")
-        default:
-            lines.append("收到未知的宿主状态")
+            continuation.onTermination = { _ in worker.cancel() }
         }
-        lines.append("IOKit 状态 \(String(format: "0x%08X", receipt.hostStatus))")
+    }
+
+    private static func readVideo(_ updates: AsyncStream<Update>.Continuation) async {
+        defer { updates.finish() }
+        var connection: UInt32 = 0
+        let info = TB4117Open(&connection)
+        defer { TB4117Close(connection) }
+        let connectionReport = describe(info)
+        guard info.hostStage == UInt32(TB4117HostComplete),
+              info.usbStage == UInt32(TB4117StageStreaming), info.usbStatus == 0 else {
+            updates.yield(Update(report: connectionReport, message: "无法打开 USB 视频流", finished: true))
+            return
+        }
+
+        var buffer = [UInt8](repeating: 0, count: Int(TB4117PayloadCapacity))
+        var assembler = UVCJPEGAssembler()
+        var payloads = 0
+        var frames = 0
+        var decodeFailures = 0
+        var lastReadSize = 0
+        var lastDimensions = ""
+        var firstPayload = ""
+        var report = connectionReport
+        let clock = ContinuousClock()
+        var lastFrame = clock.now
+        var lastStats = clock.now
+        var lastReportFrames = 0
+
+        updates.yield(Update(report: report, message: "正在等待 USB 视频帧…"))
+        while !Task.isCancelled {
+            let result = buffer.withUnsafeMutableBytes {
+                TB4117ReadPayload(connection, $0.baseAddress, $0.count)
+            }
+            if Task.isCancelled { return }
+            if result.status != 0 && result.retry == 0 {
+                let error = String(format: "0x%08X", result.status)
+                updates.yield(Update(report: report + "\n读取错误 \(error)",
+                                     message: "USB 视频流已中断", finished: true))
+                return
+            }
+
+            var image: CGImage?
+            if result.length != 0 {
+                payloads += 1
+                lastReadSize = Int(result.length)
+                if firstPayload.isEmpty {
+                    firstPayload = buffer.prefix(min(lastReadSize, 16)).map {
+                        String(format: "%02X", $0)
+                    }.joined(separator: " ")
+                }
+                let jpeg = buffer.withUnsafeBytes {
+                    assembler.consume(UnsafeRawBufferPointer(rebasing: $0[..<lastReadSize]))
+                }
+                if let jpeg {
+                    image = decodeJPEG(jpeg)
+                    if let image {
+                        lastDimensions = "\(image.width)×\(image.height)"
+                        frames += 1
+                        lastFrame = clock.now
+                    } else {
+                        decodeFailures += 1
+                    }
+                }
+            } else {
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+
+            let now = clock.now
+            let elapsed = lastStats.duration(to: now)
+            let refreshReport = elapsed >= .seconds(1) || (frames == 1 && lastReportFrames == 0)
+            if refreshReport {
+                let interval = elapsed.components
+                let seconds = Double(interval.seconds) + Double(interval.attoseconds) / 1e18
+                let fps = seconds >= 0.9 ? String(format: "%.1f fps", Double(frames - lastReportFrames) / seconds) : "测量中"
+                report = connectionReport + """
+
+                JPEG 解码 \(frames) 帧 · \(fps)
+                USB 载荷 \(payloads) 个 · 最近 \(lastReadSize) 字节
+                无效头 \(assembler.invalidHeaders) · 设备 ERR \(assembler.deviceErrorFlags)
+                丢弃残帧 \(assembler.discardedFrames) · 解码失败 \(decodeFailures)
+                最近读取状态 \(String(format: "0x%08X", result.status))
+                首个载荷头 \(firstPayload.isEmpty ? "—" : firstPayload)
+                """
+                if !lastDimensions.isEmpty {
+                    report += "\nJPEG 尺寸 \(lastDimensions)"
+                }
+                lastStats = now
+                lastReportFrames = frames
+            }
+
+            if lastFrame.duration(to: now) >= .seconds(6) {
+                let state = payloads == 0 ? "未收到 USB 视频载荷" : "未收到可解码的 JPEG 帧"
+                updates.yield(Update(report: report, message: state, finished: true))
+                return
+            }
+            if let image {
+                // Include the report so the newest frame can replace any queued update.
+                updates.yield(Update(image: image, report: report))
+            } else if refreshReport {
+                updates.yield(Update(report: report))
+            }
+        }
+    }
+
+    private static func decodeJPEG(_ data: Data) -> CGImage? {
+        let options = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetType(source) as String? == UTType.jpeg.identifier,
+              CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete,
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as NSDictionary?,
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int,
+              (1...1280).contains(width), (1...1280).contains(height) else {
+            return nil
+        }
+        return CGImageSourceCreateImageAtIndex(source, 0, options)
+    }
+
+    private static func describe(_ info: TB4117StreamInfo) -> String {
+        var lines = ["USB 2BDF:0101 · 视频接口 1"]
+        if info.hostStage != UInt32(TB4117HostComplete) {
+            let stages = ["未找到已注册的驱动服务", "打开 UserClient", "读取驱动状态"]
+            let stage = Int(info.hostStage)
+            lines.append(stages.indices.contains(stage) ? stages[stage] : "宿主状态未知")
+            lines.append(String(format: "IOKit 0x%08X", info.hostStatus))
+            return lines.joined(separator: "\n")
+        }
+
+        let stages = ["未知", "打开 USB 接口", "查找视频端点", "设置 UVC PROBE",
+                      "读取 UVC PROBE", "提交 UVC COMMIT", "分配接收缓冲区", "视频端点已就绪"]
+        let stage = Int(info.usbStage)
+        lines.append(stages.indices.contains(stage) ? stages[stage] : "驱动状态未知")
+        lines.append(String(format: "USB 0x%08X · 端点 0x%02X", info.usbStatus, info.endpoint))
+        if info.format != 0 {
+            lines.append("UVC 格式/帧 \(info.format)/\(info.frame) · 间隔 \(info.interval) × 100 ns")
+            lines.append("设备报告最大载荷 \(info.maxPayload) 字节")
+        }
         return lines.joined(separator: "\n")
     }
 }

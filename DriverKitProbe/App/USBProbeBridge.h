@@ -2,6 +2,7 @@
 #define TB4117_USB_PROBE_BRIDGE_H
 
 #include <stdint.h>
+#include <stddef.h>
 #include "../Shared/ProbeProtocol.h"
 
 enum {
@@ -16,11 +17,21 @@ typedef struct {
     uint32_t hostStatus;
     uint32_t usbStage;
     uint32_t usbStatus;
-    uint32_t declaredLength;
-    uint32_t receivedLength;
-    uint32_t version;
-} TB4117HostReceipt;
+    uint32_t endpoint;
+    uint32_t format;
+    uint32_t frame;
+    uint32_t interval;
+    uint32_t maxPayload;
+} TB4117StreamInfo;
 
-TB4117HostReceipt TB4117CheckDriver(void);
+typedef struct {
+    uint32_t status;
+    uint32_t length;
+    uint32_t retry;
+} TB4117PayloadResult;
+
+TB4117StreamInfo TB4117Open(uint32_t* connection);
+TB4117PayloadResult TB4117ReadPayload(uint32_t connection, void* bytes, size_t capacity);
+void TB4117Close(uint32_t connection);
 
 #endif
