@@ -49,6 +49,7 @@ struct ThermalWorkspace: View {
     @Environment(\.openURL) private var openURL
     @Environment(\.dynamicTypeSize) private var dynamicType
     @AppStorage("tb4117.thermalOrientation") private var thermalOrientation: ThermalOrientation = .original
+    @AppStorage("tb4117.uprightOSD") private var uprightOSD = false
     @State private var page: ThermalPage
     @State private var session = ThermalSession()
     @State private var controls = ThermalControlModel()
@@ -114,7 +115,7 @@ struct ThermalWorkspace: View {
     private func screen(width: CGFloat, height: CGFloat) -> some View {
         switch page {
         case .preview:
-            ThermalMonitor(session: session, orientation: $thermalOrientation,
+            ThermalMonitor(session: session, orientation: $thermalOrientation, uprightOSD: $uprightOSD,
                            wide: width >= 790 && !dynamicType.isAccessibilitySize,
                            height: height, onPreview: togglePreview, onSettings: openDriverSettings,
                            onDiagnostics: { page = .diagnostics }) {
@@ -125,6 +126,7 @@ struct ThermalWorkspace: View {
             }
         case .alignment:
             ThermalAlignment(session: session, width: width, height: height, orientation: thermalOrientation,
+                             uprightOSD: uprightOSD,
                              onStartThermal: startThermal, onSettings: openDriverSettings)
         case .controls:
             ThermalControls(model: controls, enabled: session.deviceReady && !session.capturing,
@@ -132,7 +134,7 @@ struct ThermalWorkspace: View {
                 page = .preview
             }
         case .measurement:
-            ThermalMeasurement(session: session, orientation: thermalOrientation,
+            ThermalMeasurement(session: session, orientation: thermalOrientation, uprightOSD: uprightOSD,
                                wide: width >= 790 && !dynamicType.isAccessibilitySize,
                                height: height, onPreview: { page = .preview }) {
                 Task { await session.captureSnapshot() }
@@ -301,12 +303,14 @@ final class ThermalSession {
     struct Capture: Sendable {
         let data: ThermalSnapshot
         let image: CGImage
+        var osd: ThermalOSD? = nil
     }
 
     private(set) var previewRequest: UUID?
     private(set) var phase: Phase = .idle
     private(set) var liveFrame: CGImage?
     private var liveFrameArrival: ContinuousClock.Instant?
+    private(set) var liveOSD: ThermalOSD?
     private(set) var liveJPEG: Data?
     private(set) var framesPerSecond: Double?
     private(set) var report = ""
@@ -321,7 +325,7 @@ final class ThermalSession {
 
     var fusionFrame: FusionFrame? {
         guard let liveFrame, let liveFrameArrival else { return nil }
-        return FusionFrame(image: liveFrame, arrival: liveFrameArrival)
+        return FusionFrame(image: liveFrame, arrival: liveFrameArrival, osd: liveOSD)
     }
 
     func startPreview() {
@@ -329,6 +333,7 @@ final class ThermalSession {
         phase = .connecting
         liveFrame = nil
         liveFrameArrival = nil
+        liveOSD = nil
         liveJPEG = nil
         framesPerSecond = nil
         capture = nil
@@ -343,6 +348,7 @@ final class ThermalSession {
         previewRequest = nil
         liveFrame = nil
         liveFrameArrival = nil
+        liveOSD = nil
         liveJPEG = nil
         framesPerSecond = nil
         phase = .idle
@@ -356,12 +362,13 @@ final class ThermalSession {
             if let stateMessage = update.message, message != stateMessage { message = stateMessage }
             if let fps = update.framesPerSecond { framesPerSecond = fps }
             if let snapshot = update.snapshot, let image = update.image {
-                capture = Capture(data: snapshot, image: image)
+                capture = Capture(data: snapshot, image: image, osd: update.osd)
                 selectedPoint = nil
                 captureError = nil
             } else if let image = update.image {
                 liveFrame = image
                 liveFrameArrival = update.frameArrival
+                liveOSD = update.osd
                 liveJPEG = update.jpeg
                 if phase != .live { phase = .live }
             }
@@ -369,6 +376,7 @@ final class ThermalSession {
                 phase = update.snapshotMode ? .snapshot : .failed
                 liveFrame = nil
                 liveFrameArrival = nil
+                liveOSD = nil
                 liveJPEG = nil
                 framesPerSecond = nil
                 previewRequest = nil
@@ -391,7 +399,7 @@ final class ThermalSession {
             guard let snapshot, let image = USBPreview.decodeJPEG(snapshot.jpeg) else {
                 return (nil as Capture?, status)
             }
-            return (Capture(data: snapshot, image: image), status)
+            return (Capture(data: snapshot, image: image, osd: ThermalOSD.extract(from: image)), status)
         }.value
         if let newCapture {
             capture = newCapture

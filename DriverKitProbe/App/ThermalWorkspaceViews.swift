@@ -193,9 +193,62 @@ extension ThermalOrientation {
     }
 }
 
+struct ThermalImageSurface: View {
+    let image: CGImage
+    let orientation: ThermalOrientation
+    let osd: ThermalOSD?
+
+    var body: some View {
+        let source = FusionImageSize(width: image.width, height: image.height)
+        let display = orientation.displaySize(source)
+        Image(decorative: image, scale: 1, orientation: orientation.imageOrientation)
+            .resizable()
+            .interpolation(.none)
+            .aspectRatio(CGFloat(display.width) / CGFloat(display.height), contentMode: .fit)
+            .overlay {
+                if let bounds = osd?.bounds {
+                    GeometryReader { geometry in
+                        let first = orientation.displayPixel(FusionPixel(x: bounds.x, y: bounds.y), in: source)
+                        let corner = FusionPixel(x: bounds.x + bounds.width - 1, y: bounds.y + bounds.height - 1)
+                        let last = orientation.displayPixel(corner, in: source)
+                        let xScale = geometry.size.width / CGFloat(display.width)
+                        let yScale = geometry.size.height / CGFloat(display.height)
+                        ThermalTheme.inset
+                            .frame(width: CGFloat(abs(last.x - first.x) + 1) * xScale,
+                                   height: CGFloat(abs(last.y - first.y) + 1) * yScale)
+                            .position(x: CGFloat(first.x + last.x + 1) * xScale / 2,
+                                      y: CGFloat(first.y + last.y + 1) * yScale / 2)
+                    }
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                }
+            }
+    }
+}
+
+struct ThermalOSDBadge: View {
+    let osd: ThermalOSD
+
+    var body: some View {
+        Image(decorative: osd.glyphs, scale: 1)
+            .renderingMode(.template)
+            .resizable()
+            .interpolation(.none)
+            .scaledToFit()
+            .frame(height: 15)
+            .foregroundStyle(ThermalTheme.green)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(ThermalTheme.inset.opacity(0.94), in: Capsule())
+            .allowsHitTesting(false)
+            .accessibilityLabel("模组温度叠字")
+    }
+}
+
 struct ThermalMonitor: View {
     let session: ThermalSession
     @Binding var orientation: ThermalOrientation
+    @Binding var uprightOSD: Bool
     let wide: Bool
     let height: CGFloat
     let onPreview: () -> Void
@@ -229,7 +282,7 @@ struct ThermalMonitor: View {
 
     private var monitor: some View {
         VStack(spacing: 0) {
-            Viewport(session: session, orientation: orientation)
+            Viewport(session: session, orientation: orientation, uprightOSD: uprightOSD)
                 .frame(height: min(640, max(280, height * (wide ? 0.70 : 0.57))))
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 14) {
@@ -258,6 +311,8 @@ struct ThermalMonitor: View {
                     Text(direction.title).tag(direction)
                 }
             }
+            Divider()
+            Toggle("温度叠字横排", isOn: $uprightOSD)
         } label: {
             Label(orientation == .original ? "旋转画面" : orientation.title, systemImage: "rotate.right")
         }
@@ -337,16 +392,23 @@ struct ThermalMonitor: View {
 private struct Viewport: View {
     let session: ThermalSession
     let orientation: ThermalOrientation
+    let uprightOSD: Bool
+
+    private var osd: ThermalOSD? {
+        guard uprightOSD, orientation != .original else { return nil }
+        if session.liveFrame != nil { return session.liveOSD }
+        return session.phase == .snapshot ? session.capture?.osd : nil
+    }
 
     var body: some View {
         ZStack {
             ThermalTheme.previewBackground
             if let frame = session.liveFrame {
-                fittedImage(frame)
+                ThermalImageSurface(image: frame, orientation: orientation, osd: osd)
                     .scaleEffect(CGFloat(session.zoom))
                     .accessibilityLabel("模组实时热像")
             } else if session.phase == .snapshot, let capture = session.capture {
-                fittedImage(capture.image)
+                ThermalImageSurface(image: capture.image, orientation: orientation, osd: osd)
                     .accessibilityLabel("最近一次测温快照")
             } else {
                 standby
@@ -366,14 +428,9 @@ private struct Viewport: View {
                 .background(ThermalTheme.inset.opacity(0.94), in: Capsule())
                 .padding(21)
         }
-    }
-
-    private func fittedImage(_ frame: CGImage) -> some View {
-        let dimensions = orientation.displaySize(FusionImageSize(width: frame.width, height: frame.height))
-        return Image(decorative: frame, scale: 1, orientation: orientation.imageOrientation)
-            .resizable()
-            .interpolation(.none)
-            .aspectRatio(CGFloat(dimensions.width) / CGFloat(dimensions.height), contentMode: .fit)
+        .overlay(alignment: .bottomLeading) {
+            if let osd { ThermalOSDBadge(osd: osd).padding(21) }
+        }
     }
 
     private var standby: some View {

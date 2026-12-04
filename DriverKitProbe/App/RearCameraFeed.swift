@@ -5,6 +5,7 @@ import Foundation
 struct FusionFrame: Sendable {
     let image: CGImage
     let arrival: ContinuousClock.Instant
+    var osd: ThermalOSD? = nil
 
     var size: FusionImageSize { FusionImageSize(width: image.width, height: image.height) }
 }

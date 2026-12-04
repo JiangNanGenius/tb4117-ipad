@@ -39,6 +39,7 @@ struct ThermalPoint {
 struct ThermalMeasurement: View {
     let session: ThermalSession
     let orientation: ThermalOrientation
+    let uprightOSD: Bool
     let wide: Bool
     let height: CGFloat
     let onPreview: () -> Void
@@ -91,7 +92,7 @@ struct ThermalMeasurement: View {
                     .font(.system(.caption, design: .monospaced))
                     .foregroundStyle(ThermalTheme.muted)
             }
-            SnapshotImage(capture: capture, orientation: orientation, selected: Binding(
+            SnapshotImage(capture: capture, orientation: orientation, uprightOSD: uprightOSD, selected: Binding(
                 get: { session.selectedPoint },
                 set: { session.selectedPoint = $0 }
             ))
@@ -174,6 +175,7 @@ private struct TemperatureReading: View {
 private struct SnapshotImage: View {
     let capture: ThermalSession.Capture
     let orientation: ThermalOrientation
+    let uprightOSD: Bool
     @Binding var selected: ThermalPoint?
 
     var body: some View {
@@ -186,9 +188,8 @@ private struct SnapshotImage: View {
                             geometry.size.height / CGFloat(displayedImage.height))
             let width = CGFloat(displayedImage.width) * scale
             let height = CGFloat(displayedImage.height) * scale
-            Image(decorative: image, scale: 1, orientation: orientation.imageOrientation)
-                .resizable()
-                .interpolation(.none)
+            let osd = uprightOSD && orientation != .original ? capture.osd : nil
+            ThermalImageSurface(image: image, orientation: orientation, osd: osd)
                 .frame(width: width, height: height)
                 .contentShape(Rectangle())
                 .gesture(SpatialTapGesture().onEnded { tap in
@@ -209,6 +210,9 @@ private struct SnapshotImage: View {
                             .allowsHitTesting(false)
                             .accessibilityHidden(true)
                     }
+                }
+                .overlay(alignment: .bottomLeading) {
+                    if let osd { ThermalOSDBadge(osd: osd).padding(8) }
                 }
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("热像测温图")

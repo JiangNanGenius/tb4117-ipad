@@ -6,6 +6,7 @@ struct ThermalAlignment: View {
     let width: CGFloat
     let height: CGFloat
     let orientation: ThermalOrientation
+    let uprightOSD: Bool
     let onStartThermal: () -> Void
     let onSettings: () -> Void
 
@@ -129,7 +130,8 @@ struct ThermalAlignment: View {
         let panelHeight = min(310, max(180, height * (wide ? 0.43 : 0.28)))
         return layout {
             AlignmentSource(title: "iPad 后摄", symbol: "camera", frame: rear, height: panelHeight,
-                            status: rearStatus, orientation: .original, points: $rearPoints, marking: frozen != nil) {
+                            status: rearStatus, orientation: .original, uprightOSD: false,
+                            points: $rearPoints, marking: frozen != nil) {
                 if needsPermission {
                     Button("打开相机设置", systemImage: "gearshape", action: onSettings)
                         .buttonStyle(ThermalActionStyle())
@@ -137,7 +139,8 @@ struct ThermalAlignment: View {
             }
             AlignmentSource(title: "TB‑4117 热像", symbol: "viewfinder", frame: thermal, height: panelHeight,
                             status: session.phase == .snapshot ? "可定格一张测温快照。" : session.message,
-                            orientation: orientation, points: $thermalPoints, marking: frozen != nil) {
+                            orientation: orientation, uprightOSD: uprightOSD,
+                            points: $thermalPoints, marking: frozen != nil) {
                 if rearRequested && session.previewRequest == nil {
                     Button("重试热像", systemImage: "arrow.clockwise", action: onStartThermal)
                         .buttonStyle(ThermalActionStyle())
@@ -148,7 +151,8 @@ struct ThermalAlignment: View {
     }
 
     private func overlayPanel(rear: FusionFrame, thermal: FusionFrame, fit: FusionCalibration) -> some View {
-        VStack(alignment: .leading, spacing: 13) {
+        let osd = uprightOSD ? thermal.osd : nil
+        return VStack(alignment: .leading, spacing: 13) {
             GeometryReader { geometry in
                 let rect = fitImage(rear.size, in: geometry.size)
                 let layerWidth = rect.width * fit.scale
@@ -158,9 +162,7 @@ struct ThermalAlignment: View {
                         .resizable()
                         .frame(width: rect.width, height: rect.height)
                         .position(x: rect.midX, y: rect.midY)
-                    Image(decorative: thermal.image, scale: 1)
-                        .resizable()
-                        .interpolation(.none)
+                    ThermalImageSurface(image: thermal.image, orientation: .original, osd: osd)
                         .frame(width: layerWidth, height: layerWidth * Double(thermal.size.height) / Double(thermal.size.width))
                         .scaleEffect(x: fit.mirror ? -1 : 1, y: 1)
                         .rotationEffect(.degrees(fit.rotation))
@@ -174,6 +176,9 @@ struct ThermalAlignment: View {
                 }
             }
             .frame(height: min(490, max(225, height * 0.57)))
+            .overlay(alignment: .bottomLeading) {
+                if let osd { ThermalOSDBadge(osd: osd).padding(12) }
+            }
             .background(ThermalTheme.inset)
             .clipShape(.rect(cornerRadius: 11))
             .accessibilityLabel("后摄与热像叠加画面")
@@ -357,7 +362,8 @@ struct ThermalAlignment: View {
             notice = (session.captureError ?? "未能定格两路，请重试。", true)
             return
         }
-        setFrozen(rear: latestRear, thermal: FusionFrame(image: capture.image, arrival: .now), thermalStill: true)
+        let thermal = FusionFrame(image: capture.image, arrival: .now, osd: capture.osd)
+        setFrozen(rear: latestRear, thermal: thermal, thermalStill: true)
     }
 
     private func setFrozen(rear: FusionFrame, thermal: FusionFrame, thermalStill: Bool) {
@@ -403,6 +409,7 @@ private struct AlignmentSource<Actions: View>: View {
     let height: CGFloat
     let status: String
     let orientation: ThermalOrientation
+    let uprightOSD: Bool
     @Binding var points: [FusionPixel]
     let marking: Bool
     @ViewBuilder let actions: () -> Actions
@@ -450,9 +457,8 @@ private struct AlignmentSource<Actions: View>: View {
     private func image(_ frame: FusionFrame, in container: CGSize) -> some View {
         let dimensions = orientation.displaySize(frame.size)
         let rect = fitImage(dimensions, in: container)
-        return Image(decorative: frame.image, scale: 1, orientation: orientation.imageOrientation)
-            .resizable()
-            .interpolation(.none)
+        let osd = uprightOSD && orientation != .original ? frame.osd : nil
+        return ThermalImageSurface(image: frame.image, orientation: orientation, osd: osd)
             .frame(width: rect.width, height: rect.height)
             .contentShape(Rectangle())
             .onTapGesture(coordinateSpace: .local) { point in
@@ -475,6 +481,9 @@ private struct AlignmentSource<Actions: View>: View {
                         .position(x: x, y: y)
                         .allowsHitTesting(false)
                 }
+            }
+            .overlay(alignment: .bottomLeading) {
+                if let osd { ThermalOSDBadge(osd: osd).padding(8) }
             }
             .position(x: rect.midX, y: rect.midY)
             .accessibilityLabel(title)

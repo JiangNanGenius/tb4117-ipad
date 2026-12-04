@@ -15,6 +15,7 @@ enum USBPreview {
         var message: String?
         var framesPerSecond: Double?
         var frameArrival: ContinuousClock.Instant?
+        var osd: ThermalOSD?
         var snapshot: ThermalSnapshot?
         var snapshotMode = false
         var finished = false
@@ -104,7 +105,8 @@ enum USBPreview {
                 report += "\n测温快照 \(snapshot.width)×\(snapshot.height)"
                 updates.yield(Update(image: image, report: report,
                                      message: "实时流暂不可用，已显示测温快照。",
-                                     snapshot: snapshot, snapshotMode: true, finished: true))
+                                     osd: ThermalOSD.extract(from: image), snapshot: snapshot,
+                                     snapshotMode: true, finished: true))
             } else {
                 report += "\n测温快照 \(status == 0 ? "数据无法解析" : String(format: "0x%08X", status))"
                 updates.yield(Update(report: report, message: failure, snapshotMode: true, finished: true))
@@ -263,7 +265,8 @@ enum USBPreview {
             if let image {
                 // Include the report so the newest frame can replace any queued update.
                 updates.yield(Update(image: image, jpeg: imageJPEG, report: report,
-                                     framesPerSecond: sampledFPS, frameArrival: lastFrame))
+                                     framesPerSecond: sampledFPS, frameArrival: lastFrame,
+                                     osd: ThermalOSD.extract(from: image)))
             } else if refreshReport {
                 updates.yield(Update(report: report, framesPerSecond: sampledFPS))
             }
