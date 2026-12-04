@@ -175,6 +175,9 @@ final class CameraMedia {
                 audioActive = audio != nil
                 recordingStarted = .now
                 phase = .recording
+                if FusionTiming.isRecent(frame.arrival, now: .now) {
+                    _ = recording.offer(frame, originals: originals)
+                }
                 healthCheck = Task {
                     while !Task.isCancelled, phase == .recording {
                         try? await Task.sleep(for: .milliseconds(200))
@@ -283,7 +286,7 @@ private final class MovieRecording: @unchecked Sendable {
         }
         self.folder = folder
         self.queue = queue
-        armedAt = CaptureClock.now
+        armedAt = frame.time
     }
 
     func offer(_ frame: CameraFrame, originals: CameraOriginals?) -> Bool {
@@ -297,6 +300,10 @@ private final class MovieRecording: @unchecked Sendable {
             queue.async {
                 defer { self.guardLock.withLock { self.pending -= 1 } }
                 let time = CMTime(seconds: frame.time, preferredTimescale: 60_000)
+                guard self.writers.allSatisfy({ $0.begin(at: time) }) else {
+                    self.guardLock.withLock { self.problem = true }
+                    return
+                }
                 var pixels: [CVPixelBuffer] = []
                 for (writer, source) in zip(self.writers, sources) {
                     guard let buffer = writer.prepare(source.image, at: time) else { return }
@@ -490,19 +497,22 @@ final class MovieFileWriter: @unchecked Sendable {
 
     private func appendVideo(_ frame: CameraFrame) {
         let time = CMTime(seconds: frame.time, preferredTimescale: 60_000)
-        if let pixels = prepare(frame.image, at: time) { _ = append(pixels, at: time) }
+        if begin(at: time), let pixels = prepare(frame.image, at: time) { _ = append(pixels, at: time) }
+    }
+
+    fileprivate func begin(at time: CMTime) -> Bool {
+        if firstTime != nil { return true }
+        guard writer.startWriting() else {
+            gate.withLock { hasError = true }
+            return false
+        }
+        writer.startSession(atSourceTime: time)
+        firstTime = time
+        return true
     }
 
     fileprivate func prepare(_ image: CGImage, at time: CMTime) -> CVPixelBuffer? {
         if lastTime.isNumeric, CMTimeCompare(time, lastTime) <= 0 { return nil }
-        if firstTime == nil {
-            guard writer.startWriting() else {
-                gate.withLock { hasError = true }
-                return nil
-            }
-            writer.startSession(atSourceTime: time)
-            firstTime = time
-        }
         guard input.isReadyForMoreMediaData, let pool = adaptor.pixelBufferPool else { return nil }
         var pixels: CVPixelBuffer?
         guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pixels) == kCVReturnSuccess, let pixels else { return nil }
