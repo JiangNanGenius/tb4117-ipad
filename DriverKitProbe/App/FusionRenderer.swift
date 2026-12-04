@@ -337,13 +337,11 @@ private final class MetalFusion: @unchecked Sendable {
             SIMD4(Float(below.x - start.x), Float(below.y - start.y), strength, 0),
             SIMD4(Float(thermal.width) / Float(transform.thermal.width), Float(thermal.height) / Float(transform.thermal.height), 0, 0)
         ]
-        let options: [MTKTextureLoader.Option: Any] = [.SRGB: false, .origin: MTKTextureLoader.Origin.topLeft]
         let destination = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: width,
                                                                    height: height, mipmapped: false)
         destination.storageMode = .shared
         destination.usage = .shaderWrite
-        guard let visible = try? loader.newTexture(cgImage: rear, options: options),
-              let heat = try? loader.newTexture(cgImage: thermal, options: options),
+        guard let visible = colorTexture(rear), let heat = colorTexture(thermal),
               let output = device.makeTexture(descriptor: destination),
               let job = queue.makeCommandBuffer(), let encoder = job.makeComputeCommandEncoder() else { return nil }
         encoder.setComputePipelineState(pipeline)
@@ -368,6 +366,26 @@ private final class MetalFusion: @unchecked Sendable {
             }
         }
         return FusionBitmap.image(bytes, width: width, height: height)
+    }
+
+    private func colorTexture(_ image: CGImage) -> MTLTexture? {
+        let options: [MTKTextureLoader.Option: Any] = [.SRGB: false, .origin: MTKTextureLoader.Origin.topLeft]
+        if image.colorSpace?.model == .rgb, let texture = try? loader.newTexture(cgImage: image, options: options),
+           texture.pixelFormat == .rgba8Unorm || texture.pixelFormat == .bgra8Unorm {
+            return texture
+        }
+        // A grayscale texture returns samples in R only. Expand it before computing luminance.
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: image.width,
+                                                                  height: image.height, mipmapped: false)
+        descriptor.storageMode = .shared
+        descriptor.usage = .shaderRead
+        guard let texture = device.makeTexture(descriptor: descriptor), let pixels = FusionBitmap.rgba(image) else { return nil }
+        pixels.withUnsafeBytes { storage in
+            guard let bytes = storage.baseAddress else { return }
+            texture.replace(region: MTLRegionMake2D(0, 0, image.width, image.height), mipmapLevel: 0,
+                            withBytes: bytes, bytesPerRow: image.width * 4)
+        }
+        return texture
     }
 }
 #endif

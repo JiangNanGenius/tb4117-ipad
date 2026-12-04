@@ -20,6 +20,11 @@ enum FusionLagProgress: Equatable, Sendable {
     case uncertain
     case measured(Int)
 
+    var milliseconds: Int? {
+        if case .measured(let value) = self { return value }
+        return nil
+    }
+
     var description: String {
         switch self {
         case .waitingForFrames: "自动同步 · 正在收集两路画面"

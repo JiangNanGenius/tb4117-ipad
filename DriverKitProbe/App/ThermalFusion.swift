@@ -45,6 +45,7 @@ struct ThermalCamera: View {
     @State private var hotspotTime: ContinuousClock.Instant?
     @State private var hotspotUnavailable = false
     @State private var lagAttempt = 0
+    @State private var appliedColorStrength: Float = 0.85
     @State private var temperatureRequest: UUID?
     @State private var temperatureMap: FusionTemperatureMap?
     @State private var temperatureTap: CGPoint?
@@ -115,7 +116,7 @@ struct ThermalCamera: View {
     private var wantsFusion: Bool { presentingLive && mode == .fused && session.phase == .live }
     private var rearRequest: Int? { active && (mode == .rear || wantsFusion) ? rearRefresh : nil }
     private var needsHotspot: Bool { wantsFusion && markHotspot }
-    private var baseLag: Int { min(FusionLagEstimator.maximumMilliseconds, max(0, lockedLag ?? manualLag ?? automaticLag ?? 0)) }
+    private var baseLag: Int { lockedLag ?? session.appliedFusionLag }
     private var lagRequest: LagRequest? {
         wantsFusion && manualLag == nil && !media.locked && temperatureRequest == nil ?
             LagRequest(preview: session.previewRequest, attempt: lagAttempt) : nil
@@ -177,6 +178,7 @@ struct ThermalCamera: View {
             output = nil
             clearTemperatureMap()
         }
+        .onChange(of: colorStrength, initial: true) { _, value in appliedColorStrength = Float(value) }
         .onChange(of: media.phase) { _, phase in
             if phase == .idle { lockedGeometry = nil; lockedLag = nil }
         }
@@ -184,7 +186,7 @@ struct ThermalCamera: View {
         .task(id: rearRequest) {
             if rearRequest != nil { await receiveRear() } else { rearFrames = []; rearProblem = nil }
         }
-        .task(id: presentingLive) {
+        .task(id: presentingLive ? mode : nil) {
             if presentingLive { await presentFrames() } else { output = nil }
         }
         .task(id: alignmentRequest) {
@@ -349,7 +351,7 @@ struct ThermalCamera: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else if wantsFusion, currentOutput(now) != nil, !media.locked {
                 HStack {
-                    Text(manualLag == nil ? session.lagProgress.description : "手动同步 · \(baseLag) ms")
+                    Text(session.manualFusionLag == nil ? session.lagProgress.description : "手动同步 · \(baseLag) ms")
                         .frame(maxWidth: .infinity, alignment: .leading)
                     if markHotspot, let hotspot, let hotspotTime, hotspotTime.duration(to: now) < .seconds(2) {
                         Text("模组热点 \(celsius(Float(hotspot.celsius)))")
@@ -452,6 +454,8 @@ struct ThermalCamera: View {
                 Button(manualLag == nil ? "重新自动同步" : "改用自动同步", systemImage: "timer") {
                     manualLag = nil
                     automaticLag = nil
+                    session.manualFusionLag = nil
+                    session.cachedFusionLag = nil
                     session.lagProgress = .waitingForFrames
                     lagAttempt += 1
                 }
@@ -546,7 +550,7 @@ struct ThermalCamera: View {
         defer { if temperatureRequest == request { temperatureRequest = nil } }
         guard wantsFusion, !media.locked, let geometry = lastGeometry, let rear = recentRear(.now) else { return }
         temperatureNotice = nil
-        let strength = Float(colorStrength)
+        let strength = appliedColorStrength
         let steadiness = Task {
             while !Task.isCancelled {
                 if let current = recentRear(.now) {
@@ -682,7 +686,7 @@ struct ThermalCamera: View {
             geometry = nil
             residual = nil
         }
-        let strength = mode == .fused ? Float(colorStrength) : 0
+        let strength = mode == .fused ? appliedColorStrength : 0
         let point = hotspotTime.map { $0.duration(to: now) < .seconds(2) } == true && markHotspot ? hotspot : nil
         let work = Work(rear: rear, thermal: mode == .thermal ? source : thermal, geometry: geometry, mode: mode,
                         orientation: orientation, uprightOSD: uprightOSD, hotspot: point, colorStrength: strength,
@@ -736,7 +740,7 @@ struct ThermalCamera: View {
             if mode == .fused, lastStatistics.duration(to: now) >= .seconds(1) {
                 let sorted = residuals.sorted()
                 let jitter = sorted.isEmpty ? "—" : String(format: "%.0f ms", sorted[(sorted.count - 1) * 9 / 10] * 1000)
-                let setting = manualLag != nil ? "手动同步 · \(baseLag) ms" : session.lagProgress.description
+                let setting = session.manualFusionLag != nil ? "手动同步 · \(baseLag) ms" : session.lagProgress.description
                 session.synchronizationReport = "\(setting) · 当前补偿 \(baseLag) ms · 配对残差 P90 \(jitter) · 未匹配 \(unmatched) · 渲染失败 \(renderDrops)"
                 lastStatistics = now
             }
@@ -760,16 +764,12 @@ struct ThermalCamera: View {
                                                               fit: fit, crop: crop)
                 guard !Task.isCancelled, lagRequest == request else { return }
                 if let lag {
-                    let measured = Int((lag * 1000).rounded())
-                    if case .measured = session.lagProgress, let previous = automaticLag {
-                        let change = min(40, max(-40, measured - previous))
-                        if abs(change) >= 10 { automaticLag = previous + change }
-                    } else { automaticLag = measured }
-                    let applied = FusionLagProgress.measured(automaticLag ?? measured)
-                    if session.lagProgress != applied { session.lagProgress = applied }
-                } else if case .measured = session.lagProgress {
-                    // Keep the last observed result while the scene is static.
-                } else if session.lagProgress != progress {
+                    let applied = session.storeMeasuredLag(Int((lag * 1000).rounded()))
+                    if session.cachedFusionLag != applied {
+                        session.cachedFusionLag = applied
+                        automaticLag = applied
+                    }
+                } else if session.lagProgress.milliseconds == nil && session.lagProgress != progress {
                     session.lagProgress = progress
                 }
             }

@@ -57,7 +57,7 @@ struct ThermalAlignment: View {
     private var mountPreset: FusionCalibration? {
         useMountPreset && (mountReferenceFlip == nil || hardwareFlip == mountReferenceFlip) ? .thirteenInchMount : nil
     }
-    private var delay: Int { min(FusionLagEstimator.maximumMilliseconds, max(0, manualLag ?? automaticLag ?? 0)) }
+    private var delay: Int { session.appliedFusionLag }
     private var lagFit: FusionCalibration? {
         usingRear && session.phase == .live && manualLag == nil ? activeFit : nil
     }
@@ -314,10 +314,17 @@ struct ThermalAlignment: View {
             ThermalPanelTitle(title: "双路同步", symbol: "timer")
             Toggle("手动补偿热像延迟", isOn: Binding(
                 get: { manualLag != nil },
-                set: { manualLag = $0 ? (automaticLag ?? 0) : nil }
+                set: { enabled in
+                    let value = enabled ? delay : nil
+                    manualLag = value
+                    session.manualFusionLag = value
+                }
             ))
             if manualLag != nil {
-                Slider(value: Binding(get: { Double(delay) }, set: { manualLag = Int($0) }),
+                Slider(value: Binding(get: { Double(delay) }, set: { value in
+                    manualLag = Int(value)
+                    session.manualFusionLag = Int(value)
+                }),
                        in: 0...Double(FusionLagEstimator.maximumMilliseconds), step: 10) {
                     Text("热像延迟")
                 }
@@ -415,12 +422,12 @@ struct ThermalAlignment: View {
                                                         fit: fit, crop: crop)
             guard !Task.isCancelled, lagFit == fit else { return }
             if let lag {
-                let value = Int((lag * 1000).rounded())
-                if automaticLag.map({ abs($0 - value) >= 10 }) ?? true { automaticLag = value }
-                session.lagProgress = .measured(automaticLag ?? value)
-            } else if case .measured = session.lagProgress {
-                // Keep a valid calibration while a still scene provides no new timing evidence.
-            } else if session.lagProgress != progress {
+                let applied = session.storeMeasuredLag(Int((lag * 1000).rounded()))
+                if session.cachedFusionLag != applied {
+                    session.cachedFusionLag = applied
+                    automaticLag = applied
+                }
+            } else if session.lagProgress.milliseconds == nil && session.lagProgress != progress {
                 session.lagProgress = progress
             }
             try? await Task.sleep(for: .milliseconds(22))

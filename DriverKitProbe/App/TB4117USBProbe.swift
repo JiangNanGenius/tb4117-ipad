@@ -48,6 +48,8 @@ struct ThermalWorkspace: View {
     @AppStorage("tb4117.thermalOrientation") private var thermalOrientationCode: Int?
     @AppStorage("tb4117.useMountPreset") private var mountPresetPreference: Bool?
     @AppStorage("tb4117.uprightOSD") private var uprightOSD = false
+    @AppStorage("tb4117.manualThermalLag") private var manualThermalLag: Int?
+    @AppStorage("tb4117.automaticThermalLag") private var cachedThermalLag: Int?
     @AppStorage("tb4117.lastHardwareFlip") private var lastHardwareFlip: Int?
     @State private var page: ThermalPage
     @State private var thermalEnabled = true
@@ -123,6 +125,8 @@ struct ThermalWorkspace: View {
         .background(ThermalTheme.canvas.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .tint(ThermalTheme.accent)
+        .onChange(of: manualThermalLag, initial: true) { _, value in session.manualFusionLag = value }
+        .onChange(of: cachedThermalLag, initial: true) { _, value in session.cachedFusionLag = value }
         .task(id: session.previewRequest) {
             if let request = session.previewRequest { await session.runPreview(request) }
         }
@@ -395,9 +399,28 @@ final class ThermalSession {
     private(set) var snapshotReport = ""
     var synchronizationReport = ""
     var lagProgress = FusionLagProgress.waitingForFrames
+    var manualFusionLag: Int?
+    var cachedFusionLag: Int?
     var selectedPoint: ThermalPoint?
 
     var deviceReady: Bool { phase == .live || phase == .snapshot }
+
+    var appliedFusionLag: Int {
+        let measured = lagProgress.milliseconds
+        return min(FusionLagEstimator.maximumMilliseconds, max(0, manualFusionLag ?? measured ?? cachedFusionLag ?? 0))
+    }
+
+    func storeMeasuredLag(_ value: Int) -> Int {
+        let applied: Int
+        if let previous = lagProgress.milliseconds {
+            let change = min(40, max(-40, value - previous))
+            applied = abs(change) >= 10 ? previous + change : previous
+        } else {
+            applied = value
+        }
+        if lagProgress != .measured(applied) { lagProgress = .measured(applied) }
+        return applied
+    }
 
     var fusionFrame: FusionFrame? {
         guard let liveFrame, let liveFrameArrival else { return nil }
