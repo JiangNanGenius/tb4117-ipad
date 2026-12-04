@@ -465,6 +465,7 @@ constexpr CameraField CameraFields[TB4117SettingCount] = {
     {}, // Background correction has no configuration field.
     {ThermalCommandGroup, 1, 31, 0, 1}, // byThermometryStreamOverlay
     {ThermalCommandGroup, 1, 44, 0, 1}, // byDisplayCenTempEnabled
+    {ThermalCommandGroup, 5, 1, 2, 255}, // byVideoCodingType (read-only)
 };
 
 kern_return_t xu(TB4117USBDriver_IVars* state, uint8_t direction, uint8_t request,
@@ -874,7 +875,8 @@ kern_return_t decodeCameraField(uint64_t setting, CameraField field, const uint8
     } else {
         return kIOReturnUnsupported;
     }
-    if (value > field.limit || (setting == TB4117Palette && value == 0)) {
+    if (setting == TB4117StreamCoding) out[TB4117ControlWritable] = 0;
+    if (value > field.limit && setting != TB4117Palette) {
         out[TB4117ControlWritable] = 0;
         return kIOReturnUnsupported;
     }
@@ -900,6 +902,7 @@ kern_return_t vendorSetting(TB4117USBDriver_IVars* state, uint64_t setting, uint
     if (request != UINT64_MAX) {
         if (!out[TB4117ControlWritable]) return kIOReturnUnsupported;
         if (request < out[TB4117ControlMinimum] || request > field.limit) return kIOReturnBadArgument;
+        if (setting == TB4117Palette && request > 2 && request < 10) return kIOReturnBadArgument;
         if (out[TB4117ControlValue] != request) {
             out[TB4117ControlStage] = TB4117ControlWrite;
             bytes[0] = 1;
@@ -1085,6 +1088,19 @@ kern_return_t TB4117USBDriver::CaptureThermal(uint8_t* output, uint32_t* length,
 }
 
 kern_return_t TB4117USBDriver::ReadHotspot(uint64_t* output) {
+    uint64_t values[TB4117TemperatureResultCount]{};
+    const auto status = ReadTemperatures(TB4117MeasureMaximum, values);
+    if (status != kIOReturnSuccess) return status;
+    output[0] = values[TB4117MaximumX];
+    output[1] = values[TB4117MaximumY];
+    output[2] = values[TB4117MaximumTenths];
+    return kIOReturnSuccess;
+}
+
+kern_return_t TB4117USBDriver::ReadTemperatures(uint64_t mask, uint64_t* output) {
+    constexpr uint64_t Supported = TB4117MeasureMaximum | TB4117MeasureCenter;
+    if (mask == 0 || (mask & ~Supported) != 0) return kIOReturnBadArgument;
+    memset(output, 0, TB4117TemperatureResultCount * sizeof(uint64_t));
     ExclusiveAccess access(ivars->controlling);
     if (!access) {
         return kIOReturnBusy;
@@ -1093,16 +1109,25 @@ kern_return_t TB4117USBDriver::ReadHotspot(uint64_t* output) {
         return kIOReturnNotReady;
     }
 
-    // Request one full-frame ROI, without a JPEG or camera-rendered overlays.
+    // One query carries both requested regions without changing device configuration.
     uint8_t request[234]{1};
     request[8] = 0xea;
     request[9] = 0x07;
-    request[13] = 1; // Region count
-    request[14] = 1; // Region ID
-    request[15] = 1; // Enabled
-    uvc::writeLE32(request + 24, TB4117HotspotWidth);
-    uvc::writeLE32(request + 28, TB4117HotspotHeight);
-    uvc::writeLE32(request + 32, 100); // Reference distance in the ROI request
+    uint8_t count = 0;
+    const auto addRegion = [&](uint32_t x, uint32_t y, uint32_t width, uint32_t height) {
+        auto* region = request + 14 + count * 22;
+        region[0] = ++count;
+        region[1] = 1;
+        uvc::writeLE32(region + 2, x);
+        uvc::writeLE32(region + 6, y);
+        uvc::writeLE32(region + 10, width);
+        uvc::writeLE32(region + 14, height);
+        uvc::writeLE32(region + 18, 100);
+    };
+    const bool wantMaximum = (mask & TB4117MeasureMaximum) != 0;
+    if (wantMaximum) addRegion(0, 0, TB4117HotspotWidth, TB4117HotspotHeight);
+    if (mask & TB4117MeasureCenter) addRegion(TB4117HotspotWidth / 2, TB4117HotspotHeight / 2, 1, 1);
+    request[13] = count;
 
     uint8_t result[ThermalChunkSize - ThermalChunkHeader]{};
     uint32_t length = 0;
@@ -1113,17 +1138,23 @@ kern_return_t TB4117USBDriver::ReadHotspot(uint64_t* output) {
     }
     constexpr uint32_t FirstRegion = 26;
     constexpr uint32_t RegionSize = 21;
-    if (length < FirstRegion + RegionSize || result[FirstRegion] != 1) {
-        return kIOReturnBadMedia;
+    for (uint8_t index = 0; index < count; ++index) {
+        const uint32_t offset = FirstRegion + index * RegionSize;
+        if (length < offset + RegionSize || result[offset] != index + 1) break;
+        const auto* region = result + offset;
+        const auto temperature = uvc::readLE32(region + 1);
+        if (index == 0 && wantMaximum) {
+            const auto x = uvc::readLE32(region + 13);
+            const auto y = uvc::readLE32(region + 17);
+            if (x >= TB4117HotspotWidth || y >= TB4117HotspotHeight) continue;
+            output[TB4117MaximumX] = x;
+            output[TB4117MaximumY] = y;
+            output[TB4117MaximumTenths] = temperature;
+            output[TB4117TemperatureMask] |= TB4117MeasureMaximum;
+        } else {
+            output[TB4117CenterTenths] = temperature;
+            output[TB4117TemperatureMask] |= TB4117MeasureCenter;
+        }
     }
-    const auto* region = result + FirstRegion;
-    const auto x = uvc::readLE32(region + 13);
-    const auto y = uvc::readLE32(region + 17);
-    if (x >= TB4117HotspotWidth || y >= TB4117HotspotHeight) {
-        return kIOReturnBadMedia;
-    }
-    output[0] = x;
-    output[1] = y;
-    output[2] = uvc::readLE32(region + 1);
-    return kIOReturnSuccess;
+    return output[TB4117TemperatureMask] != 0 ? kIOReturnSuccess : kIOReturnBadMedia;
 }

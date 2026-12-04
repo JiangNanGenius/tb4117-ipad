@@ -93,11 +93,29 @@ enum ThermalOrientation: Int, CaseIterable {
     }
 }
 
+enum FusionMountDistance: String, CaseIterable {
+    case room = "室内／已保存"
+    case near = "近处参考"
+
+    var fit: FusionCalibration {
+        switch self {
+        case .room: .thirteenInchMount
+        case .near: .thirteenInchNearMount
+        }
+    }
+}
+
 struct FusionCalibration: Codable, Equatable, Sendable {
     static let thirteenInchMount = FusionCalibration(
         rear: FusionImageSize(width: 640, height: 480),
         thermal: FusionImageSize(width: 240, height: 320),
         scale: 0.56780, rotation: -90.84, x: 0.15185, y: 0.03572, mirror: false
+    )
+
+    // Same mount geometry with the foreground translation measured from the paired close-range references.
+    static let thirteenInchNearMount = FusionCalibration(
+        rear: thirteenInchMount.rear, thermal: thirteenInchMount.thermal,
+        scale: thirteenInchMount.scale, rotation: thirteenInchMount.rotation, x: 0.278, y: 0.058, mirror: false
     )
 
     private let version = 1

@@ -217,6 +217,25 @@ enum USBPreview {
         return ThermalHotspot(x: result.x, y: result.y, celsius: celsius)
     }
 
+    struct TemperatureReadings: Sendable {
+        let maximum: ThermalHotspot?
+        let center: Double?
+
+        var hasReading: Bool { maximum != nil || center != nil }
+    }
+
+    static func temperatures(_ connection: UInt32, mask: UInt32) -> TemperatureReadings {
+        let result = TB4117QueryTemperatures(connection, mask)
+        guard result.status == 0 else { return TemperatureReadings(maximum: nil, center: nil) }
+        let high = Double(Int32(bitPattern: result.maximumTenths)) / 10
+        let center = Double(Int32(bitPattern: result.centerTenths)) / 10
+        let hasMaximum = result.found & UInt32(TB4117MeasureMaximum) != 0 &&
+            result.maximumX < ThermalHotspot.width && result.maximumY < ThermalHotspot.height && (-80...1500).contains(high)
+        let hasCenter = result.found & UInt32(TB4117MeasureCenter) != 0 && (-80...1500).contains(center)
+        let maximum = hasMaximum ? ThermalHotspot(x: result.maximumX, y: result.maximumY, celsius: high) : nil
+        return TemperatureReadings(maximum: maximum, center: hasCenter ? center : nil)
+    }
+
     private static func receiveFrames(
         _ connection: UInt32, report connectionReport: String,
         updates: AsyncStream<Update>.Continuation

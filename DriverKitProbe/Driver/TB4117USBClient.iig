@@ -25,6 +25,8 @@ private:
                                       IOUserClientMethodArguments* arguments) LOCALONLY;
     static kern_return_t SendHotspot(OSObject* target, void* reference,
                                      IOUserClientMethodArguments* arguments) LOCALONLY;
+    static kern_return_t SendTemperatures(OSObject* target, void* reference,
+                                           IOUserClientMethodArguments* arguments) LOCALONLY;
 };
 
 #endif

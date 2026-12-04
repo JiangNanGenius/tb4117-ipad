@@ -3,7 +3,7 @@ import SwiftUI
 
 fileprivate enum CameraField: UInt32, CaseIterable, Sendable {
     case brightness, contrast, palette, flip, overlayMax, overlayMin, overlayAverage, overlayStream, overlayCenter
-    case manualCorrection, backgroundCorrection
+    case manualCorrection, backgroundCorrection, streamCoding
 
     static let overlays: [Self] = [.overlayStream, .overlayCenter, .overlayMax, .overlayMin, .overlayAverage]
 
@@ -20,6 +20,7 @@ fileprivate enum CameraField: UInt32, CaseIterable, Sendable {
         case .overlayCenter: "画面显示中心温度"
         case .manualCorrection: "手动校正"
         case .backgroundCorrection: "背景校正"
+        case .streamCoding: "模组码流编码编号"
         }
     }
 
@@ -36,6 +37,7 @@ fileprivate enum CameraField: UInt32, CaseIterable, Sendable {
         case .overlayCenter: UInt32(TB4117OverlayCenter)
         case .manualCorrection: UInt32(TB4117CalibrateManually)
         case .backgroundCorrection: UInt32(TB4117CalibrateBackground)
+        case .streamCoding: UInt32(TB4117StreamCoding)
         }
     }
 }
@@ -84,6 +86,39 @@ final class ThermalControlModel {
     private(set) var flipValue: Int?
     private(set) var geometryUnconfirmed = false
     @ObservationIgnored private var generation = UUID()
+
+    var grayPolarity: Float {
+        guard let palette = values[.palette], palette.status == 0 else { return 0 }
+        return palette.value == 1 ? 1 : (palette.value == 2 ? -1 : 0)
+    }
+
+    func refreshPalette() {
+        guard values[.palette] == nil else { return }
+        accessPalette()
+    }
+
+    func selectGrayscale(whiteHot: Bool) {
+        accessPalette(newValue: whiteHot ? 1 : 2)
+    }
+
+    private func accessPalette(newValue: Int32? = nil) {
+        perform(newValue == nil ? "正在读取调色板…" : "正在切换模组灰阶…") {
+            var connection: UInt32 = 0
+            let driver = TB4117Connect(&connection)
+            defer { TB4117Close(connection) }
+            guard driver.hostStatus == 0 else { return Self.connectionError(driver.hostStatus) }
+            let read = await Self.request(connection, field: .palette)
+            guard let newValue, read.status == 0, read.writable != 0, read.value != newValue else { return read }
+            return await Self.request(connection, field: .palette, value: newValue, transport: read.transport)
+        } complete: { result in
+            self.store(.palette, result)
+            if let newValue {
+                let success = result.status == 0 && result.value == newValue
+                let label = newValue == 1 ? "白热" : "黑热"
+                self.notice = Notice(text: success ? "模组已切到\(label)" : Self.describe(.palette, result), isError: !success)
+            }
+        }
+    }
 
     var report: String {
         CameraField.allCases.compactMap { field in
@@ -249,6 +284,7 @@ struct ThermalControls: View {
                         ForEach(CameraField.overlays, id: \.self) { field in overlay(field) }
                         correction(.manualCorrection)
                         correction(.backgroundCorrection)
+                        unavailable(.streamCoding)
                     }
                     .padding(.top, 10)
                 }

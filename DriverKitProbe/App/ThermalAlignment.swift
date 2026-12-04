@@ -18,6 +18,7 @@ struct ThermalAlignment: View {
     @AppStorage("tb4117.fusionCalibration") private var saved = ""
     @AppStorage("tb4117.savedCalibrationFlip") private var savedCalibrationFlip: Int?
     @AppStorage("tb4117.mountReferenceFlip") private var mountReferenceFlip: Int?
+    @AppStorage("tb4117.mountAlignmentDistance") private var mountDistance = FusionMountDistance.room
     @AppStorage("tb4117.automaticThermalLag") private var automaticLag: Int?
     @AppStorage("tb4117.manualThermalLag") private var manualLag: Int?
     @State private var rearRequested = false
@@ -55,7 +56,7 @@ struct ThermalAlignment: View {
     private var thermal: FusionFrame? { frozen?.thermal ?? session.fusionFrame }
     private var usingRear: Bool { rearRequested && frozen == nil }
     private var mountPreset: FusionCalibration? {
-        useMountPreset && (mountReferenceFlip == nil || hardwareFlip == mountReferenceFlip) ? .thirteenInchMount : nil
+        useMountPreset && (mountReferenceFlip == nil || hardwareFlip == mountReferenceFlip) ? mountDistance.fit : nil
     }
     private var delay: Int { session.appliedFusionLag }
     private var lagFit: FusionCalibration? {
@@ -66,7 +67,8 @@ struct ThermalAlignment: View {
         guard let rear, let thermal else { return nil }
         let reference = savedCalibrationFlip ?? mountReferenceFlip
         let savedForFlip = reference == nil || reference == hardwareFlip ? savedFit : nil
-        return [draft, savedForFlip, mountPreset].compactMap { $0 }.first {
+        let choices = mountDistance == .near ? [draft, mountPreset, savedForFlip] : [draft, savedForFlip, mountPreset]
+        return choices.compactMap { $0 }.first {
             $0.matches(rear: rear.size, thermal: thermal.size)
         }
     }
@@ -217,7 +219,7 @@ struct ThermalAlignment: View {
 
     private var calibrationActions: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("按相同顺序在两张图上各点两个位置。选择间距较大、两路都看得清的参照点。")
+            Text("在两张图上点同一个位置可修正偏移。各点两个相距较远的位置可同时校准比例和角度。")
                 .font(.subheadline)
                 .foregroundStyle(ThermalTheme.muted)
             Toggle("对齐时镜像热像", isOn: $mirror)
@@ -245,9 +247,11 @@ struct ThermalAlignment: View {
     }
 
     private var solveButton: some View {
-        Button("按标点对齐", systemImage: "scope", action: solve)
+        let onePoint = rearPoints.count == 1 && thermalPoints.count == 1 && activeFit?.mirror == mirror
+        let twoPoints = rearPoints.count == 2 && thermalPoints.count == 2
+        return Button(onePoint ? "按单点对齐" : "按两点校准", systemImage: "scope", action: solve)
             .buttonStyle(ThermalActionStyle(prominent: true))
-            .disabled(rearPoints.count != 2 || thermalPoints.count != 2)
+            .disabled(!onePoint && !twoPoints)
     }
 
     private var resetButton: some View {
@@ -278,8 +282,15 @@ struct ThermalAlignment: View {
     private func parameters(_ fit: FusionCalibration) -> some View {
         VStack(alignment: .leading, spacing: 9) {
             ThermalPanelTitle(title: "对齐参数", symbol: "slider.horizontal.3")
+            if mountPreset != nil, draft == nil {
+                Picker("13 英寸安装距离", selection: $mountDistance) {
+                    ForEach(FusionMountDistance.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 320)
+            }
             if fit == mountPreset && savedFit != fit && draft != fit {
-                Text("13 英寸安装预置")
+                Text(mountDistance == .near ? "13 英寸近处参考" : "13 英寸安装预置")
                     .font(.subheadline)
                     .foregroundStyle(ThermalTheme.accent)
             }
@@ -294,6 +305,7 @@ struct ThermalAlignment: View {
                     savedCalibrationFlip = hardwareFlip
                     saved = code
                     savedFit = fit
+                    mountDistance = .room
                     draft = nil
                     notice = ("已保存当前两路尺寸的校准。", false)
                 }
@@ -471,10 +483,15 @@ struct ThermalAlignment: View {
     }
 
     private func solve() {
-        guard let frozen,
-              let fit = FusionCalibration.solve(rear: frozen.rear.size, thermal: frozen.thermal.size,
-                                                rearPoints: rearPoints, thermalPoints: thermalPoints, mirror: mirror)
-        else {
+        guard let frozen else { return }
+        let fit: FusionCalibration?
+        if rearPoints.count == 1, thermalPoints.count == 1, let base = activeFit, base.mirror == mirror {
+            fit = base.aligning(rearPixel: rearPoints[0], thermalPixel: thermalPoints[0])
+        } else {
+            fit = FusionCalibration.solve(rear: frozen.rear.size, thermal: frozen.thermal.size,
+                                          rearPoints: rearPoints, thermalPoints: thermalPoints, mirror: mirror)
+        }
+        guard let fit else {
             notice = ("标点间距太短或参数超出范围，请重选相距更远的同一对位置。", true)
             return
         }

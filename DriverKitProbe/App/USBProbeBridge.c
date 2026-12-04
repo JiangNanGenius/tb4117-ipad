@@ -293,6 +293,29 @@ TB4117HotspotResult TB4117QueryHotspot(uint32_t connection) {
                                 .temperatureTenths = (uint32_t)values[2]};
 }
 
+TB4117TemperatureResult TB4117QueryTemperatures(uint32_t connection, uint32_t mask) {
+    uint64_t request = mask;
+    uint64_t values[TB4117TemperatureResultCount] = {0};
+    uint32_t count = TB4117TemperatureResultCount;
+    kern_return_t status = IOConnectCallScalarMethod(connection, TB4117ReadTemperatures, &request, 1, values, &count);
+    if ((status == kIOReturnUnsupported || status == kIOReturnBadArgument) && (mask & TB4117MeasureMaximum)) {
+        TB4117HotspotResult legacy = TB4117QueryHotspot(connection);
+        if (legacy.status == 0) {
+            return (TB4117TemperatureResult){.found = TB4117MeasureMaximum, .maximumX = legacy.x,
+                .maximumY = legacy.y, .maximumTenths = legacy.temperatureTenths};
+        }
+    }
+    if (status != kIOReturnSuccess) return (TB4117TemperatureResult){.status = (uint32_t)status};
+    if (count != TB4117TemperatureResultCount || (values[TB4117TemperatureMask] & ~request) != 0 ||
+        values[TB4117MaximumX] > UINT32_MAX || values[TB4117MaximumY] > UINT32_MAX ||
+        values[TB4117MaximumTenths] > UINT32_MAX || values[TB4117CenterTenths] > UINT32_MAX) {
+        return (TB4117TemperatureResult){.status = (uint32_t)kIOReturnBadMedia};
+    }
+    return (TB4117TemperatureResult){.found = (uint32_t)values[TB4117TemperatureMask],
+        .maximumX = (uint32_t)values[TB4117MaximumX], .maximumY = (uint32_t)values[TB4117MaximumY],
+        .maximumTenths = (uint32_t)values[TB4117MaximumTenths], .centerTenths = (uint32_t)values[TB4117CenterTenths]};
+}
+
 void TB4117Close(uint32_t connection) {
     if (connection != IO_OBJECT_NULL) {
         IOServiceClose(connection);

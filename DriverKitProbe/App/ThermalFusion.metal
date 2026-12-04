@@ -22,10 +22,24 @@ kernel void renderThermalColor(texture2d<float, access::sample> visible [[textur
                      pixel.y * g.thermalDownAndStrength.xy;
     const float3 camera = visible.sample(linearPixels, v).rgb;
     const float4 field = thermal.sample(linearPixels, t * g.fieldScale.xy);
-    const float3 heat = field.rgb / max(field.a, 0.00001f);
     const float3 weights(0.2126f, 0.7152f, 0.0722f);
     const float light = dot(camera, weights);
-    const float3 chroma = mix(camera - light, heat - dot(heat, weights), g.thermalDownAndStrength.z * field.a);
+    float3 heat = field.rgb / max(field.a, 0.00001f);
+    float amount = g.thermalDownAndStrength.z * field.a;
+    const float style = g.fieldScale.z;
+    const float polarity = g.fieldScale.w;
+    if (style > 0.5f) {
+        const float luma = dot(heat, weights);
+        const float level = polarity > 0.5f ? luma : (polarity < -0.5f ? 1.f - luma : clamp(luma + 0.30f * (heat.r - heat.b), 0.f, 1.f));
+        if (style < 1.5f) {
+            amount *= smoothstep(0.32f, 0.78f, level);
+            heat = mix(float3(0.91f, 0.40f, 0.13f), float3(1.f, 0.71f, 0.25f), smoothstep(0.52f, 1.f, level));
+        } else {
+            amount *= 0.68f;
+            heat = mix(float3(0.25f, 0.52f, 0.68f), float3(0.99f, 0.48f, 0.17f), smoothstep(0.15f, 0.89f, level));
+        }
+    }
+    const float3 chroma = mix(camera - light, heat - dot(heat, weights), amount);
     // Bound the chroma instead of clipping RGB channels, so the camera provides all luminance.
     const float positive = max(0.00001f, max(chroma.r, max(chroma.g, chroma.b)));
     const float negative = max(0.00001f, -min(chroma.r, min(chroma.g, chroma.b)));

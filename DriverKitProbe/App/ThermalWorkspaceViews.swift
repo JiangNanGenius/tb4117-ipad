@@ -232,7 +232,8 @@ struct ThermalDiagnostics: View {
 
     private var report: String {
         let video = session.report.isEmpty ? USBPreview.installationReport() : session.report
-        return [video, session.synchronizationReport, session.snapshotReport, controlReport].filter { !$0.isEmpty }.joined(separator: "\n")
+        return [video, session.synchronizationReport, session.spatialReport, session.snapshotReport, controlReport]
+            .filter { !$0.isEmpty }.joined(separator: "\n")
     }
 
     var body: some View {
