@@ -130,14 +130,23 @@ TB4117StreamInfo TB4117Connect(uint32_t* connection) {
     return result;
 }
 
-TB4117StreamInfo TB4117NegotiateVideo(uint32_t connection, uint32_t startingIndex) {
-    TB4117StreamInfo result = {.hostStage = TB4117HostRead};
+uint32_t TB4117RequestVideo(uint32_t connection, uint32_t startingIndex) {
     const uint64_t input = startingIndex;
+    uint32_t count = 0;
+    return (uint32_t)IOConnectCallScalarMethod(connection, TB4117StartVideo, &input, 1, NULL, &count);
+}
+
+TB4117StreamInfo TB4117CopyVideoStatus(uint32_t connection) {
+    TB4117StreamInfo result = {.hostStage = TB4117HostRead};
     uint64_t values[TB4117InfoCount] = {0};
     uint32_t count = TB4117InfoCount;
-    const kern_return_t status = IOConnectCallScalarMethod(connection, TB4117StartVideo, &input, 1, values, &count);
+    const kern_return_t status = IOConnectCallScalarMethod(connection, TB4117ReadVideoStatus, NULL, 0, values, &count);
     if (status != KERN_SUCCESS || count != TB4117InfoCount) {
         result.hostStatus = (uint32_t)(status != KERN_SUCCESS ? status : kIOReturnUnderrun);
+        return result;
+    }
+    if (values[TB4117InfoVersion] != TB4117DriverProtocolVersion) {
+        result.hostStatus = (uint32_t)kIOReturnUnsupported;
         return result;
     }
 
@@ -154,6 +163,9 @@ TB4117StreamInfo TB4117NegotiateVideo(uint32_t connection, uint32_t startingInde
     result.profileIndex = (uint32_t)values[TB4117InfoProfileIndex];
     result.controlLength = (uint32_t)values[TB4117InfoControlLength];
     result.firstProbeError = (uint32_t)values[TB4117InfoFirstProbeError];
+    result.setupState = (uint32_t)values[TB4117InfoSetupState];
+    result.operation = (uint32_t)values[TB4117InfoOperation];
+    result.protocolVersion = (uint32_t)values[TB4117InfoVersion];
     return result;
 }
 

@@ -9,7 +9,8 @@ enum {
     TB4117HostMatch = 0,
     TB4117HostOpen,
     TB4117HostRead,
-    TB4117HostComplete
+    TB4117HostComplete,
+    TB4117HostStartVideo
 };
 
 typedef struct {
@@ -27,6 +28,9 @@ typedef struct {
     uint32_t profileIndex;
     uint32_t controlLength;
     uint32_t firstProbeError;
+    uint32_t setupState;
+    uint32_t operation;
+    uint32_t protocolVersion;
 } TB4117StreamInfo;
 
 typedef struct {
@@ -51,7 +55,8 @@ typedef struct {
 } TB4117SettingResult;
 
 TB4117StreamInfo TB4117Connect(uint32_t* connection);
-TB4117StreamInfo TB4117NegotiateVideo(uint32_t connection, uint32_t startingIndex);
+uint32_t TB4117RequestVideo(uint32_t connection, uint32_t startingIndex);
+TB4117StreamInfo TB4117CopyVideoStatus(uint32_t connection);
 TB4117USBRegistryInfo TB4117CheckUSBRegistry(void);
 TB4117SettingResult TB4117ReadSetting(uint32_t connection, uint32_t setting);
 TB4117SettingResult TB4117WriteSetting(uint32_t connection, uint32_t setting, uint32_t value);

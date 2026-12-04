@@ -3,6 +3,11 @@ import ImageIO
 import UniformTypeIdentifiers
 
 enum USBPreview {
+    private static let driverReplyLost: UInt32 = 0xFFFFFECC // MIG_SERVER_DIED
+    private static let unsupportedRequest: UInt32 = 0xE00002C7 // kIOReturnUnsupported
+    private static let deviceBusy: UInt32 = 0xE00002D5 // kIOReturnBusy
+    private static let waitTimedOut: UInt32 = 0xE00002D6 // kIOReturnTimeout
+
     struct Update: Sendable {
         var image: CGImage?
         var jpeg: Data?
@@ -29,6 +34,7 @@ enum USBPreview {
         let message: String
         let frames: Int
         let payloads: Int
+        var connectionLost = false
     }
 
     private static func readVideo(_ updates: AsyncStream<Update>.Continuation) async {
@@ -46,24 +52,31 @@ enum USBPreview {
             updates.yield(Update(report: describe(driver), message: "无法连接 USB 驱动", finished: true))
             return
         }
+        driver = TB4117CopyVideoStatus(connection)
+        guard driver.hostStage == UInt32(TB4117HostComplete) else {
+            updates.yield(Update(report: describe(driver), message: "驱动状态读取失败", finished: true))
+            return
+        }
 
         var nextProfile: UInt32 = 0
         var committed = false
         var previousAttempts: [String] = []
-        var report = installationReport()
+        var report = describe(driver)
         var failure = "无法打开 USB 视频流"
+        updates.yield(Update(report: report, message: "正在协商 USB 视频…"))
         while nextProfile < UInt32(TB4117VideoProfileCount), !Task.isCancelled {
-            var info = TB4117NegotiateVideo(connection, nextProfile)
-            for _ in 0..<3 {
-                guard info.usbStatus == 0xE00002D5 else { break } // kIOReturnBusy
-                try? await Task.sleep(for: .milliseconds(200))
-                guard !Task.isCancelled else { return }
-                info = TB4117NegotiateVideo(connection, nextProfile)
+            guard let info = await negotiateVideo(connection, profile: nextProfile, previous: driver,
+                                                  attempts: previousAttempts, updates: updates) else { return }
+            driver = info
+            let connectionReport = ([describe(info)] + previousAttempts).joined(separator: "\n")
+            guard info.hostStage == UInt32(TB4117HostComplete) else {
+                // Keep the last reply in the report and stop calling an unresponsive connection.
+                let message = info.hostStatus == driverReplyLost ? "视频协商期间驱动失去响应" : failure
+                updates.yield(Update(report: connectionReport, message: message, finished: true))
+                return
             }
             committed = committed || info.committed != 0
-            let connectionReport = ([describe(info)] + previousAttempts).joined(separator: "\n")
-            guard info.hostStage == UInt32(TB4117HostComplete),
-                  info.usbStage == UInt32(TB4117StageStreaming), info.usbStatus == 0 else {
+            guard info.usbStage == UInt32(TB4117StageStreaming), info.usbStatus == 0 else {
                 report = connectionReport
                 break
             }
@@ -72,6 +85,10 @@ enum USBPreview {
             }
             report = attempt.report
             failure = attempt.message
+            if attempt.connectionLost {
+                updates.yield(Update(report: report, message: failure, finished: true))
+                return
+            }
             guard attempt.frames == 0 else { break }
             let profile = Int(info.profileIndex) + 1
             previousAttempts.append("已试档位 \(profile) · USB 载荷 \(attempt.payloads) 个 · \(attempt.message)")
@@ -95,6 +112,54 @@ enum USBPreview {
         } else {
             updates.yield(Update(report: report, message: failure, finished: true))
         }
+    }
+
+    private static func negotiateVideo(
+        _ connection: UInt32, profile: UInt32, previous: TB4117StreamInfo,
+        attempts: [String], updates: AsyncStream<Update>.Continuation
+    ) async -> TB4117StreamInfo? {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(23))
+        var latest = previous
+        for attempt in 0..<4 {
+            guard !Task.isCancelled else { return nil }
+            let submission = TB4117RequestVideo(connection, profile)
+            guard submission == 0 || submission == deviceBusy else {
+                latest.hostStage = UInt32(TB4117HostStartVideo)
+                latest.hostStatus = submission
+                return latest
+            }
+
+            while !Task.isCancelled {
+                let info = TB4117CopyVideoStatus(connection)
+                guard info.hostStage == UInt32(TB4117HostComplete) else {
+                    latest.hostStage = info.hostStage
+                    latest.hostStatus = info.hostStatus
+                    return latest
+                }
+                let changed = info.usbStage != latest.usbStage || info.operation != latest.operation ||
+                    info.profileIndex != latest.profileIndex || info.setupState != latest.setupState
+                latest = info
+                guard info.setupState == UInt32(TB4117SetupRunning) else { break }
+                if changed {
+                    updates.yield(Update(report: ([describe(info)] + attempts).joined(separator: "\n")))
+                }
+                if clock.now >= deadline {
+                    latest.hostStage = UInt32(TB4117HostRead)
+                    latest.hostStatus = waitTimedOut
+                    return latest
+                }
+                try? await Task.sleep(for: .milliseconds(70))
+            }
+            guard !Task.isCancelled else { return nil }
+            if submission == 0 && latest.usbStatus != deviceBusy { return latest }
+            // A previous request or an in-flight read can occupy the driver briefly.
+            if attempt < 3 {
+                try? await Task.sleep(for: .milliseconds(150))
+            }
+        }
+        latest.usbStatus = deviceBusy
+        return latest
     }
 
     static func readSnapshot(_ connection: UInt32) -> (ThermalSnapshot?, UInt32) {
@@ -132,8 +197,10 @@ enum USBPreview {
             if Task.isCancelled { return nil }
             if result.status != 0 && result.retry == 0 {
                 let error = String(format: "0x%08X", result.status)
+                let lost = result.status == driverReplyLost
+                let message = lost ? "读取 USB 视频时驱动失去响应" : "USB 视频读取失败 \(error)"
                 return VideoAttempt(report: report + "\n读取错误 \(error)",
-                                    message: "USB 视频读取失败 \(error)", frames: frames, payloads: payloads)
+                                    message: message, frames: frames, payloads: payloads, connectionLost: lost)
             }
 
             var image: CGImage?
@@ -251,21 +318,38 @@ enum USBPreview {
     }
 
     private static func describe(_ info: TB4117StreamInfo) -> String {
-        let hostStages = ["未找到已注册的驱动服务", "打开 UserClient", "读取驱动状态", "已打开驱动服务"]
+        let hostStages = ["未找到已注册的驱动服务", "打开 UserClient", "读取运行中驱动的状态",
+                          "已打开驱动服务", "提交 USB 视频协商"]
         let usbStages = ["未知", "打开 USB 接口", "查找视频端点", "设置 UVC PROBE",
                          "读取 UVC PROBE", "提交 UVC COMMIT", "分配接收缓冲区",
                          "视频端点已就绪", "从 USB 设备查找视频接口", "打开整个 USB 设备",
                          "读取 USB 配置描述符", "选择视频 USB 配置", "没有更多匹配的视频档位",
-                         "选择视频接口备用设置"]
+                         "选择视频接口备用设置", "查询 UVC PROBE 长度", "读取 UVC PROBE 上限",
+                         "等待 USB 协商任务开始"]
+        let operations = ["", "分配 USB 控制缓冲区", "获取控制缓冲区地址", "等待 USB 控制请求返回"]
         var lines = [installationReport(), "USB 2BDF:0101 · 视频接口 1"]
 
         if info.hostStage != UInt32(TB4117HostComplete) {
             let stage = Int(info.hostStage)
             lines.append(hostStages.indices.contains(stage) ? hostStages[stage] : "宿主状态未知")
-            lines.append(String(format: "IOKit 0x%08X", info.hostStatus))
-        } else {
+            var error = String(format: "IOKit 0x%08X", info.hostStatus)
+            switch info.hostStatus {
+            case driverReplyLost: error += " · 驱动未返回回复 (MIG_SERVER_DIED)"
+            case waitTimedOut: error += " · 等待 USB 协商超时"
+            case unsupportedRequest where info.hostStage == UInt32(TB4117HostRead):
+                error += " · 当前运行的驱动未返回本版状态协议"
+            default: break
+            }
+            lines.append(error)
+        }
+        if info.protocolVersion != 0 {
             let stage = Int(info.usbStage)
-            lines.append("USB 设备驱动 · \(usbStages.indices.contains(stage) ? usbStages[stage] : "状态未知")")
+            let lastReply = info.hostStatus == 0 ? "USB 设备驱动" : "驱动最后一次回应"
+            lines.append("\(lastReply) · 协议 \(info.protocolVersion) · \(usbStages.indices.contains(stage) ? usbStages[stage] : "状态未知")")
+            let operation = Int(info.operation)
+            if operation > 0, operations.indices.contains(operation) {
+                lines.append(operations[operation])
+            }
             let status = String(format: "0x%08X", info.usbStatus)
             let statusName = info.usbStatus == 0xE00002CD ? "（未打开）" : ""
             let configuration = info.configuration == 0 ? "尚未选定" : String(info.configuration)
@@ -278,7 +362,8 @@ enum USBPreview {
             if info.firstProbeError != 0 {
                 lines.append(String(format: "同型号 26 字节协商失败 · 0x%08X", info.firstProbeError))
             }
-            if info.committed != 0 && info.usbStage != UInt32(TB4117StageStreaming) {
+            if info.hostStatus == 0 && info.setupState == UInt32(TB4117SetupFinished) &&
+                info.committed != 0 && info.usbStage != UInt32(TB4117StageStreaming) {
                 lines.append("已提交过视频模式，可尝试测温快照")
             }
         }
@@ -291,7 +376,8 @@ enum USBPreview {
                 let configuration = registry.configuration == UInt32.max ? "未公开" : String(registry.configuration)
                 lines.append("系统 USB 注册表看到了 TB-4117 · 配置 \(configuration)")
                 if registry.interfaceQueryStatus == 0 {
-                    lines.append("可读取 USB 接口 \(registry.interfaces) 个 · 接口 1 \(registry.videoInterface == 1 ? "可见" : "未列出")")
+                    let videoInterface = registry.videoInterface == 1 ? "接口 1 可见" : "未能确认接口 1"
+                    lines.append("App 可见 USB 接口 \(registry.interfaces) 个 · \(videoInterface)")
                     let client = withUnsafeBytes(of: &registry.videoInterfaceClient) {
                         String(decoding: $0.prefix(while: { $0 != 0 }), as: UTF8.self)
                     }

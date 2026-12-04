@@ -45,11 +45,11 @@ kern_return_t TB4117USBClient::ExternalMethod(uint64_t selector,
                                              OSObject*, void*) {
     static const IOUserClientMethodDispatch methods[] = {
         {
-            .function = &TB4117USBClient::SendStreamInfo,
+            .function = &TB4117USBClient::BeginVideoSetup,
             .checkCompletionExists = false,
             .checkScalarInputCount = 1,
             .checkStructureInputSize = 0,
-            .checkScalarOutputCount = TB4117InfoCount,
+            .checkScalarOutputCount = 0,
             .checkStructureOutputSize = 0,
         },
         {
@@ -76,21 +76,39 @@ kern_return_t TB4117USBClient::ExternalMethod(uint64_t selector,
             .checkScalarOutputCount = 1,
             .checkStructureOutputSize = TB4117ThermalCapacity,
         },
+        {
+            .function = &TB4117USBClient::SendVideoStatus,
+            .checkCompletionExists = false,
+            .checkScalarInputCount = 0,
+            .checkStructureInputSize = 0,
+            .checkScalarOutputCount = TB4117InfoCount,
+            .checkStructureOutputSize = 0,
+        },
     };
+    static_assert(sizeof(methods) / sizeof(methods[0]) == TB4117ReadVideoStatus + 1);
     if (arguments == nullptr || selector >= sizeof(methods) / sizeof(methods[0])) {
         return kIOReturnUnsupported;
     }
     return super::ExternalMethod(selector, arguments, &methods[selector], this, nullptr);
 }
 
-kern_return_t TB4117USBClient::SendStreamInfo(OSObject* target, void*,
-                                             IOUserClientMethodArguments* arguments) {
+kern_return_t TB4117USBClient::BeginVideoSetup(OSObject* target, void*,
+                                              IOUserClientMethodArguments* arguments) {
     auto* client = OSDynamicCast(TB4117USBClient, target);
-    if (client == nullptr || client->ivars->driver == nullptr || arguments->scalarOutput == nullptr ||
+    if (client == nullptr || client->ivars->driver == nullptr ||
         arguments->scalarInput == nullptr || arguments->scalarInput[0] >= TB4117VideoProfileCount) {
         return kIOReturnBadArgument;
     }
-    client->ivars->driver->StartVideo(arguments->scalarOutput, static_cast<unsigned>(arguments->scalarInput[0]));
+    return client->ivars->driver->StartVideo(static_cast<unsigned>(arguments->scalarInput[0]));
+}
+
+kern_return_t TB4117USBClient::SendVideoStatus(OSObject* target, void*,
+                                             IOUserClientMethodArguments* arguments) {
+    auto* client = OSDynamicCast(TB4117USBClient, target);
+    if (client == nullptr || client->ivars->driver == nullptr || arguments->scalarOutput == nullptr) {
+        return kIOReturnBadArgument;
+    }
+    client->ivars->driver->CopyVideoStatus(arguments->scalarOutput);
     return kIOReturnSuccess;
 }
 

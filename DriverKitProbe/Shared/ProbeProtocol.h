@@ -9,6 +9,8 @@ enum {
     TB4117ReadVideoPayload = 1,
     TB4117CameraSetting = 2,
     TB4117CaptureThermal = 3,
+    TB4117ReadVideoStatus = 4,
+    TB4117DriverProtocolVersion = 2,
     TB4117PayloadCapacity = 65536,
     TB4117ThermalCapacity = 512 * 1024,
     TB4117VideoProfileCount = 6
@@ -40,6 +42,9 @@ enum {
     TB4117InfoProfileIndex,
     TB4117InfoControlLength,
     TB4117InfoFirstProbeError,
+    TB4117InfoSetupState,
+    TB4117InfoOperation,
+    TB4117InfoVersion,
     TB4117InfoCount
 };
 
@@ -56,7 +61,23 @@ enum {
     TB4117StageReadConfigurations,
     TB4117StageSetConfiguration,
     TB4117StageNoVideoProfile,
-    TB4117StageSelectAlternate
+    TB4117StageSelectAlternate,
+    TB4117StageProbeLength,
+    TB4117StageProbeMaximum,
+    TB4117StageVideoQueued
+};
+
+enum {
+    TB4117SetupIdle = 0,
+    TB4117SetupRunning,
+    TB4117SetupFinished
+};
+
+enum {
+    TB4117OperationNone = 0,
+    TB4117OperationAllocateControlBuffer,
+    TB4117OperationAccessControlBuffer,
+    TB4117OperationSendControlRequest
 };
 
 #endif
