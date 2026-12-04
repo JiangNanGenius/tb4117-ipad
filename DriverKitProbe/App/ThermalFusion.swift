@@ -1,13 +1,5 @@
 import SwiftUI
 
-private actor CameraMotionAnalysis {
-    private var history = FusionMotionHistory()
-
-    func observe(rear: FusionFrame, thermal: FusionFrame, fit: FusionCalibration, crop: CGRect) -> Double? {
-        history.observe(rear: rear, thermal: thermal, transform: FusionTransform(fit), crop: crop)
-    }
-}
-
 struct ThermalCamera: View {
     let session: ThermalSession
     let deviceControls: ThermalControlModel
@@ -28,6 +20,7 @@ struct ThermalCamera: View {
     @AppStorage("tb4117.fusionViewMode") private var mode: CameraMode = .fused
     @AppStorage("tb4117.automaticThermalLag") private var automaticLag: Int?
     @AppStorage("tb4117.manualThermalLag") private var manualLag: Int?
+    @AppStorage("tb4117.fusionColorStrength") private var colorStrength = 0.85
     @AppStorage("tb4117.microphoneEnabled") private var wantsMicrophone = false
     @AppStorage("tb4117.mountReferenceFlip") private var mountReferenceFlip: Int?
     @AppStorage("tb4117.savedCalibrationFlip") private var savedCalibrationFlip: Int?
@@ -51,6 +44,11 @@ struct ThermalCamera: View {
     @State private var hotspot: ThermalHotspot?
     @State private var hotspotTime: ContinuousClock.Instant?
     @State private var hotspotUnavailable = false
+    @State private var lagAttempt = 0
+    @State private var temperatureRequest: UUID?
+    @State private var temperatureMap: FusionTemperatureMap?
+    @State private var temperatureTap: CGPoint?
+    @State private var temperatureNotice: String?
 
     private struct Geometry: Equatable, Sendable {
         let base: FusionCalibration
@@ -63,6 +61,7 @@ struct ThermalCamera: View {
         let geometry: Geometry?
         let orientation: ThermalOrientation
         let uprightOSD: Bool
+        let colorStrength: Float
     }
 
     private struct Work: Sendable {
@@ -73,7 +72,7 @@ struct ThermalCamera: View {
         let orientation: ThermalOrientation
         let uprightOSD: Bool
         let hotspot: ThermalHotspot?
-        let detail: Float
+        let colorStrength: Float
         let live: Bool
 
         func render() -> CameraFrame? {
@@ -81,7 +80,7 @@ struct ThermalCamera: View {
             case .fused:
                 guard let geometry, let rear, let thermal,
                       let image = FusionRenderer.render(rear: rear, thermal: thermal, calibration: geometry.fit,
-                                                        crop: geometry.crop, detail: detail, hotspot: hotspot) else { return nil }
+                                                        crop: geometry.crop, strength: colorStrength, hotspot: hotspot) else { return nil }
                 return CameraFrame(image: image, mode: mode, time: rear.captureTime, arrival: thermal.arrival)
             case .thermal:
                 guard let thermal, let image = FusionRenderer.thermalImage(thermal, orientation: orientation, uprightOSD: uprightOSD)
@@ -106,11 +105,21 @@ struct ThermalCamera: View {
         let orientation: ThermalOrientation
     }
 
+    private struct LagRequest: Equatable {
+        let preview: UUID?
+        let attempt: Int
+    }
+
     private var active: Bool { running && scenePhase != .background }
-    private var wantsFusion: Bool { active && mode == .fused && session.phase == .live }
+    private var presentingLive: Bool { active && temperatureMap == nil }
+    private var wantsFusion: Bool { presentingLive && mode == .fused && session.phase == .live }
     private var rearRequest: Int? { active && (mode == .rear || wantsFusion) ? rearRefresh : nil }
     private var needsHotspot: Bool { wantsFusion && markHotspot }
-    private var baseLag: Int { min(600, max(0, lockedLag ?? manualLag ?? automaticLag ?? 0)) }
+    private var baseLag: Int { min(FusionLagEstimator.maximumMilliseconds, max(0, lockedLag ?? manualLag ?? automaticLag ?? 0)) }
+    private var lagRequest: LagRequest? {
+        wantsFusion && manualLag == nil && !media.locked && temperatureRequest == nil ?
+            LagRequest(preview: session.previewRequest, attempt: lagAttempt) : nil
+    }
     private var currentFlip: Int? { deviceControls.flipValue ?? lastHardwareFlip }
     private var mount: FusionCalibration? {
         guard useMountPreset, !deviceControls.geometryUnconfirmed,
@@ -123,7 +132,7 @@ struct ThermalCamera: View {
         return reference == nil || reference == currentFlip ? calibration : nil
     }
     private var alignmentRequest: AlignmentRequest? {
-        guard wantsFusion, !media.locked, !showAlignment, automaticAlignment,
+        guard wantsFusion, !media.locked, temperatureRequest == nil, !showAlignment, automaticAlignment,
               !deviceControls.geometryUnconfirmed, adjustment == FusionAdjustment() else { return nil }
         return AlignmentRequest(preview: session.previewRequest, calibration: savedFit,
                                 mount: mount, orientation: orientation)
@@ -164,7 +173,10 @@ struct ThermalCamera: View {
             adjustment = FusionAdjustment()
             resetAlignment()
         }
-        .onChange(of: mode) { _, _ in output = nil }
+        .onChange(of: mode) { _, _ in
+            output = nil
+            clearTemperatureMap()
+        }
         .onChange(of: media.phase) { _, phase in
             if phase == .idle { lockedGeometry = nil; lockedLag = nil }
         }
@@ -172,14 +184,17 @@ struct ThermalCamera: View {
         .task(id: rearRequest) {
             if rearRequest != nil { await receiveRear() } else { rearFrames = []; rearProblem = nil }
         }
-        .task(id: active) {
-            if active { await presentFrames() } else { output = nil }
+        .task(id: presentingLive) {
+            if presentingLive { await presentFrames() } else { output = nil }
         }
         .task(id: alignmentRequest) {
             if let request = alignmentRequest { await trackAlignment(request) }
         }
-        .task(id: wantsFusion && manualLag == nil && !media.locked) {
-            if wantsFusion && manualLag == nil && !media.locked { await trackLag() }
+        .task(id: lagRequest) {
+            if let request = lagRequest { await trackLag(request) }
+        }
+        .task(id: temperatureRequest) {
+            if let request = temperatureRequest { await captureTemperatureMap(request) }
         }
         .task(id: needsHotspot) {
             if needsHotspot { await trackHotspot() } else { hotspot = nil; hotspotUnavailable = false }
@@ -192,17 +207,24 @@ struct ThermalCamera: View {
 
     private var header: some View {
         ThermalHeading(title: "相机") {
-            Button(running ? "暂停" : "继续", systemImage: running ? "pause.fill" : "play.fill",
-                   action: running ? onStopThermal : onStartThermal)
-                .buttonStyle(ThermalActionStyle())
-                .disabled(media.locked)
+            if temperatureMap != nil {
+                Button("恢复实时", systemImage: "play.fill", action: clearTemperatureMap)
+                    .buttonStyle(ThermalActionStyle(prominent: true))
+            } else {
+                Button(running ? "暂停" : "继续", systemImage: running ? "pause.fill" : "play.fill",
+                       action: running ? onStopThermal : onStartThermal)
+                    .buttonStyle(ThermalActionStyle())
+                    .disabled(media.locked || temperatureRequest != nil)
+            }
         }
     }
 
     private func viewfinder(now: ContinuousClock.Instant) -> some View {
         ZStack {
             ThermalTheme.previewBackground
-            if let frame = currentOutput(now) {
+            if let map = temperatureMap {
+                temperatureViewfinder(map)
+            } else if let frame = currentOutput(now) {
                 Image(decorative: frame.image, scale: 1)
                     .resizable()
                     .scaledToFit()
@@ -242,9 +264,73 @@ struct ThermalCamera: View {
         }
     }
 
+    private func temperatureViewfinder(_ map: FusionTemperatureMap) -> some View {
+        GeometryReader { geometry in
+            let size = map.frame.size
+            let scale = min(geometry.size.width / CGFloat(size.width), geometry.size.height / CGFloat(size.height))
+            let width = CGFloat(size.width) * scale, height = CGFloat(size.height) * scale
+            Image(decorative: map.frame.image, scale: 1)
+                .resizable()
+                .frame(width: width, height: height)
+                .overlay(alignment: .topLeading) {
+                    if let point = temperatureTap {
+                        Circle().strokeBorder(.white, lineWidth: 1.5).frame(width: 10, height: 10)
+                            .shadow(color: .black, radius: 2)
+                            .position(x: point.x * width, y: point.y * height)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .contentShape(Rectangle())
+                .gesture(SpatialTapGesture().onEnded { tap in
+                    guard width > 0, height > 0 else { return }
+                    let point = CGPoint(x: tap.location.x / width, y: tap.location.y / height)
+                    temperatureTap = map.sample(at: point) == nil ? nil : point
+                })
+                .accessibilityLabel("融合测温快照")
+                .position(x: geometry.size.width / 2, y: geometry.size.height / 2)
+        }
+    }
+
+    private func temperatureReadout(_ map: FusionTemperatureMap) -> some View {
+        let colors = FusionTemperaturePalette.stops.map { Color(red: Double($0.x), green: Double($0.y), blue: Double($0.z)) }
+        let point = temperatureTap.flatMap { map.sample(at: $0) }
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text("温度快照 · \(map.data.width)×\(map.data.height)")
+                Spacer(minLength: 4)
+                if let point { Text("\(celsius(point.celsius)) · X \(point.x) Y \(point.y)") }
+                else { Text("点选读取温度与坐标") }
+            }
+            HStack(spacing: 8) {
+                Text(celsius(map.data.minimum))
+                Capsule().fill(.linearGradient(colors: colors, startPoint: .leading, endPoint: .trailing)).frame(height: 4)
+                Text(celsius(map.data.maximum))
+            }
+        }
+        .font(.footnote.monospacedDigit())
+        .foregroundStyle(ThermalTheme.muted)
+        .accessibilityIdentifier("camera.temperature-map")
+    }
+
+    private func celsius(_ value: Float) -> String {
+        value.formatted(.number.precision(.fractionLength(1))) + " °C"
+    }
+
     private func footer(now: ContinuousClock.Instant) -> some View {
         VStack(spacing: 8) {
-            if let notice = media.notice {
+            if let map = temperatureMap {
+                temperatureReadout(map)
+            } else if temperatureRequest != nil {
+                ProgressView("正在读取温度图，请保持场景和 iPad 静止。")
+                    .font(.footnote).frame(maxWidth: .infinity, alignment: .leading)
+            } else if let temperatureNotice {
+                HStack {
+                    Text(temperatureNotice).font(.footnote).foregroundStyle(ThermalTheme.muted)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button("关闭测温提示", systemImage: "xmark") { self.temperatureNotice = nil }
+                        .labelStyle(.iconOnly)
+                }
+            } else if let notice = media.notice {
                 Text(notice).font(.footnote).foregroundStyle(ThermalTheme.muted)
                     .lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityIdentifier("camera.capture-notice")
@@ -261,6 +347,15 @@ struct ThermalCamera: View {
             } else if wantsFusion, markHotspot, hotspotUnavailable {
                 Text("模组热点暂不可读。").font(.footnote).foregroundStyle(ThermalTheme.muted)
                     .frame(maxWidth: .infinity, alignment: .leading)
+            } else if wantsFusion, currentOutput(now) != nil, !media.locked {
+                HStack {
+                    Text(manualLag == nil ? session.lagProgress.description : "手动同步 · \(baseLag) ms")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if markHotspot, let hotspot, let hotspotTime, hotspotTime.duration(to: now) < .seconds(2) {
+                        Text("模组热点 \(celsius(Float(hotspot.celsius)))")
+                    }
+                }
+                .font(.footnote.monospacedDigit()).foregroundStyle(ThermalTheme.muted)
             }
 
             ViewThatFits(in: .horizontal) {
@@ -282,7 +377,7 @@ struct ThermalCamera: View {
         }
         .pickerStyle(.segmented)
         .frame(minWidth: 165, idealWidth: 245, maxWidth: 300)
-        .disabled(media.locked)
+        .disabled(media.locked || temperatureRequest != nil)
         .accessibilityIdentifier("camera.mode")
     }
 
@@ -312,7 +407,7 @@ struct ThermalCamera: View {
                     .foregroundStyle(media.phase == .recording ? ThermalTheme.red : ThermalTheme.text)
             }
             .buttonStyle(ThermalActionStyle())
-            .disabled(media.phase == .finishing || (media.phase == .idle && frame?.live != true))
+            .disabled(temperatureRequest != nil || media.phase == .finishing || (media.phase == .idle && frame?.live != true))
             .accessibilityIdentifier("camera.record")
 
             Button {
@@ -346,7 +441,23 @@ struct ThermalCamera: View {
             Toggle("麦克风录音", isOn: $wantsMicrophone).disabled(media.locked)
             if mode == .fused {
                 Toggle("标出模组热点", isOn: $markHotspot)
-                Button("微调对齐", systemImage: "scope") { showAlignment = true }.disabled(media.locked)
+                Picker("融合上色强度", selection: $colorStrength) {
+                    Text("弱").tag(0.42)
+                    Text("中").tag(0.65)
+                    Text("强").tag(0.85)
+                }
+                .disabled(temperatureMap != nil || temperatureRequest != nil)
+                Button("抓取融合温度图", systemImage: "thermometer.medium") { temperatureRequest = UUID() }
+                    .disabled(!wantsFusion || lastGeometry == nil || temperatureRequest != nil || session.capturing || media.locked)
+                Button(manualLag == nil ? "重新自动同步" : "改用自动同步", systemImage: "timer") {
+                    manualLag = nil
+                    automaticLag = nil
+                    session.lagProgress = .waitingForFrames
+                    lagAttempt += 1
+                }
+                .disabled(!wantsFusion || temperatureRequest != nil || media.locked)
+                Button("微调对齐", systemImage: "scope") { showAlignment = true }
+                    .disabled(media.locked || temperatureMap != nil || temperatureRequest != nil)
             } else if mode == .thermal {
                 Picker("热像方向", selection: $orientation) {
                     ForEach(ThermalOrientation.allCases, id: \.self) { angle in Text(angle.title).tag(angle) }
@@ -421,6 +532,57 @@ struct ThermalCamera: View {
         automaticFit = nil
         output = nil
         lastGeometry = nil
+        clearTemperatureMap()
+    }
+
+    private func clearTemperatureMap() {
+        temperatureRequest = nil
+        temperatureMap = nil
+        temperatureTap = nil
+        temperatureNotice = nil
+    }
+
+    private func captureTemperatureMap(_ request: UUID) async {
+        defer { if temperatureRequest == request { temperatureRequest = nil } }
+        guard wantsFusion, !media.locked, let geometry = lastGeometry, let rear = recentRear(.now) else { return }
+        temperatureNotice = nil
+        let strength = Float(colorStrength)
+        let steadiness = Task {
+            while !Task.isCancelled {
+                if let current = recentRear(.now) {
+                    let stable = await Task.detached(priority: .utility) {
+                        FusionMotionHistory.isSteady(rear, current, crop: geometry.crop)
+                    }.value
+                    if !stable { return false }
+                }
+                try? await Task.sleep(for: .milliseconds(120))
+            }
+            return true
+        }
+        let capture = await session.captureSnapshot()
+        steadiness.cancel()
+        let heldSteady = await steadiness.value
+        guard !Task.isCancelled, temperatureRequest == request, wantsFusion else { return }
+        guard let capture else {
+            temperatureNotice = session.captureError ?? "模组这次未返回温度矩阵，可以重试。"
+            return
+        }
+        guard heldSteady, let latest = recentRear(.now) else {
+            temperatureNotice = "读取期间检测到画面变化。请保持场景静止后再抓取。"
+            return
+        }
+        let rendered = await Task.detached(priority: .userInitiated) {
+            guard FusionMotionHistory.isSteady(rear, latest, crop: geometry.crop) else { return (nil as FusionTemperatureMap?, false) }
+            return (FusionRenderer.temperatureMap(rear: rear, data: capture.data, fit: geometry.fit,
+                                                 crop: geometry.crop, strength: strength), true)
+        }.value
+        guard !Task.isCancelled, temperatureRequest == request, wantsFusion else { return }
+        guard let map = rendered.0 else {
+            temperatureNotice = rendered.1 ? "温度矩阵与当前校准尺寸不一致。" : "读取期间画面变化，请保持静止后再抓取。"
+            return
+        }
+        temperatureMap = map
+        temperatureTap = nil
     }
 
     private func receiveRear() async {
@@ -440,8 +602,8 @@ struct ThermalCamera: View {
             case .frame(let frame):
                 if rearProblem != nil { rearProblem = nil }
                 rearFrames.append(frame)
-                rearFrames.removeAll { $0.arrival.duration(to: frame.arrival) > .seconds(1) }
-                if rearFrames.count > 32 { rearFrames.removeFirst(rearFrames.count - 32) }
+                rearFrames.removeAll { $0.arrival.duration(to: frame.arrival) > .seconds(FusionLagEstimator.rearHistorySeconds) }
+                if rearFrames.count > 44 { rearFrames.removeFirst(rearFrames.count - 44) }
             case .failure(let detail), .waiting(let detail):
                 rearFrames = []
                 rearProblem = detail
@@ -459,6 +621,7 @@ struct ThermalCamera: View {
     }
 
     private func currentOutput(_ now: ContinuousClock.Instant) -> CameraFrame? {
+        if let temperatureMap, active, mode == .fused { return temperatureMap.frame }
         guard active, let output, mode == output.mode else { return nil }
         if !output.live { return session.phase == .snapshot ? output : nil }
         return output.arrival.duration(to: now) <= .milliseconds(250) ? output : nil
@@ -519,12 +682,13 @@ struct ThermalCamera: View {
             geometry = nil
             residual = nil
         }
-        let detail = Float(1 - min(0.7, (residual ?? 0) * 13))
+        let strength = mode == .fused ? Float(colorStrength) : 0
         let point = hotspotTime.map { $0.duration(to: now) < .seconds(2) } == true && markHotspot ? hotspot : nil
         let work = Work(rear: rear, thermal: mode == .thermal ? source : thermal, geometry: geometry, mode: mode,
-                        orientation: orientation, uprightOSD: uprightOSD, hotspot: point, detail: detail,
+                        orientation: orientation, uprightOSD: uprightOSD, hotspot: point, colorStrength: strength,
                         live: mode != .thermal || thermal != nil)
-        return (work, RenderKey(arrival: source.arrival, geometry: geometry, orientation: orientation, uprightOSD: uprightOSD), residual)
+        return (work, RenderKey(arrival: source.arrival, geometry: geometry, orientation: orientation,
+                                uprightOSD: uprightOSD, colorStrength: strength), residual)
     }
 
     private func presentFrames() async {
@@ -554,7 +718,7 @@ struct ThermalCamera: View {
                 let request = session.previewRequest
                 let result = await Task.detached(priority: .userInitiated) { item.render() }.value
                 guard !Task.isCancelled else { return }
-                if mode == item.mode, active, request == session.previewRequest || mode == .rear,
+                if mode == item.mode, presentingLive, request == session.previewRequest || mode == .rear,
                    !(mode == .fused && deviceControls.geometryUnconfirmed) {
                     output = result
                     last = key
@@ -572,32 +736,44 @@ struct ThermalCamera: View {
             if mode == .fused, lastStatistics.duration(to: now) >= .seconds(1) {
                 let sorted = residuals.sorted()
                 let jitter = sorted.isEmpty ? "—" : String(format: "%.0f ms", sorted[(sorted.count - 1) * 9 / 10] * 1000)
-                let setting = manualLag != nil ? "手动" : (automaticLag != nil ? "自动" : "等待共同运动")
-                session.synchronizationReport = "融合同步 · \(setting) \(baseLag) ms · 配对残差 P90 \(jitter) · 未匹配 \(unmatched) · 渲染失败 \(renderDrops)"
+                let setting = manualLag != nil ? "手动同步 · \(baseLag) ms" : session.lagProgress.description
+                session.synchronizationReport = "\(setting) · 当前补偿 \(baseLag) ms · 配对残差 P90 \(jitter) · 未匹配 \(unmatched) · 渲染失败 \(renderDrops)"
                 lastStatistics = now
             }
             try? await Task.sleep(for: .milliseconds(7))
         }
     }
 
-    private func trackLag() async {
-        let analysis = CameraMotionAnalysis()
+    private func trackLag(_ request: LagRequest) async {
+        let analysis = FusionMotionHistory()
         while !Task.isCancelled {
             let now = ContinuousClock.now
             if let rear = recentRear(now), let thermal = recentThermal(now),
-               let fit = baseFit(rear: rear, thermal: thermal),
-               let crop = FusionCrop.intersection(FusionTransform(fit)) {
-                let lag = await analysis.observe(rear: rear, thermal: thermal, fit: fit, crop: crop)
-                guard !Task.isCancelled else { return }
+               let seed = baseFit(rear: rear, thermal: thermal) {
+                let fit = adjustment.applied(to: seed)
+                guard let crop = (lastGeometry?.base == fit ? lastGeometry?.crop : nil) ??
+                    FusionCrop.intersection(FusionTransform(fit)) else {
+                    try? await Task.sleep(for: .milliseconds(45))
+                    continue
+                }
+                let (lag, progress) = await analysis.observe(rear: rearFrames, thermal: session.recentThermalFramesForSync(),
+                                                              fit: fit, crop: crop)
+                guard !Task.isCancelled, lagRequest == request else { return }
                 if let lag {
                     let measured = Int((lag * 1000).rounded())
-                    if let previous = automaticLag {
+                    if case .measured = session.lagProgress, let previous = automaticLag {
                         let change = min(40, max(-40, measured - previous))
                         if abs(change) >= 10 { automaticLag = previous + change }
                     } else { automaticLag = measured }
+                    let applied = FusionLagProgress.measured(automaticLag ?? measured)
+                    if session.lagProgress != applied { session.lagProgress = applied }
+                } else if case .measured = session.lagProgress {
+                    // Keep the last observed result while the scene is static.
+                } else if session.lagProgress != progress {
+                    session.lagProgress = progress
                 }
             }
-            try? await Task.sleep(for: .milliseconds(28))
+            try? await Task.sleep(for: .milliseconds(22))
         }
     }
 

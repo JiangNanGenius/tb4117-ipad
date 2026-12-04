@@ -57,7 +57,10 @@ struct ThermalAlignment: View {
     private var mountPreset: FusionCalibration? {
         useMountPreset && (mountReferenceFlip == nil || hardwareFlip == mountReferenceFlip) ? .thirteenInchMount : nil
     }
-    private var delay: Int { min(600, max(0, manualLag ?? automaticLag ?? 0)) }
+    private var delay: Int { min(FusionLagEstimator.maximumMilliseconds, max(0, manualLag ?? automaticLag ?? 0)) }
+    private var lagFit: FusionCalibration? {
+        usingRear && session.phase == .live && manualLag == nil ? activeFit : nil
+    }
 
     private var activeFit: FusionCalibration? {
         guard let rear, let thermal else { return nil }
@@ -102,6 +105,9 @@ struct ThermalAlignment: View {
         }
         .task(id: usingRear) {
             if usingRear { await receiveRear() }
+        }
+        .task(id: lagFit) {
+            if let fit = lagFit { await trackLag(fit) }
         }
         .task(id: takingSnapshot) {
             if takingSnapshot { await freezeSnapshot() }
@@ -311,16 +317,23 @@ struct ThermalAlignment: View {
                 set: { manualLag = $0 ? (automaticLag ?? 0) : nil }
             ))
             if manualLag != nil {
-                Slider(value: Binding(get: { Double(delay) }, set: { manualLag = Int($0) }), in: 0...600, step: 10) {
+                Slider(value: Binding(get: { Double(delay) }, set: { manualLag = Int($0) }),
+                       in: 0...Double(FusionLagEstimator.maximumMilliseconds), step: 10) {
                     Text("热像延迟")
                 }
             }
-            Text(manualLag == nil && automaticLag == nil ? "自动补偿 · 等待两路看到同一物体移动" : "补偿 \(delay) ms")
+            Text(synchronizationLabel)
                 .font(.footnote.monospacedDigit())
                 .foregroundStyle(ThermalTheme.muted)
         }
         .padding(14)
         .thermalPanel()
+    }
+
+    private var synchronizationLabel: String {
+        if manualLag != nil { return "手动同步 · \(delay) ms" }
+        if usingRear && lagFit == nil { return "自动同步 · 等待两路画面对齐" }
+        return session.lagProgress.description
     }
 
     private var importSheet: some View {
@@ -379,8 +392,8 @@ struct ThermalAlignment: View {
             case .frame(let frame):
                 latestRear = frame
                 rearHistory.append(frame)
-                rearHistory.removeAll { $0.arrival.duration(to: frame.arrival) > .seconds(1) }
-                if rearHistory.count > 32 { rearHistory.removeFirst(rearHistory.count - 32) }
+                rearHistory.removeAll { $0.arrival.duration(to: frame.arrival) > .seconds(FusionLagEstimator.rearHistorySeconds) }
+                if rearHistory.count > 44 { rearHistory.removeFirst(rearHistory.count - 44) }
             case .waiting(let message):
                 latestRear = nil
                 rearHistory = []
@@ -391,6 +404,26 @@ struct ThermalAlignment: View {
                 rearStatus = message
                 rearRequested = false
             }
+        }
+    }
+
+    private func trackLag(_ fit: FusionCalibration) async {
+        guard let crop = FusionCrop.intersection(FusionTransform(fit)) else { return }
+        let history = FusionMotionHistory()
+        while !Task.isCancelled {
+            let (lag, progress) = await history.observe(rear: rearHistory, thermal: session.recentThermalFramesForSync(),
+                                                        fit: fit, crop: crop)
+            guard !Task.isCancelled, lagFit == fit else { return }
+            if let lag {
+                let value = Int((lag * 1000).rounded())
+                if automaticLag.map({ abs($0 - value) >= 10 }) ?? true { automaticLag = value }
+                session.lagProgress = .measured(automaticLag ?? value)
+            } else if case .measured = session.lagProgress {
+                // Keep a valid calibration while a still scene provides no new timing evidence.
+            } else if session.lagProgress != progress {
+                session.lagProgress = progress
+            }
+            try? await Task.sleep(for: .milliseconds(22))
         }
     }
 

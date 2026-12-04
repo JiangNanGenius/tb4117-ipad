@@ -381,6 +381,7 @@ final class ThermalSession {
     private(set) var liveFrame: CGImage?
     private var liveFrameArrival: ContinuousClock.Instant?
     private var liveFrameTime: Double?
+    @ObservationIgnored private var thermalFramesForSync: [FusionFrame] = []
     private(set) var liveOSD: ThermalOSD?
     private(set) var liveJPEG: Data?
     private(set) var framesPerSecond: Double?
@@ -393,6 +394,7 @@ final class ThermalSession {
     private(set) var captureError: String?
     private(set) var snapshotReport = ""
     var synchronizationReport = ""
+    var lagProgress = FusionLagProgress.waitingForFrames
     var selectedPoint: ThermalPoint?
 
     var deviceReady: Bool { phase == .live || phase == .snapshot }
@@ -402,12 +404,18 @@ final class ThermalSession {
         return FusionFrame(image: liveFrame, arrival: liveFrameArrival, osd: liveOSD, sourceTime: liveFrameTime)
     }
 
+    func recentThermalFramesForSync() -> [FusionFrame] {
+        if !thermalFramesForSync.isEmpty { return thermalFramesForSync }
+        return fusionFrame.map { [$0] } ?? []
+    }
+
     func startPreview() {
         guard !capturing else { return }
         phase = .connecting
         liveFrame = nil
         liveFrameArrival = nil
         liveFrameTime = nil
+        thermalFramesForSync.removeAll()
         liveOSD = nil
         liveJPEG = nil
         framesPerSecond = nil
@@ -417,6 +425,7 @@ final class ThermalSession {
         captureError = nil
         snapshotReport = ""
         synchronizationReport = ""
+        lagProgress = .waitingForFrames
         report = ""
         message = "正在连接 USB 视频驱动…"
         previewRequest = UUID()
@@ -427,6 +436,7 @@ final class ThermalSession {
         liveFrame = nil
         liveFrameArrival = nil
         liveFrameTime = nil
+        thermalFramesForSync.removeAll()
         liveOSD = nil
         liveJPEG = nil
         framesPerSecond = nil
@@ -450,6 +460,11 @@ final class ThermalSession {
                 liveFrameTime = update.frameTime
                 liveOSD = update.osd
                 liveJPEG = update.jpeg
+                if let arrival = update.frameArrival {
+                    thermalFramesForSync.append(FusionFrame(image: image, arrival: arrival, osd: update.osd,
+                                                            sourceTime: update.frameTime))
+                    if thermalFramesForSync.count > 12 { thermalFramesForSync.removeFirst() }
+                }
                 if phase != .live { phase = .live }
             }
             if update.finished {
@@ -457,6 +472,7 @@ final class ThermalSession {
                 liveFrame = nil
                 liveFrameArrival = nil
                 liveFrameTime = nil
+                thermalFramesForSync.removeAll()
                 liveOSD = nil
                 liveJPEG = nil
                 framesPerSecond = nil
