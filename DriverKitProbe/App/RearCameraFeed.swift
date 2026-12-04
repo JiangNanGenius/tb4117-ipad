@@ -63,15 +63,15 @@ final class RearCameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         observers.append(center.addObserver(forName: AVCaptureSession.wasInterruptedNotification,
                                             object: session, queue: nil) { [weak self] _ in
             guard let self else { return }
-            queue.async { [self] in
-                lastFrame = nil
-                continuation?.yield(.waiting("后置摄像头暂时中断，等待恢复。"))
+            self.queue.async {
+                self.lastFrame = nil
+                self.continuation?.yield(.waiting("后置摄像头暂时中断，等待恢复。"))
             }
         })
         observers.append(center.addObserver(forName: AVCaptureSession.runtimeErrorNotification,
                                             object: session, queue: nil) { [weak self] _ in
             guard let self else { return }
-            queue.async { [self] in fail("后置摄像头停止，请重试。") }
+            self.queue.async { self.fail("后置摄像头停止，请重试。") }
         })
 
         session.startRunning()
