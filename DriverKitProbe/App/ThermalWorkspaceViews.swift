@@ -465,7 +465,10 @@ struct ThermalDiagnostics: View {
     let onSettings: () -> Void
     @State private var copied = false
 
-    private var report: String { session.report.isEmpty ? USBPreview.installationReport() : session.report }
+    private var report: String {
+        let video = session.report.isEmpty ? USBPreview.installationReport() : session.report
+        return [video, session.snapshotReport].filter { !$0.isEmpty }.joined(separator: "\n")
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {

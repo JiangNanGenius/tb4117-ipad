@@ -11,10 +11,33 @@ enum {
     TB4117CaptureThermal = 3,
     TB4117ReadVideoStatus = 4,
     TB4117ReadHotspot = 5,
+    TB4117CaptureThermalDetailed = 6,
     TB4117DriverProtocolVersion = 2,
     TB4117PayloadCapacity = 65536,
     TB4117ThermalCapacity = 512 * 1024,
     TB4117VideoProfileCount = 6
+};
+
+enum {
+    TB4117SnapshotLength = 0,
+    TB4117SnapshotStatus,
+    TB4117SnapshotStage,
+    TB4117SnapshotDetail,
+    TB4117SnapshotDeviceError,
+    TB4117SnapshotResultCount
+};
+
+enum {
+    TB4117SnapshotClient = 0,
+    TB4117SnapshotCheckVersionLength,
+    TB4117SnapshotCheckVersion,
+    TB4117SnapshotSelectCommand,
+    TB4117SnapshotSendRequest,
+    TB4117SnapshotWaitHeader,
+    TB4117SnapshotReadHeader,
+    TB4117SnapshotReadChunks,
+    TB4117SnapshotComplete,
+    TB4117SnapshotLegacy
 };
 
 enum {

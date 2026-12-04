@@ -94,6 +94,12 @@ enum ThermalOrientation: Int, CaseIterable {
 }
 
 struct FusionCalibration: Codable, Equatable, Sendable {
+    static let thirteenInchMount = FusionCalibration(
+        rear: FusionImageSize(width: 640, height: 480),
+        thermal: FusionImageSize(width: 240, height: 320),
+        scale: 0.56780, rotation: -90.84, x: 0.15185, y: 0.03572, mirror: false
+    )
+
     private let version = 1
     let rear: FusionImageSize
     let thermal: FusionImageSize
@@ -146,6 +152,17 @@ struct FusionCalibration: Codable, Equatable, Sendable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         return (try? encoder.encode(self)).map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    func matches(rear: FusionImageSize, thermal: FusionImageSize) -> Bool {
+        self.rear == rear && self.thermal == thermal
+    }
+
+    static func matchesThirteenInchDisplay(width: Int, height: Int) -> Bool {
+        switch (min(width, height), max(width, height)) {
+        case (2048, 2732), (2064, 2752): true
+        default: false
+        }
     }
 
     static func parse(_ code: String) -> Self? {

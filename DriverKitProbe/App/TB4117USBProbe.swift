@@ -51,7 +51,8 @@ struct ThermalWorkspace: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
     @Environment(\.dynamicTypeSize) private var dynamicType
-    @AppStorage("tb4117.thermalOrientation") private var thermalOrientation: ThermalOrientation = .original
+    @AppStorage("tb4117.thermalOrientation") private var thermalOrientationCode: Int?
+    @AppStorage("tb4117.useMountPreset") private var mountPresetPreference: Bool?
     @AppStorage("tb4117.uprightOSD") private var uprightOSD = false
     @State private var page: ThermalPage
     @State private var thermalEnabled = true
@@ -60,6 +61,27 @@ struct ThermalWorkspace: View {
     @State private var exportFile: ThermalExport?
     @State private var exporting = false
     @State private var exportError: String?
+
+    private var useMountPreset: Binding<Bool> {
+        Binding(get: { mountPresetPreference ?? hasThirteenInchDisplay }, set: { mountPresetPreference = $0 })
+    }
+
+    private var hasThirteenInchDisplay: Bool {
+        UIApplication.shared.connectedScenes.contains { scene in
+            guard let window = scene as? UIWindowScene, window.session.role == .windowApplication else { return false }
+            let size = window.screen.nativeBounds.size
+            return FusionCalibration.matchesThirteenInchDisplay(width: Int(size.width), height: Int(size.height))
+        }
+    }
+
+    private var thermalOrientation: ThermalOrientation {
+        thermalOrientationCode.flatMap(ThermalOrientation.init(rawValue:)) ??
+            (useMountPreset.wrappedValue ? .counterclockwise : .original)
+    }
+
+    private var orientationBinding: Binding<ThermalOrientation> {
+        Binding(get: { thermalOrientation }, set: { thermalOrientationCode = $0.rawValue })
+    }
 
     init(page: ThermalPage = .preview) {
         _page = State(initialValue: page)
@@ -124,7 +146,7 @@ struct ThermalWorkspace: View {
     private func screen(width: CGFloat, height: CGFloat) -> some View {
         switch page {
         case .preview:
-            ThermalMonitor(session: session, orientation: $thermalOrientation, uprightOSD: $uprightOSD,
+            ThermalMonitor(session: session, orientation: orientationBinding, uprightOSD: $uprightOSD,
                            wide: width >= 790 && !dynamicType.isAccessibilitySize,
                            height: height, onPreview: togglePreview, onSettings: openDriverSettings,
                            onDiagnostics: { page = .diagnostics }) {
@@ -135,6 +157,7 @@ struct ThermalWorkspace: View {
             }
         case .fusion:
             ThermalFusion(session: session, orientation: thermalOrientation, uprightOSD: uprightOSD,
+                          useMountPreset: useMountPreset,
                           height: height, running: thermalEnabled, onStartThermal: startThermal, onStopThermal: pauseThermal,
                           onCalibration: { page = .alignment }, onSettings: openDriverSettings,
                           onSaveFusion: saveFusion) {
@@ -145,7 +168,7 @@ struct ThermalWorkspace: View {
             }
         case .alignment:
             ThermalAlignment(session: session, width: width, height: height, orientation: thermalOrientation,
-                             uprightOSD: uprightOSD,
+                             uprightOSD: uprightOSD, useMountPreset: useMountPreset,
                              onStartThermal: startThermal, onSettings: openDriverSettings,
                              onFusion: { page = .fusion })
         case .controls:
@@ -375,6 +398,13 @@ final class ThermalSession {
         var osd: ThermalOSD? = nil
     }
 
+    struct PreviewStill {
+        let image: CGImage
+        let jpeg: Data
+        let osd: ThermalOSD?
+        let hotspot: ThermalHotspot?
+    }
+
     private(set) var previewRequest: UUID?
     private(set) var phase: Phase = .idle
     private(set) var liveFrame: CGImage?
@@ -386,8 +416,10 @@ final class ThermalSession {
     private static let waitingMessage = "插入 TB‑4117 后会自动连接。"
     private(set) var message = waitingMessage
     private(set) var capture: Capture?
+    private(set) var previewStill: PreviewStill?
     private(set) var capturing = false
     private(set) var captureError: String?
+    private(set) var snapshotReport = ""
     var selectedPoint: ThermalPoint?
     var zoom = 1
 
@@ -407,8 +439,10 @@ final class ThermalSession {
         liveJPEG = nil
         framesPerSecond = nil
         capture = nil
+        previewStill = nil
         selectedPoint = nil
         captureError = nil
+        snapshotReport = ""
         report = ""
         message = "正在连接 USB 视频驱动…"
         previewRequest = UUID()
@@ -459,27 +493,41 @@ final class ThermalSession {
     func captureSnapshot() async -> Capture? {
         guard deviceReady, !capturing else { return nil }
         capturing = true
+        defer { capturing = false }
         captureError = nil
-        let (newCapture, status) = await Task.detached(priority: .userInitiated) {
+        let activePreview = previewRequest
+        let original = recentStill()
+        let hasPreview = original != nil
+        let (read, hotspot) = await Task.detached(priority: .userInitiated) { () -> (USBPreview.SnapshotRead, ThermalHotspot?) in
             var connection: UInt32 = 0
             let driver = TB4117Connect(&connection)
             defer { TB4117Close(connection) }
-            guard driver.hostStatus == 0 else { return (nil as Capture?, driver.hostStatus) }
-            let (snapshot, status) = USBPreview.readSnapshot(connection)
-            guard let snapshot, let image = USBPreview.decodeJPEG(snapshot.jpeg) else {
-                return (nil as Capture?, status)
+            guard driver.hostStatus == 0 else {
+                return (USBPreview.SnapshotRead(report: String(format: "测温快照 · 连接驱动 · 0x%08X", driver.hostStatus)), nil)
             }
-            return (Capture(data: snapshot, image: image, osd: ThermalOSD.extract(from: image)), status)
+            let read = await USBPreview.readSnapshot(connection)
+            let hotspot = read.snapshot == nil && hasPreview ? USBPreview.moduleHotspot(connection) : nil
+            return (read, hotspot)
         }.value
-        if let newCapture {
-            capture = newCapture
+        guard previewRequest == activePreview, deviceReady else { return nil }
+        snapshotReport = read.report
+        if let snapshot = read.snapshot, let image = read.image {
+            let result = Capture(data: snapshot, image: image, osd: ThermalOSD.extract(from: image))
+            capture = result
+            previewStill = nil
             selectedPoint = nil
-        } else {
-            captureError = status == 0 ? "模组返回的测温数据无法解析" :
-                String(format: "读取测温快照失败 · 0x%08X", status)
+            return result
         }
-        capturing = false
-        return newCapture
+        captureError = read.report
+        if capture == nil, let still = recentStill() ?? original {
+            previewStill = PreviewStill(image: still.image, jpeg: still.jpeg, osd: still.osd, hotspot: hotspot)
+        }
+        return nil
+    }
+
+    private func recentStill() -> PreviewStill? {
+        guard let frame = fusionFrame, FusionTiming.isRecent(frame.arrival, now: .now), let liveJPEG else { return nil }
+        return PreviewStill(image: frame.image, jpeg: liveJPEG, osd: frame.osd, hotspot: nil)
     }
 }
 

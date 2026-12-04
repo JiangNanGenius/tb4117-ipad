@@ -38,6 +38,12 @@ enum USBPreview {
         var connectionLost = false
     }
 
+    struct SnapshotRead: Sendable {
+        var snapshot: ThermalSnapshot? = nil
+        var image: CGImage? = nil
+        let report: String
+    }
+
     private static func readVideo(_ updates: AsyncStream<Update>.Continuation) async {
         defer { updates.finish() }
         var connection: UInt32 = 0
@@ -99,16 +105,15 @@ enum USBPreview {
 
         if committed {
             updates.yield(Update(report: report, message: "正在尝试读取测温快照…"))
-            let (snapshot, status) = readSnapshot(connection)
+            let read = await readSnapshot(connection)
             guard !Task.isCancelled else { return }
-            if let snapshot, let image = decodeJPEG(snapshot.jpeg) {
-                report += "\n测温快照 \(snapshot.width)×\(snapshot.height)"
+            report += "\n" + read.report
+            if let snapshot = read.snapshot, let image = read.image {
                 updates.yield(Update(image: image, report: report,
                                      message: "实时流暂不可用，已显示测温快照。",
                                      osd: ThermalOSD.extract(from: image), snapshot: snapshot,
                                      snapshotMode: true, finished: true))
             } else {
-                report += "\n测温快照 \(status == 0 ? "数据无法解析" : String(format: "0x%08X", status))"
                 updates.yield(Update(report: report, message: failure, snapshotMode: true, finished: true))
             }
         } else {
@@ -164,13 +169,51 @@ enum USBPreview {
         return latest
     }
 
-    static func readSnapshot(_ connection: UInt32) -> (ThermalSnapshot?, UInt32) {
+    static func readSnapshot(_ connection: UInt32) async -> SnapshotRead {
         var data = Data(count: Int(TB4117ThermalCapacity))
-        let result = data.withUnsafeMutableBytes {
-            TB4117ReadThermal(connection, $0.baseAddress, $0.count)
+        func request() -> TB4117SnapshotResult {
+            data.withUnsafeMutableBytes { TB4117ReadThermal(connection, $0.baseAddress, $0.count) }
         }
-        guard result.status == 0, result.length > 0 else { return (nil, result.status) }
-        return (ThermalSnapshot(payload: Data(data.prefix(Int(result.length)))), result.status)
+        var result = request()
+        for _ in 0..<2 where result.status == deviceBusy {
+            try? await Task.sleep(for: .milliseconds(140))
+            guard !Task.isCancelled else { break }
+            result = request()
+        }
+        guard result.status == 0 else { return SnapshotRead(report: describeSnapshot(result)) }
+        guard result.length > 0, result.length <= data.count,
+              let snapshot = ThermalSnapshot(payload: Data(data.prefix(Int(result.length)))),
+              let image = decodeJPEG(snapshot.jpeg)
+        else {
+            return SnapshotRead(report: "测温快照 · \(result.length) 字节 · JPEG 或温度矩阵无法解析")
+        }
+        return SnapshotRead(snapshot: snapshot, image: image,
+                            report: "测温快照 · \(snapshot.width)×\(snapshot.height) · \(result.length) 字节")
+    }
+
+    private static func describeSnapshot(_ result: TB4117SnapshotResult) -> String {
+        let step: String
+        switch Int(result.stage) {
+        case TB4117SnapshotCheckVersionLength: step = "读取协议版本长度 \(result.detail)"
+        case TB4117SnapshotCheckVersion: step = String(format: "读取协议版本 0x%08X", result.detail)
+        case TB4117SnapshotSelectCommand: step = "选择抓图命令"
+        case TB4117SnapshotSendRequest: step = "发送抓图请求"
+        case TB4117SnapshotWaitHeader: step = "等待响应头 · 长度 \(result.detail)"
+        case TB4117SnapshotReadHeader: step = "读取响应头 · 返回 \(result.detail)"
+        case TB4117SnapshotReadChunks: step = "读取测温分包 · 已收 \(result.detail) 字节"
+        case TB4117SnapshotLegacy: step = "旧版驱动接口 · 可拔插 USB 后重试"
+        default: step = "调用测温驱动"
+        }
+        let status = String(format: "0x%08X", result.status)
+        let camera = result.deviceError < UInt32.max ? String(format: " · 模组状态 0x%02X", result.deviceError) : ""
+        return "测温快照 · \(step) · \(status)\(camera)"
+    }
+
+    static func moduleHotspot(_ connection: UInt32) -> ThermalHotspot? {
+        let result = TB4117QueryHotspot(connection)
+        let celsius = Double(Int32(bitPattern: result.temperatureTenths)) / 10
+        guard result.status == 0, (-80...1500).contains(celsius) else { return nil }
+        return ThermalHotspot(x: result.x, y: result.y, celsius: celsius)
     }
 
     private static func receiveFrames(

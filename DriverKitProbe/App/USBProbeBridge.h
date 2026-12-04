@@ -52,6 +52,14 @@ typedef struct {
 
 typedef struct {
     uint32_t status;
+    uint32_t length;
+    uint32_t stage;
+    uint32_t detail;
+    uint32_t deviceError;
+} TB4117SnapshotResult;
+
+typedef struct {
+    uint32_t status;
     uint32_t value;
 } TB4117SettingResult;
 
@@ -69,7 +77,7 @@ TB4117USBRegistryInfo TB4117CheckUSBRegistry(void);
 TB4117SettingResult TB4117ReadSetting(uint32_t connection, uint32_t setting);
 TB4117SettingResult TB4117WriteSetting(uint32_t connection, uint32_t setting, uint32_t value);
 TB4117HotspotResult TB4117QueryHotspot(uint32_t connection);
-TB4117PayloadResult TB4117ReadThermal(uint32_t connection, void* bytes, size_t capacity);
+TB4117SnapshotResult TB4117ReadThermal(uint32_t connection, void* bytes, size_t capacity);
 TB4117PayloadResult TB4117ReadPayload(uint32_t connection, void* bytes, size_t capacity);
 void TB4117Close(uint32_t connection);
 

@@ -7,6 +7,7 @@ struct ThermalAlignment: View {
     let height: CGFloat
     let orientation: ThermalOrientation
     let uprightOSD: Bool
+    @Binding var useMountPreset: Bool
     let onStartThermal: () -> Void
     let onSettings: () -> Void
     var onFusion: () -> Void = {}
@@ -47,11 +48,12 @@ struct ThermalAlignment: View {
     private var rear: FusionFrame? { frozen?.rear ?? latestRear }
     private var thermal: FusionFrame? { frozen?.thermal ?? session.fusionFrame }
     private var usingRear: Bool { rearRequested && frozen == nil }
+    private var mountPreset: FusionCalibration? { useMountPreset ? .thirteenInchMount : nil }
 
     private var activeFit: FusionCalibration? {
         guard let rear, let thermal else { return nil }
-        return [draft, savedFit].compactMap { $0 }.first {
-            $0.rear == rear.size && $0.thermal == thermal.size
+        return [draft, savedFit, mountPreset].compactMap { $0 }.first {
+            $0.matches(rear: rear.size, thermal: thermal.size)
         }
     }
 
@@ -257,6 +259,11 @@ struct ThermalAlignment: View {
     private func parameters(_ fit: FusionCalibration) -> some View {
         VStack(alignment: .leading, spacing: 9) {
             ThermalPanelTitle(title: "对齐参数", symbol: "slider.horizontal.3")
+            if fit == mountPreset && savedFit != fit && draft != fit {
+                Text("13 英寸安装预置")
+                    .font(.subheadline)
+                    .foregroundStyle(ThermalTheme.accent)
+            }
             Text(String(format: "比例 %.3f× · 旋转 %+.1f° · X %+.1f%% · Y %+.1f%%",
                         fit.scale, fit.rotation, fit.x * 100, fit.y * 100))
                 .font(.system(.footnote, design: .monospaced))
@@ -272,7 +279,7 @@ struct ThermalAlignment: View {
                 }
                 .buttonStyle(ThermalActionStyle())
             }
-            if savedFit == fit {
+            if savedFit == fit || mountPreset == fit {
                 Button("打开实时融合", systemImage: "square.2.layers.3d", action: onFusion)
                     .buttonStyle(ThermalActionStyle(prominent: true))
             }

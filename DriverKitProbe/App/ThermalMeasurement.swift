@@ -49,12 +49,15 @@ struct ThermalMeasurement: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             ThermalHeading(title: "测温快照") {
-                Button(session.capture == nil ? "获取快照" : "刷新快照",
-                       systemImage: session.capture == nil ? "viewfinder" : "arrow.clockwise", action: onCapture)
+                let hasImage = session.capture != nil || session.previewStill != nil
+                Button(hasImage ? "重新测温" : "获取快照",
+                       systemImage: hasImage ? "arrow.clockwise" : "viewfinder", action: onCapture)
                     .buttonStyle(ThermalActionStyle(prominent: true))
                     .disabled(!session.deviceReady || session.capturing)
             }
-            if let error = session.captureError { ThermalNotice(message: error, isError: true) }
+            if let error = session.captureError {
+                ThermalNotice(message: error, isError: session.capture == nil && session.previewStill == nil)
+            }
             if session.capturing {
                 ProgressView("正在从模组读取温度矩阵…")
                     .font(.subheadline)
@@ -63,12 +66,19 @@ struct ThermalMeasurement: View {
             }
 
             if let capture = session.capture {
+                if session.captureError != nil {
+                    Text("仍显示上次成功读取的测温快照。")
+                        .font(.subheadline)
+                        .foregroundStyle(ThermalTheme.muted)
+                }
                 let layout = wide ? AnyLayout(HStackLayout(alignment: .top, spacing: 16)) :
                     AnyLayout(VStackLayout(alignment: .leading, spacing: 16))
                 layout {
                     snapshotPanel(capture)
                     readings(capture.data).frame(maxWidth: wide ? 288 : .infinity)
                 }
+            } else if let still = session.previewStill {
+                previewStillPanel(still)
             } else if !session.capturing {
                 ThermalPlaceholder(symbol: "thermometer.medium", title: "还没有测温快照",
                                    detail: session.deviceReady ?
@@ -81,6 +91,33 @@ struct ThermalMeasurement: View {
                 }
             }
         }
+    }
+
+    private func previewStillPanel(_ still: ThermalSession.PreviewStill) -> some View {
+        let label = uprightOSD && orientation != .original ? still.osd?.label : nil
+        let image = label == nil ? still.image : (still.osd?.cleanImage ?? still.image)
+        return VStack(alignment: .leading, spacing: 13) {
+            ThermalPanelTitle(title: "热像留帧", symbol: "photo")
+            ThermalImageSurface(image: image, orientation: orientation)
+                .frame(height: min(540, max(235, height * 0.55)))
+                .frame(maxWidth: .infinity)
+                .background(ThermalTheme.inset)
+                .clipShape(.rect(cornerRadius: 12))
+                .overlay(alignment: .bottomLeading) {
+                    if let label { ThermalOSDBadge(image: label).padding(8) }
+                }
+                .accessibilityLabel("已保存的热像预览帧")
+            if let hotspot = still.hotspot {
+                TemperatureReading(title: "模组报告最高温", value: Float(hotspot.celsius), tint: ThermalTheme.accent)
+            }
+            Text("取得温度矩阵后可点选测温和导出 CSV。")
+                .font(.subheadline)
+                .foregroundStyle(ThermalTheme.muted)
+            Button("导出 JPEG", systemImage: "photo") { onExport(still.jpeg, .jpeg) }
+                .buttonStyle(ThermalActionStyle())
+        }
+        .padding(16)
+        .thermalPanel()
     }
 
     private func snapshotPanel(_ capture: ThermalSession.Capture) -> some View {

@@ -92,8 +92,16 @@ kern_return_t TB4117USBClient::ExternalMethod(uint64_t selector,
             .checkScalarOutputCount = TB4117HotspotResultCount,
             .checkStructureOutputSize = 0,
         },
+        {
+            .function = &TB4117USBClient::SendPayload,
+            .checkCompletionExists = false,
+            .checkScalarInputCount = 0,
+            .checkStructureInputSize = 0,
+            .checkScalarOutputCount = TB4117SnapshotResultCount,
+            .checkStructureOutputSize = TB4117ThermalCapacity,
+        },
     };
-    static_assert(sizeof(methods) / sizeof(methods[0]) == TB4117ReadHotspot + 1);
+    static_assert(sizeof(methods) / sizeof(methods[0]) == TB4117CaptureThermalDetailed + 1);
     if (arguments == nullptr || selector >= sizeof(methods) / sizeof(methods[0])) {
         return kIOReturnUnsupported;
     }
@@ -157,14 +165,25 @@ kern_return_t TB4117USBClient::SendPayload(OSObject* target, void*,
     }
     const auto address = map->GetAddress();
     uint32_t length = 0;
+    const bool detailed = arguments->selector == TB4117CaptureThermalDetailed;
     status = kIOReturnNoSpace;
+    auto* details = detailed ? arguments->scalarOutput : nullptr;
+    if (details != nullptr) {
+        details[TB4117SnapshotStage] = TB4117SnapshotClient;
+        details[TB4117SnapshotDetail] = 0;
+        details[TB4117SnapshotDeviceError] = UINT32_MAX;
+    }
     if (address && map->GetLength() >= capacity) {
         auto* output = reinterpret_cast<uint8_t*>(address);
         status = capacity == TB4117ThermalCapacity ?
-            client->ivars->driver->CaptureThermal(output, &length) :
+            client->ivars->driver->CaptureThermal(output, &length, details) :
             client->ivars->driver->ReadPayload(output, &length);
     }
-    arguments->scalarOutput[0] = length;
     map->release();
-    return status;
+    arguments->scalarOutput[0] = length;
+    if (!detailed) {
+        return status;
+    }
+    details[TB4117SnapshotStatus] = static_cast<uint32_t>(status);
+    return kIOReturnSuccess;
 }

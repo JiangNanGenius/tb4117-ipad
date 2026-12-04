@@ -4,6 +4,7 @@ struct ThermalFusion: View {
     let session: ThermalSession
     let orientation: ThermalOrientation
     let uprightOSD: Bool
+    @Binding var useMountPreset: Bool
     let height: CGFloat
     let running: Bool
     let onStartThermal: () -> Void
@@ -65,6 +66,7 @@ struct ThermalFusion: View {
     private struct AlignmentRequest: Equatable {
         let connection: UUID?
         let calibration: FusionCalibration?
+        let mountPreset: FusionCalibration?
         let orientation: ThermalOrientation
     }
 
@@ -72,9 +74,11 @@ struct ThermalFusion: View {
     private var showsFusion: Bool { active && mode == .fused && session.phase == .live }
     private var rearRequest: Int? { active && (mode == .rear || showsFusion) ? rearRefresh : nil }
     private var readsHotspot: Bool { showsFusion && markHotspot }
+    private var mountPreset: FusionCalibration? { useMountPreset ? .thirteenInchMount : nil }
     private var alignmentRequest: AlignmentRequest? {
         guard showsFusion, automaticAlignment, !showAdjustment, adjustment == FusionAdjustment() else { return nil }
-        return AlignmentRequest(connection: session.previewRequest, calibration: calibration, orientation: orientation)
+        return AlignmentRequest(connection: session.previewRequest, calibration: calibration,
+                                mountPreset: mountPreset, orientation: orientation)
     }
 
     var body: some View {
@@ -104,6 +108,10 @@ struct ThermalFusion: View {
             clearAutomaticAlignment()
         }
         .onChange(of: session.previewRequest) { _, _ in clearAutomaticAlignment() }
+        .onChange(of: useMountPreset) { _, _ in
+            adjustment = FusionAdjustment()
+            clearAutomaticAlignment()
+        }
         .onChange(of: orientation) { _, _ in
             if calibration == nil { clearAutomaticAlignment() }
         }
@@ -220,7 +228,8 @@ struct ThermalFusion: View {
                     alignmentControls(now: now)
                 }
                 if let frame = currentOutput(now) {
-                    let source = frame.key.calibration == calibration ? "已保存校准" : "自动对齐"
+                    let fit = frame.key.calibration
+                    let source = fit == calibration ? "已保存校准" : (fit == mountPreset ? "13 英寸预置" : "自动对齐")
                     Text("融合画面 \(frame.image.width) × \(frame.image.height) · \(source)")
                         .font(.footnote.monospacedDigit())
                         .foregroundStyle(ThermalTheme.muted)
@@ -243,7 +252,8 @@ struct ThermalFusion: View {
     private func alignmentControls(now: ContinuousClock.Instant) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             Toggle("自动对齐", isOn: $automaticAlignment)
-            if calibration != nil || automaticFit != nil {
+            Toggle("13 英寸安装预置", isOn: $useMountPreset)
+            if calibration != nil || mountPreset != nil || automaticFit != nil {
                 adjustmentSlider("左右移动", format: signedPercent(adjustment.horizontal), value: $adjustment.horizontal,
                                  range: -0.18...0.18)
                 adjustmentSlider("上下移动", format: signedPercent(adjustment.vertical), value: $adjustment.vertical,
@@ -297,7 +307,8 @@ struct ThermalFusion: View {
         }
         .buttonStyle(ThermalActionStyle())
         .disabled(currentOutput(now)?.key.adjustment != adjustment ||
-                  (adjustment == FusionAdjustment() && currentOutput(now)?.key.calibration == calibration))
+                  (adjustment == FusionAdjustment() &&
+                   (currentOutput(now)?.key.calibration == calibration || currentOutput(now)?.key.calibration == mountPreset)))
     }
 
     private var alphaControl: some View {
@@ -400,9 +411,7 @@ struct ThermalFusion: View {
     }
 
     private func calibrationFor(rear: FusionImageSize, thermal: FusionImageSize) -> FusionCalibration? {
-        if let automaticFit, automaticFit.rear == rear, automaticFit.thermal == thermal { return automaticFit }
-        if let calibration, calibration.rear == rear, calibration.thermal == thermal { return calibration }
-        return nil
+        [automaticFit, calibration, mountPreset].compactMap { $0 }.first { $0.matches(rear: rear, thermal: thermal) }
     }
 
     private func currentOutput(_ now: ContinuousClock.Instant) -> Rendered? {
@@ -452,8 +461,8 @@ struct ThermalFusion: View {
             if let pair = pairedFrames(at: .now) {
                 let rear = pair.rear
                 let thermal = pair.thermal
-                let seed = [request.calibration, inferredAnchor].compactMap { $0 }.first {
-                    $0.rear == rear.size && $0.thermal == thermal.size
+                let seed = [request.calibration, request.mountPreset, inferredAnchor].compactMap { $0 }.first {
+                    $0.matches(rear: rear.size, thermal: thermal.size)
                 }
                 let fit = await Task.detached(priority: .utility) {
                     FusionAutoRegistration.estimate(rear: rear, thermal: thermal, seed: seed,

@@ -197,11 +197,39 @@ TB4117PayloadResult TB4117ReadPayload(uint32_t connection, void* bytes, size_t c
     return readPayload(connection, TB4117ReadVideoPayload, bytes, capacity);
 }
 
-TB4117PayloadResult TB4117ReadThermal(uint32_t connection, void* bytes, size_t capacity) {
-    if (capacity != TB4117ThermalCapacity) {
-        return (TB4117PayloadResult){.status = (uint32_t)kIOReturnBadArgument};
+TB4117SnapshotResult TB4117ReadThermal(uint32_t connection, void* bytes, size_t capacity) {
+    TB4117SnapshotResult result = {.stage = TB4117SnapshotClient, .deviceError = UINT32_MAX};
+    if (bytes == NULL || capacity != TB4117ThermalCapacity) {
+        result.status = (uint32_t)kIOReturnBadArgument;
+        return result;
     }
-    return readPayload(connection, TB4117CaptureThermal, bytes, capacity);
+    uint64_t values[TB4117SnapshotResultCount] = {0};
+    uint32_t count = TB4117SnapshotResultCount;
+    size_t outputSize = capacity;
+    const kern_return_t status = IOConnectCallMethod(connection, TB4117CaptureThermalDetailed,
+                                                     NULL, 0, NULL, 0, values, &count, bytes, &outputSize);
+    if (status == kIOReturnUnsupported) {
+        const TB4117PayloadResult legacy = readPayload(connection, TB4117CaptureThermal, bytes, capacity);
+        result.stage = TB4117SnapshotLegacy;
+        result.status = legacy.status;
+        result.length = legacy.length;
+        return result;
+    }
+    if (status != KERN_SUCCESS) {
+        result.status = (uint32_t)status;
+        return result;
+    }
+    if (count != TB4117SnapshotResultCount || values[TB4117SnapshotLength] > capacity ||
+        values[TB4117SnapshotLength] > outputSize) {
+        result.status = (uint32_t)kIOReturnOverrun;
+        return result;
+    }
+    result.status = (uint32_t)values[TB4117SnapshotStatus];
+    result.length = (uint32_t)values[TB4117SnapshotLength];
+    result.stage = (uint32_t)values[TB4117SnapshotStage];
+    result.detail = (uint32_t)values[TB4117SnapshotDetail];
+    result.deviceError = (uint32_t)values[TB4117SnapshotDeviceError];
+    return result;
 }
 
 static TB4117SettingResult cameraSetting(uint32_t connection, uint32_t setting, uint64_t request) {

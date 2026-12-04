@@ -434,6 +434,13 @@ constexpr uint8_t ImageCommandGroup = 2;
 constexpr uint8_t ThermalCommandGroup = 3;
 constexpr uint16_t ThermalChunkSize = 512;
 constexpr uint8_t ThermalChunkHeader = 5;
+constexpr uint8_t ThermalHeaderLimit = 32;
+constexpr uint8_t SnapshotCommand = 9;
+
+struct ThermalTrace {
+    unsigned stage = TB4117SnapshotClient;
+    uint32_t detail = 0;
+};
 
 struct CameraField {
     uint8_t group;
@@ -468,24 +475,36 @@ kern_return_t xu(TB4117USBDriver_IVars* state, uint8_t direction, uint8_t reques
 
 kern_return_t xuLength(TB4117USBDriver_IVars* state, uint8_t selector, uint32_t& length) {
     uint8_t bytes[4]{};
-    const auto status = xu(state, ClassInterfaceIn, GetLength, selector, bytes, sizeof(bytes));
-    if (status == kIOReturnSuccess) {
-        length = uvc::readLE32(bytes);
+    uint16_t transferred = 0;
+    const auto status = transferControl(state, ClassInterfaceIn, GetLength, static_cast<uint16_t>(selector) << 8,
+                                        ThermalUnitIndex, bytes, sizeof(bytes), transferred);
+    if (status != kIOReturnSuccess) {
+        return status;
     }
-    return status;
+    if (transferred != 2 && transferred != 4) {
+        return kIOReturnUnderrun;
+    }
+    length = uvc::readLE32(bytes);
+    return kIOReturnSuccess;
 }
 
-kern_return_t initializeThermal(TB4117USBDriver_IVars* state) {
+kern_return_t initializeThermal(TB4117USBDriver_IVars* state, ThermalTrace* trace) {
     if (state->thermalReady) {
         return kIOReturnSuccess;
     }
     uint32_t length = 0;
     const auto query = xuLength(state, 4, length);
-    if (query != kIOReturnSuccess || length != 4) {
+    if (trace != nullptr) {
+        *trace = {TB4117SnapshotCheckVersionLength, length};
+    }
+    if (query != kIOReturnSuccess || (length != 3 && length != 4)) {
         return query != kIOReturnSuccess ? query : kIOReturnUnsupported;
     }
     uint8_t version[4]{};
-    const auto status = xu(state, ClassInterfaceIn, GetCurrent, 4, version, sizeof(version));
+    const auto status = xu(state, ClassInterfaceIn, GetCurrent, 4, version, static_cast<uint16_t>(length));
+    if (trace != nullptr) {
+        *trace = {TB4117SnapshotCheckVersion, uvc::readLE32(version)};
+    }
     if (status != kIOReturnSuccess) {
         return status;
     }
@@ -496,10 +515,14 @@ kern_return_t initializeThermal(TB4117USBDriver_IVars* state) {
     return kIOReturnSuccess;
 }
 
-kern_return_t selectThermalCommand(TB4117USBDriver_IVars* state, uint8_t group, uint8_t command) {
-    const auto status = initializeThermal(state);
+kern_return_t selectThermalCommand(TB4117USBDriver_IVars* state, uint8_t group, uint8_t command,
+                                   ThermalTrace* trace = nullptr) {
+    const auto status = initializeThermal(state, trace);
     if (status != kIOReturnSuccess) {
         return status;
+    }
+    if (trace != nullptr) {
+        *trace = {TB4117SnapshotSelectCommand, command};
     }
     uint8_t selection[] = {group, command};
     return xu(state, ClassInterfaceOut, SetCurrent, 5, selection, sizeof(selection));
@@ -776,34 +799,67 @@ kern_return_t TB4117USBDriver::CameraSetting(uint64_t setting, uint64_t request,
 }
 
 namespace {
+kern_return_t waitForThermalHeader(TB4117USBDriver_IVars* state, uint8_t command, uint16_t requestSize,
+                                   uint32_t& headerLength) {
+    // The camera can echo the request length until the radiometric capture is ready.
+    if (command == SnapshotCommand) {
+        IOSleep(50);
+    }
+    constexpr unsigned attempts = 6;
+    for (unsigned attempt = 0; attempt < attempts; ++attempt) {
+        if (attempt != 0) {
+            IOSleep(45);
+        }
+        const auto status = xuLength(state, ThermalCommandGroup, headerLength);
+        if (status != kIOReturnSuccess) {
+            if ((status == kIOReturnTimeout || status == kIOReturnUnderrun) && attempt + 1 < attempts) {
+                continue;
+            }
+            return status;
+        }
+        if (headerLength == 0 || (headerLength == requestSize && attempt + 1 < attempts)) {
+            continue;
+        }
+        return headerLength >= ThermalChunkHeader && headerLength <= ThermalHeaderLimit ?
+            kIOReturnSuccess : kIOReturnUnsupported;
+    }
+    return kIOReturnUnsupported;
+}
+
 kern_return_t thermalDoubleGet(TB4117USBDriver_IVars* state, uint8_t command, uint8_t* request,
-                               uint16_t requestSize, uint8_t* output, uint32_t capacity, uint32_t* length) {
+                               uint16_t requestSize, uint8_t* output, uint32_t capacity, uint32_t* length,
+                               ThermalTrace& trace) {
     *length = 0;
-    auto status = selectThermalCommand(state, ThermalCommandGroup, command);
+    auto status = selectThermalCommand(state, ThermalCommandGroup, command, &trace);
     if (status != kIOReturnSuccess) {
         return status;
     }
+    trace = {TB4117SnapshotSendRequest, requestSize};
     status = xu(state, ClassInterfaceOut, SetCurrent, ThermalCommandGroup, request, requestSize);
     if (status != kIOReturnSuccess) {
         return status;
     }
     uint32_t headerLength = 0;
-    status = xuLength(state, ThermalCommandGroup, headerLength);
-    if (status != kIOReturnSuccess || headerLength != ThermalChunkHeader) {
-        return status != kIOReturnSuccess ? status : kIOReturnUnsupported;
+    status = waitForThermalHeader(state, command, requestSize, headerLength);
+    trace = {TB4117SnapshotWaitHeader, headerLength};
+    if (status != kIOReturnSuccess) {
+        return status;
     }
     uint8_t chunk[ThermalChunkSize]{};
-    status = xu(state, ClassInterfaceIn, GetCurrent, ThermalCommandGroup, chunk, ThermalChunkHeader);
+    trace = {TB4117SnapshotReadHeader, headerLength};
+    status = xu(state, ClassInterfaceIn, GetCurrent, ThermalCommandGroup, chunk, static_cast<uint16_t>(headerLength));
     if (status != kIOReturnSuccess || chunk[0] != 1) {
         return status != kIOReturnSuccess ? status : kIOReturnBadMedia;
     }
 
     const auto total = uvc::readLE32(chunk + 1);
+    trace.detail = total;
     if (total == 0 || total > capacity) {
         return kIOReturnNoSpace;
     }
     uint32_t expectedSequence = 0;
     for (uint32_t offset = 0; offset < total; ++expectedSequence) {
+        trace = {TB4117SnapshotReadChunks, offset};
         const auto remaining = total - offset;
         uint16_t transferred = 0;
         const uint16_t selector = static_cast<uint16_t>(ThermalCommandGroup) << 8;
@@ -829,11 +885,12 @@ kern_return_t thermalDoubleGet(TB4117USBDriver_IVars* state, uint8_t command, ui
         offset += body;
     }
     *length = total;
+    trace = {TB4117SnapshotComplete, total};
     return kIOReturnSuccess;
 }
 }
 
-kern_return_t TB4117USBDriver::CaptureThermal(uint8_t* output, uint32_t* length) {
+kern_return_t TB4117USBDriver::CaptureThermal(uint8_t* output, uint32_t* length, uint64_t* details) {
     *length = 0;
     ExclusiveAccess access(ivars->controlling);
     if (!access) {
@@ -847,7 +904,20 @@ kern_return_t TB4117USBDriver::CaptureThermal(uint8_t* output, uint32_t* length)
     uint8_t request[13]{1};
     request[8] = 0xea;
     request[9] = 0x07;
-    return thermalDoubleGet(ivars, 9, request, sizeof(request), output, TB4117ThermalCapacity, length);
+    ThermalTrace trace;
+    const auto status = thermalDoubleGet(ivars, SnapshotCommand, request, sizeof(request), output,
+                                         TB4117ThermalCapacity, length, trace);
+    if (details != nullptr) {
+        details[TB4117SnapshotStage] = trace.stage;
+        details[TB4117SnapshotDetail] = trace.detail;
+        if (status != kIOReturnSuccess && trace.stage >= TB4117SnapshotSelectCommand) {
+            uint8_t deviceError = 0;
+            if (xu(ivars, ClassInterfaceIn, GetCurrent, 6, &deviceError, sizeof(deviceError)) == kIOReturnSuccess) {
+                details[TB4117SnapshotDeviceError] = deviceError;
+            }
+        }
+    }
+    return status;
 }
 
 kern_return_t TB4117USBDriver::ReadHotspot(uint64_t* output) {
@@ -872,7 +942,8 @@ kern_return_t TB4117USBDriver::ReadHotspot(uint64_t* output) {
 
     uint8_t result[ThermalChunkSize - ThermalChunkHeader]{};
     uint32_t length = 0;
-    const auto status = thermalDoubleGet(ivars, 10, request, sizeof(request), result, sizeof(result), &length);
+    ThermalTrace trace;
+    const auto status = thermalDoubleGet(ivars, 10, request, sizeof(request), result, sizeof(result), &length, trace);
     if (status != kIOReturnSuccess) {
         return status;
     }
