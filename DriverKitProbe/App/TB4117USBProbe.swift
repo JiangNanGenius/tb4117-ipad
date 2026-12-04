@@ -6,7 +6,7 @@ import UniformTypeIdentifiers
 @main
 struct TB4117USBProbeApp: App {
     var body: some Scene {
-        WindowGroup { ThermalWorkspace() }
+        WindowGroup { ThermalWorkspace(page: .fusion) }
     }
 }
 
@@ -54,6 +54,7 @@ struct ThermalWorkspace: View {
     @AppStorage("tb4117.thermalOrientation") private var thermalOrientation: ThermalOrientation = .original
     @AppStorage("tb4117.uprightOSD") private var uprightOSD = false
     @State private var page: ThermalPage
+    @State private var thermalEnabled = true
     @State private var session = ThermalSession()
     @State private var controls = ThermalControlModel()
     @State private var exportFile: ThermalExport?
@@ -96,8 +97,13 @@ struct ThermalWorkspace: View {
         .task(id: session.previewRequest) {
             if let request = session.previewRequest { await session.runPreview(request) }
         }
+        .task(id: scenePhase == .active && thermalEnabled) {
+            if scenePhase == .active && thermalEnabled { await followUSBDevice() }
+        }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background && session.previewRequest != nil { session.stopPreview() }
+            if phase == .background && thermalEnabled {
+                session.stopPreview(waitingForUSB: true)
+            }
         }
         .fileExporter(isPresented: $exporting, document: exportFile,
                       contentType: exportFile?.type ?? .jpeg,
@@ -128,13 +134,13 @@ struct ThermalWorkspace: View {
                 if let jpeg = session.liveJPEG { save(jpeg, type: .jpeg, title: "TB4117-Preview") }
             }
         case .fusion:
-            ThermalFusion(session: session, orientation: thermalOrientation, height: height,
-                          onStartThermal: startThermal, onStopThermal: session.stopPreview,
-                          onCalibration: { page = .alignment }, onSettings: openDriverSettings) { image in
-                if let jpeg = FusionRenderer.jpeg(image) {
-                    save(jpeg, type: .jpeg, title: "TB4117-Fusion")
-                } else {
-                    exportError = "无法编码融合照片。"
+            ThermalFusion(session: session, orientation: thermalOrientation, uprightOSD: uprightOSD,
+                          height: height, running: thermalEnabled, onStartThermal: startThermal, onStopThermal: pauseThermal,
+                          onCalibration: { page = .alignment }, onSettings: openDriverSettings,
+                          onSaveFusion: saveFusion) {
+                let jpeg = session.phase == .live ? session.liveJPEG : session.capture?.data.jpeg
+                if let jpeg {
+                    save(jpeg, type: .jpeg, title: "TB4117-Thermal")
                 }
             }
         case .alignment:
@@ -266,16 +272,57 @@ struct ThermalWorkspace: View {
 
     private func togglePreview() {
         if session.previewRequest != nil {
-            session.stopPreview()
+            pauseThermal()
         } else {
             startThermal()
         }
     }
 
     private func startThermal() {
+        thermalEnabled = true
+        connectThermal()
+    }
+
+    private func pauseThermal() {
+        thermalEnabled = false
+        session.stopPreview()
+    }
+
+    private func connectThermal() {
         guard session.previewRequest == nil, !session.capturing else { return }
         controls.reset()
         session.startPreview()
+    }
+
+    private func followUSBDevice() async {
+        var attached: UInt64?
+        var consecutiveMisses = 0
+        while !Task.isCancelled {
+            let registry = await Task.detached(priority: .utility) {
+                let result = TB4117CheckUSBRegistry()
+                return (found: result.found != 0, id: result.entryID, status: result.status)
+            }.value
+            guard !Task.isCancelled, thermalEnabled, scenePhase == .active else { return }
+            if registry.status == 0 {
+                if registry.found {
+                    consecutiveMisses = 0
+                    if !session.capturing, attached != registry.id {
+                        if let attached, attached != 0, registry.id != 0 {
+                            session.stopPreview(waitingForUSB: true)
+                        }
+                        attached = registry.id
+                        connectThermal()
+                    }
+                } else if attached != nil {
+                    consecutiveMisses += 1
+                    if consecutiveMisses >= 2 {
+                        attached = nil
+                        session.stopPreview(waitingForUSB: true)
+                    }
+                }
+            }
+            try? await Task.sleep(for: .milliseconds(800))
+        }
     }
 
     private func openDriverSettings() {
@@ -285,6 +332,14 @@ struct ThermalWorkspace: View {
     private func save(_ data: Data, type: UTType, title: String) {
         exportFile = ThermalExport(data: data, type: type, title: title)
         exporting = true
+    }
+
+    private func saveFusion(_ image: CGImage) {
+        if let jpeg = FusionRenderer.jpeg(image) {
+            save(jpeg, type: .jpeg, title: "TB4117-Fusion")
+        } else {
+            exportError = "无法编码融合照片。"
+        }
     }
 }
 
@@ -296,7 +351,7 @@ final class ThermalSession {
 
         var title: String {
             switch self {
-            case .idle: "待开始"
+            case .idle: "待连接"
             case .connecting: "连接中"
             case .live: "实时取流"
             case .snapshot: "快照模式"
@@ -328,7 +383,8 @@ final class ThermalSession {
     private(set) var liveJPEG: Data?
     private(set) var framesPerSecond: Double?
     private(set) var report = ""
-    private(set) var message = "插入 TB‑4117 后，点「开始预览」。"
+    private static let waitingMessage = "插入 TB‑4117 后会自动连接。"
+    private(set) var message = waitingMessage
     private(set) var capture: Capture?
     private(set) var capturing = false
     private(set) var captureError: String?
@@ -358,7 +414,7 @@ final class ThermalSession {
         previewRequest = UUID()
     }
 
-    func stopPreview() {
+    func stopPreview(waitingForUSB: Bool = false) {
         previewRequest = nil
         liveFrame = nil
         liveFrameArrival = nil
@@ -366,7 +422,7 @@ final class ThermalSession {
         liveJPEG = nil
         framesPerSecond = nil
         phase = .idle
-        message = "预览已停止。"
+        message = waitingForUSB ? Self.waitingMessage : "预览已停止。"
     }
 
     func runPreview(_ request: UUID) async {

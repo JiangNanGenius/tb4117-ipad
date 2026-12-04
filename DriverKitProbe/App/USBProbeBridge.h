@@ -41,6 +41,7 @@ typedef struct {
     uint32_t interfaceQueryStatus;
     uint32_t videoInterface;
     char videoInterfaceClient[128];
+    uint64_t entryID;
 } TB4117USBRegistryInfo;
 
 typedef struct {

@@ -92,6 +92,7 @@ TB4117USBRegistryInfo TB4117CheckUSBRegistry(void) {
         io_service_t device = IOIteratorNext(iterator);
         if (device != IO_OBJECT_NULL) {
             result.found = 1;
+            IORegistryEntryGetRegistryEntryID(device, &result.entryID);
             result.configuration = registryNumber(device, CFSTR("bConfigurationValue"), UINT32_MAX);
             checkInterfaceChildren(device, &result);
             IOObjectRelease(device);
