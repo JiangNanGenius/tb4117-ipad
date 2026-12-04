@@ -88,6 +88,56 @@ struct ThermalOSDBounds: Equatable, Sendable {
     }
 }
 
+enum ThermalAnnotationFill {
+    private struct Neighbor {
+        let pixel: Int
+        let weight: Double
+    }
+
+    static func fill(_ mask: [UInt8], in rgba: [UInt8], width: Int, height: Int) -> [UInt8] {
+        func neighbor(x: Int, y: Int, dx: Int, dy: Int) -> Neighbor? {
+            for distance in 1...24 {
+                let xx = x + dx * distance, yy = y + dy * distance
+                guard (0..<width).contains(xx), (0..<height).contains(yy) else { return nil }
+                let index = yy * width + xx
+                if mask[index] != 0 { return Neighbor(pixel: index * 4, weight: 1 / Double(distance * distance)) }
+            }
+            return nil
+        }
+
+        func contrast(_ first: Neighbor?, _ second: Neighbor?) -> Int? {
+            guard let first, let second else { return nil }
+            var difference = 0
+            for channel in 0..<3 {
+                difference += abs(Int(rgba[first.pixel + channel]) - Int(rgba[second.pixel + channel]))
+            }
+            return difference
+        }
+
+        var result = rgba
+        for index in mask.indices where mask[index] == 0 {
+            let x = index % width, y = index / width
+            let left = neighbor(x: x, y: y, dx: -1, dy: 0)
+            let right = neighbor(x: x, y: y, dx: 1, dy: 0)
+            let above = neighbor(x: x, y: y, dx: 0, dy: -1)
+            let below = neighbor(x: x, y: y, dx: 0, dy: 1)
+            var samples = [left, right, above, below]
+            if let horizontal = contrast(left, right), let vertical = contrast(above, below) {
+                if horizontal + 24 < vertical { samples = [left, right] }
+                if vertical + 24 < horizontal { samples = [above, below] }
+            }
+            let neighbors = samples.compactMap { $0 }
+            let total = neighbors.reduce(0.0) { $0 + $1.weight }
+            guard total > 0 else { continue }
+            for channel in 0..<4 {
+                let value = neighbors.reduce(0.0) { $0 + $1.weight * Double(rgba[$1.pixel + channel]) }
+                result[index * 4 + channel] = UInt8(clamping: Int((value / total).rounded()))
+            }
+        }
+        return result
+    }
+}
+
 #if canImport(CoreGraphics)
 import CoreGraphics
 
@@ -105,18 +155,17 @@ struct ThermalOSD: Sendable {
         let cross = center.flatMap { ThermalOSDBounds.crosshair(in: $0.rgba, width: $0.width, height: $0.height) }
         guard text != nil || cross != nil else { return nil }
 
-        // In a fusion overlay, let the aligned rear image show through the
-        // glyphs and their compression fringe. Keep the rest of the thermal field.
-        var alpha = Data(repeating: 255, count: frame.width * frame.height)
-        if let strip, let text { strip.erase(&alpha, bounds: text, stride: frame.width, rows: frame.height) }
-        if let center, let cross { center.erase(&alpha, bounds: cross, stride: frame.width, rows: frame.height) }
-        let mask = CGDataProvider(data: alpha as CFData).flatMap {
-            CGImage(width: frame.width, height: frame.height, bitsPerComponent: 8, bitsPerPixel: 8,
-                    bytesPerRow: frame.width, space: CGColorSpaceCreateDeviceGray(),
-                    bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue), provider: $0,
-                    decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+        // Reconstruct the display pixels covered by the annotations from nearby
+        // thermal pixels, so the visible camera does not show through as a dark outline.
+        let width = frame.width, height = frame.height
+        var mask = [UInt8](repeating: 255, count: width * height)
+        if let strip, let text { strip.mark(&mask, bounds: text, stride: width, rows: height) }
+        if let center, let cross { center.mark(&mask, bounds: cross, stride: width, rows: height) }
+        let clean = FusionBitmap.rgba(frame).flatMap { pixels in
+            let filled = ThermalAnnotationFill.fill(mask, in: pixels, width: width, height: height)
+            return FusionBitmap.image(filled, width: width, height: height)
         }
-        return Self(label: text == nil ? nil : strip?.image, cleanImage: mask.flatMap { frame.masking($0) })
+        return Self(label: text == nil ? nil : strip?.image, cleanImage: clean)
     }
 
     private struct Patch {
@@ -136,8 +185,8 @@ struct ThermalOSD: Sendable {
             y = Int(rect.minY)
         }
 
-        func erase(_ alpha: inout Data, bounds: ThermalOSDBounds, stride: Int, rows: Int) {
-            alpha.withUnsafeMutableBytes { (pixels: UnsafeMutableRawBufferPointer) in
+        func mark(_ mask: inout [UInt8], bounds: ThermalOSDBounds, stride: Int, rows: Int) {
+            mask.withUnsafeMutableBufferPointer { pixels in
                 for row in bounds.y..<(bounds.y + bounds.height) {
                     for column in bounds.x..<(bounds.x + bounds.width) {
                         let offset = (row * width + column) * 4
