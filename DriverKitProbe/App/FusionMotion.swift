@@ -170,11 +170,13 @@ actor FusionMotionHistory {
     private var lastThermal: (time: Double, pixels: [UInt8])?
     private var estimator = FusionLagEstimator()
     private var fit: FusionCalibration?
+    private var crop: CGRect?
 
     func observe(rear: [FusionFrame], thermal: [FusionFrame], fit: FusionCalibration, crop: CGRect)
         -> (Double?, FusionLagProgress) {
-        if self.fit != fit {
+        if self.fit != fit || self.crop != crop {
             self.fit = fit
+            self.crop = crop
             lastRear = nil
             lastThermal = nil
             estimator = FusionLagEstimator()

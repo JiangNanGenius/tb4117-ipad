@@ -911,15 +911,9 @@ struct ThermalCamera: View {
         while !Task.isCancelled {
             let now = ContinuousClock.now
             if let rear = recentRear(now), let thermal = recentThermal(now),
-               let seed = baseFit(rear: rear, thermal: thermal) {
-                let fit = adjustment.applied(to: seed)
-                guard let crop = (lastGeometry?.base == fit ? lastGeometry?.crop : nil) ??
-                    FusionCrop.intersection(FusionTransform(fit)) else {
-                    try? await Task.sleep(for: .milliseconds(45))
-                    continue
-                }
+               let geometry = self.geometry(rear: rear, thermal: thermal) {
                 let (lag, progress) = await analysis.observe(rear: rearFrames, thermal: session.recentThermalFramesForSync(),
-                                                              fit: fit, crop: crop)
+                                                              fit: geometry.fit, crop: geometry.crop)
                 guard !Task.isCancelled, lagRequest == request else { return }
                 if let lag {
                     let applied = session.storeMeasuredLag(Int((lag * 1000).rounded()))
