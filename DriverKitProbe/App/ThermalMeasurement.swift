@@ -56,7 +56,7 @@ struct ThermalMeasurement: View {
                     .disabled(!session.deviceReady || session.capturing)
             }
             if let error = session.captureError {
-                ThermalNotice(message: error, isError: session.capture == nil && session.previewStill == nil)
+                ThermalNotice(message: error, isError: true)
             }
             if session.capturing {
                 ProgressView("正在从模组读取温度矩阵…")
