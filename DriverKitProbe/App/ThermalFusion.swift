@@ -22,6 +22,8 @@ struct ThermalFusion: View {
     @State private var rearFailed = false
     @State private var rearRefresh = 0
     @State private var calibration: FusionCalibration?
+    @State private var adjustment = FusionAdjustment()
+    @State private var showAdjustment = false
     @State private var rendered: Rendered?
     @State private var markHotspot = false
     @State private var hotspot: ThermalHotspot?
@@ -38,6 +40,7 @@ struct ThermalFusion: View {
         let rear: ContinuousClock.Instant
         let thermal: ContinuousClock.Instant
         let calibration: FusionCalibration
+        let adjustment: FusionAdjustment
         let opacity: Double
         let enhanced: Bool
         let hotspot: ThermalHotspot?
@@ -76,6 +79,7 @@ struct ThermalFusion: View {
         }
         .onChange(of: savedCode, initial: true) { _, code in
             calibration = FusionCalibration.parse(code)
+            adjustment = FusionAdjustment()
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { stop() }
@@ -156,6 +160,10 @@ struct ThermalFusion: View {
                 }
                 Toggle("后摄引导增强", isOn: $enhanced)
                 Toggle("标出热点", isOn: $markHotspot)
+                DisclosureGroup("微调对齐", isExpanded: $showAdjustment) {
+                    alignmentControls(now: now)
+                }
+                .disabled(calibration == nil)
                 if let frame = currentOutput(now) {
                     Text("融合画面 \(frame.image.width) × \(frame.image.height)")
                         .font(.footnote.monospacedDigit())
@@ -172,6 +180,58 @@ struct ThermalFusion: View {
         }
         .padding(14)
         .thermalPanel()
+    }
+
+    private func alignmentControls(now: ContinuousClock.Instant) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            adjustmentSlider("左右移动", format: signedPercent(adjustment.horizontal), value: $adjustment.horizontal,
+                             range: -0.18...0.18)
+            adjustmentSlider("上下移动", format: signedPercent(adjustment.vertical), value: $adjustment.vertical,
+                             range: -0.18...0.18)
+            adjustmentSlider("大小", format: adjustment.scale.formatted(.percent.precision(.fractionLength(0))),
+                             value: $adjustment.scale, range: 0.8...1.2)
+            adjustmentSlider("旋转", format: String(format: "%+.1f°", adjustment.rotation), value: $adjustment.rotation,
+                             range: -12...12)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 9) { resetAdjustment; saveAdjustment(now: now) }
+                VStack(alignment: .leading, spacing: 8) { resetAdjustment; saveAdjustment(now: now) }
+            }
+            if let key = currentOutput(now)?.key {
+                let gap = FusionTiming.gap(key.rear, key.thermal).components
+                let ms = Double(gap.seconds) * 1000 + Double(gap.attoseconds) / 1e15
+                Text("收帧间隔 \(ms.formatted(.number.precision(.fractionLength(0)))) ms")
+                    .font(.footnote.monospacedDigit())
+                    .foregroundStyle(ThermalTheme.muted)
+            }
+        }
+        .padding(.top, 10)
+    }
+
+    private func adjustmentSlider(_ title: String, format: String, value: Binding<Double>,
+                                  range: ClosedRange<Double>) -> some View {
+        HStack(spacing: 10) {
+            Text(title).frame(width: 64, alignment: .leading)
+            Slider(value: value, in: range) { Text(title) }
+            Text(format).monospacedDigit().frame(minWidth: 51, alignment: .trailing)
+        }
+        .font(.subheadline)
+    }
+
+    private func signedPercent(_ value: Double) -> String { String(format: "%+.1f%%", value * 100) }
+
+    private var resetAdjustment: some View {
+        Button("恢复已保存对齐", systemImage: "arrow.uturn.backward") { adjustment = FusionAdjustment() }
+            .buttonStyle(ThermalActionStyle())
+            .disabled(adjustment == FusionAdjustment())
+    }
+
+    private func saveAdjustment(now: ContinuousClock.Instant) -> some View {
+        Button("保存当前对齐", systemImage: "checkmark.circle") {
+            guard let calibration, let code = adjustment.applied(to: calibration).code else { return }
+            savedCode = code
+        }
+        .buttonStyle(ThermalActionStyle())
+        .disabled(adjustment == FusionAdjustment() || currentOutput(now)?.key.adjustment != adjustment)
     }
 
     private var alphaControl: some View {
@@ -289,10 +349,11 @@ struct ThermalFusion: View {
                rearFrames[index].size == calibration.rear {
                 let rear = rearFrames[index]
                 let key = RenderKey(rear: rear.arrival, thermal: thermal.arrival, calibration: calibration,
-                                    opacity: min(1, max(0, opacity)), enhanced: enhanced, hotspot: currentHotspot(now))
+                                    adjustment: adjustment, opacity: min(1, max(0, opacity)),
+                                    enhanced: enhanced, hotspot: currentHotspot(now))
                 if key != previous {
                     let image = await Task.detached(priority: .userInitiated) {
-                        FusionRenderer.render(rear: rear, thermal: thermal, calibration: calibration,
+                        FusionRenderer.render(rear: rear, thermal: thermal, calibration: key.adjustment.applied(to: calibration),
                                               opacity: key.opacity, enhanced: key.enhanced, hotspot: key.hotspot)
                     }.value
                     guard !Task.isCancelled else { return }

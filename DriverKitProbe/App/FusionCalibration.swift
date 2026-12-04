@@ -31,15 +31,35 @@ enum FusionTiming {
     static func closest(to reference: ContinuousClock.Instant, candidates: [ContinuousClock.Instant],
                         now: ContinuousClock.Instant) -> Int? {
         var best: Int?
-        var limit = Duration.milliseconds(120)
+        var limit = Duration.milliseconds(100)
         for (index, candidate) in candidates.enumerated() where isRecent(candidate, now: now) {
-            let distance = min(reference, candidate).duration(to: max(reference, candidate))
+            let distance = gap(reference, candidate)
             if distance <= limit {
                 limit = distance
                 best = index
             }
         }
         return best
+    }
+
+    static func gap(_ first: ContinuousClock.Instant, _ second: ContinuousClock.Instant) -> Duration {
+        min(first, second).duration(to: max(first, second))
+    }
+}
+
+struct FusionAdjustment: Equatable, Sendable {
+    var horizontal = 0.0
+    var vertical = 0.0
+    var scale = 1.0
+    var rotation = 0.0
+
+    func applied(to calibration: FusionCalibration) -> FusionCalibration {
+        let angle = (calibration.rotation + rotation + 540).truncatingRemainder(dividingBy: 360) - 180
+        let aspect = Double(calibration.rear.height) / Double(calibration.rear.width)
+        return FusionCalibration(rear: calibration.rear, thermal: calibration.thermal,
+                                 scale: min(8, max(0.05, calibration.scale * scale)), rotation: angle,
+                                 x: min(2, max(-2, calibration.x + horizontal)),
+                                 y: min(2, max(-2, calibration.y + vertical * aspect)), mirror: calibration.mirror)
     }
 }
 
