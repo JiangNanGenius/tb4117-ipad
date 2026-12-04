@@ -17,6 +17,8 @@ struct FusionViewPair: Sendable {
 }
 
 struct ThermalCamera: View {
+    private static let viewfinderHold = Duration.milliseconds(650)
+
     let session: ThermalSession
     let deviceControls: ThermalControlModel
     let media: CameraMedia
@@ -353,7 +355,7 @@ struct ThermalCamera: View {
             ThermalTheme.previewBackground
             if let map = temperatureMap {
                 temperatureViewfinder(map)
-            } else if let frame = currentOutput(now) {
+            } else if let frame = currentOutput(now, maxAge: Self.viewfinderHold) {
                 if selectingAlignmentTarget, frame.mode == .fused, let geometry = lastGeometry {
                     alignmentTargetView(frame, geometry: geometry)
                 } else {
@@ -575,7 +577,7 @@ struct ThermalCamera: View {
             } else if wantsFusion && currentOutput(now) == nil {
                 HStack {
                     let message = deviceControls.geometryUnconfirmed ? "重新读取模组翻转状态后恢复融合。" :
-                        rearProblem ?? "等待对齐和同步，当前显示纯热像。"
+                        rearProblem ?? "正在等待下一组同步画面。"
                     Text(message).font(.footnote).foregroundStyle(ThermalTheme.muted)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     if rearNeedsPermission { Button("相机权限", action: onSettings) }
@@ -598,6 +600,9 @@ struct ThermalCamera: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
             .thermalPanel()
+            .popover(isPresented: $showControls, attachmentAnchor: .point(.trailing), arrowEdge: .bottom) {
+                settingsPanel.presentationCompactAdaptation(.sheet).presentationDetents([.large])
+            }
         }
     }
 
@@ -623,15 +628,15 @@ struct ThermalCamera: View {
 
     private func captureButton(_ now: ContinuousClock.Instant) -> some View {
         Button {
-            guard let frame = currentOutput(.now) else { return }
+            guard let frame = capturableOutput(.now) else { return }
             if temperatureMap != nil {
                 let image = FusionRenderer.annotated(frame.image, with: temperatureAnnotations(.now))
                 media.takePhoto(CameraFrame(image: image, mode: frame.mode, time: frame.time, arrival: frame.arrival, live: false))
             } else {
-                media.takePhoto(frame, originals: captureOriginals ? originalFrames(for: frame) : nil)
+                media.takePhoto(frame, originals: needsOriginals(frame) ? originalFrames(for: frame) : nil)
             }
         } label: { actionLabel("拍照", symbol: "camera") }
-            .buttonStyle(ThermalActionStyle(prominent: true)).disabled(currentOutput(now) == nil || media.takingPhoto)
+            .buttonStyle(ThermalActionStyle(prominent: true)).disabled(capturableOutput(now) == nil || media.takingPhoto)
             .accessibilityIdentifier("camera.photo")
     }
 
@@ -640,24 +645,22 @@ struct ThermalCamera: View {
         let title = media.phase == .finishing ? "保存中" : (active ? "停止录像" : "录像")
         return Button {
             if active { media.finish() }
-            else if let frame = currentOutput(.now), frame.live {
-                media.start(frame, microphone: wantsMicrophone, originals: captureOriginals ? originalFrames(for: frame) : nil)
+            else if let frame = capturableOutput(.now), frame.live {
+                media.start(frame, microphone: wantsMicrophone,
+                            originals: needsOriginals(frame) ? originalFrames(for: frame) : nil)
             }
         } label: {
             actionLabel(title, symbol: active ? "stop.circle.fill" : "record.circle")
                 .foregroundStyle(media.phase == .recording ? ThermalTheme.red : ThermalTheme.text)
         }
         .buttonStyle(ThermalActionStyle())
-        .disabled(temperatureRequest != nil || media.phase == .finishing || (!active && currentOutput(now)?.live != true))
+        .disabled(temperatureRequest != nil || media.phase == .finishing || (!active && capturableOutput(now)?.live != true))
         .accessibilityIdentifier("camera.record")
     }
 
     private var settingsButton: some View {
         Button { showControls.toggle() } label: { actionLabel("相机设置", symbol: "slider.horizontal.3") }
             .buttonStyle(ThermalActionStyle()).accessibilityIdentifier("camera.options")
-            .popover(isPresented: $showControls, arrowEdge: .bottom) {
-                settingsPanel.presentationCompactAdaptation(.sheet).presentationDetents([.large])
-            }
     }
 
     private var galleryButton: some View {
@@ -673,6 +676,15 @@ struct ThermalCamera: View {
     private func originalFrames(for frame: CameraFrame) -> CameraOriginals? {
         guard frame.mode == .fused, frame.live, let pair = presentedPair, pair.thermal.arrival == frame.arrival else { return nil }
         return CameraOriginals(rear: pair.rear.image, thermal: pair.thermal.image)
+    }
+
+    private func needsOriginals(_ frame: CameraFrame) -> Bool {
+        captureOriginals && frame.mode == .fused && frame.live
+    }
+
+    private func capturableOutput(_ now: ContinuousClock.Instant) -> CameraFrame? {
+        guard let frame = currentOutput(now), !needsOriginals(frame) || originalFrames(for: frame) != nil else { return nil }
+        return frame
     }
 
     private var settingsPanel: some View {
@@ -861,8 +873,12 @@ struct ThermalCamera: View {
 
     private func captureTemperatureMap(_ request: UUID) async {
         defer { if temperatureRequest == request { temperatureRequest = nil } }
-        guard wantsFusion, !media.locked, let pair = presentedPair, let geometry = pair.geometry,
-              FusionTiming.isRecent(pair.thermal.arrival, now: .now) else { return }
+        guard wantsFusion, !media.locked else { return }
+        guard let pair = presentedPair, let geometry = pair.geometry,
+              FusionTiming.isRecent(pair.thermal.arrival, now: .now) else {
+            temperatureNotice = "正在等待同步画面，请再次抓取温度图。"
+            return
+        }
         let rear = pair.rear
         temperatureNotice = nil
         let strength = appliedColorStrength
@@ -949,11 +965,12 @@ struct ThermalCamera: View {
         return raw
     }
 
-    private func currentOutput(_ now: ContinuousClock.Instant) -> CameraFrame? {
+    private func currentOutput(_ now: ContinuousClock.Instant, maxAge: Duration = .milliseconds(250)) -> CameraFrame? {
         if let temperatureMap, active, mode == .fused { return temperatureMap.frame }
         guard active, let output, mode == output.mode else { return nil }
         if !output.live { return session.phase == .snapshot ? output : nil }
-        return output.arrival.duration(to: now) <= .milliseconds(250) ? output : nil
+        guard mode == .rear || session.phase == .live else { return nil }
+        return output.arrival.duration(to: now) <= maxAge ? output : nil
     }
 
     private func matchingRear(_ thermal: FusionFrame) -> FusionFrame? {
@@ -1078,7 +1095,7 @@ struct ThermalCamera: View {
                         renderDrops += 1
                     }
                 }
-            } else if requested == nil, currentOutput(now) == nil {
+            } else if requested == nil, currentOutput(now, maxAge: Self.viewfinderHold) == nil {
                 if output != nil { output = nil }
                 if presentedPair?.thermal.arrival != pair?.thermal.arrival { presentedPair = pair }
             }
