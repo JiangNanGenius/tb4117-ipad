@@ -6,6 +6,7 @@
 
 namespace uvc {
 constexpr uint8_t VideoControlInterface = 0;
+constexpr uint8_t ThermalExtensionUnit = 10;
 constexpr uint8_t VideoStreamingInterface = 1;
 constexpr uint32_t Interval25FPS = 400000;
 constexpr uint32_t Interval30FPS = 333333; // 100 ns units
@@ -28,6 +29,8 @@ struct Descriptors {
     uint8_t endpointAlternate;
     uint8_t processingUnit;
     uint8_t processingControls;
+    uint8_t thermalSelectors;
+    bool hasThermalExtensionUnit;
     bool hasVideoStreamingInterface;
 };
 
@@ -115,6 +118,14 @@ inline Descriptors parseConfiguration(const uint8_t* bytes, size_t length) {
             if (size >= 9 && descriptor[2] == 5 && descriptor[7] > 0 && descriptor[7] <= size - 8) {
                 result.processingUnit = descriptor[3];
                 result.processingControls = descriptor[8];
+            }
+            if (size >= 24 && descriptor[2] == 6 && descriptor[3] == ThermalExtensionUnit) {
+                const size_t controlSizeOffset = 22 + descriptor[21];
+                if (controlSizeOffset < size && descriptor[controlSizeOffset] > 0 &&
+                    descriptor[controlSizeOffset] < size - controlSizeOffset - 1) {
+                    result.hasThermalExtensionUnit = true;
+                    result.thermalSelectors = descriptor[controlSizeOffset + 1];
+                }
             }
         }
         if (!streaming) {

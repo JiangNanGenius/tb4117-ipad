@@ -321,3 +321,18 @@ void TB4117Close(uint32_t connection) {
         IOServiceClose(connection);
     }
 }
+
+TB4117ChannelDiagnostics TB4117CheckThermalChannel(uint32_t connection, uint32_t retry) {
+    uint64_t argument = retry ? 1 : 0;
+    uint32_t count = TB4117ChannelResultCount;
+    uint64_t values[TB4117ChannelResultCount] = {0};
+    kern_return_t status = IOConnectCallScalarMethod(connection, TB4117ProbeThermalChannel, &argument, 1, values, &count);
+    if (status != KERN_SUCCESS || count != TB4117ChannelResultCount) {
+        return (TB4117ChannelDiagnostics){.status = (uint32_t)(status != KERN_SUCCESS ? status : kIOReturnUnderrun)};
+    }
+    return (TB4117ChannelDiagnostics){.status = (uint32_t)values[TB4117ChannelStatus],
+        .stage = (uint32_t)values[TB4117ChannelStage], .index = (uint32_t)values[TB4117ChannelIndex],
+        .requested = (uint32_t)values[TB4117ChannelRequestSize], .received = (uint32_t)values[TB4117ChannelTransferSize],
+        .length = (uint32_t)values[TB4117ChannelAdvertisedSize], .version = (uint32_t)values[TB4117ChannelVersionWord],
+        .firstStatus = (uint32_t)values[TB4117ChannelFirstStatus], .flags = (uint32_t)values[TB4117ChannelFlags]};
+}

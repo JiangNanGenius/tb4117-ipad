@@ -93,6 +93,18 @@ typedef struct {
     uint32_t centerTenths;
 } TB4117TemperatureResult;
 
+typedef struct {
+    uint32_t status;
+    uint32_t stage;
+    uint32_t index;
+    uint32_t requested;
+    uint32_t received;
+    uint32_t length;
+    uint32_t version;
+    uint32_t firstStatus;
+    uint32_t flags;
+} TB4117ChannelDiagnostics;
+
 TB4117StreamInfo TB4117Connect(uint32_t* connection);
 uint32_t TB4117RequestVideo(uint32_t connection, uint32_t startingIndex);
 TB4117StreamInfo TB4117CopyVideoStatus(uint32_t connection);
@@ -102,6 +114,7 @@ TB4117SettingResult TB4117WriteSetting(uint32_t connection, uint32_t setting, ui
 TB4117ControlResult TB4117ProbeControl(uint32_t connection, uint32_t setting, int32_t value, uint32_t transport);
 TB4117HotspotResult TB4117QueryHotspot(uint32_t connection);
 TB4117TemperatureResult TB4117QueryTemperatures(uint32_t connection, uint32_t mask);
+TB4117ChannelDiagnostics TB4117CheckThermalChannel(uint32_t connection, uint32_t retry);
 TB4117SnapshotResult TB4117ReadThermal(uint32_t connection, void* bytes, size_t capacity);
 TB4117PayloadResult TB4117ReadPayload(uint32_t connection, void* bytes, size_t capacity);
 void TB4117Close(uint32_t connection);

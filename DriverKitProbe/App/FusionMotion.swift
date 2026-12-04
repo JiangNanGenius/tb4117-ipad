@@ -174,18 +174,20 @@ actor FusionMotionHistory {
 
     func observe(rear: [FusionFrame], thermal: [FusionFrame], fit: FusionCalibration, crop: CGRect)
         -> (Double?, FusionLagProgress) {
-        if self.fit != fit || self.crop != crop {
+        // Keep the motion-sampling grid steady across small tracking corrections.
+        if requiresNewGrid(fit: fit, crop: crop) {
             self.fit = fit
             self.crop = crop
             lastRear = nil
             lastThermal = nil
             estimator = FusionLagEstimator()
         }
-        let transform = FusionTransform(fit)
+        guard let sampledFit = self.fit, let sampledCrop = self.crop else { return (nil, estimator.progress) }
+        let transform = FusionTransform(sampledFit)
         for frame in rear where frame.size == fit.rear {
             let time = frame.captureTime
             guard time > (lastRear?.time ?? -.infinity),
-                  let sample = Self.grid(frame.image, crop: crop, transform: nil) else { continue }
+                  let sample = Self.grid(frame.image, crop: sampledCrop, transform: nil) else { continue }
             if let previous = lastRear, let motion = Self.motion(sample, after: previous, time: time) {
                 estimator.append(motion, thermal: false)
             }
@@ -194,7 +196,7 @@ actor FusionMotionHistory {
         for frame in thermal where frame.size == fit.thermal {
             let time = frame.captureTime
             guard time > (lastThermal?.time ?? -.infinity),
-                  let sample = Self.grid(frame.osd?.cleanImage ?? frame.image, crop: crop, transform: transform) else { continue }
+                  let sample = Self.grid(frame.osd?.cleanImage ?? frame.image, crop: sampledCrop, transform: transform) else { continue }
             if let previous = lastThermal, let motion = Self.motion(sample, after: previous, time: time) {
                 estimator.append(motion, thermal: true)
             }
@@ -202,6 +204,15 @@ actor FusionMotionHistory {
         }
         let lag = estimator.estimate()
         return (lag, estimator.progress)
+    }
+
+    private func requiresNewGrid(fit: FusionCalibration, crop: CGRect) -> Bool {
+        guard let lastFit = self.fit, let lastCrop = self.crop else { return true }
+        return !fit.matches(rear: lastFit.rear, thermal: lastFit.thermal) || fit.mirror != lastFit.mirror ||
+            hypot(fit.x - lastFit.x, fit.y - lastFit.y) > 0.035 || abs(fit.scale - lastFit.scale) > 0.035 ||
+            abs(fit.rotation - lastFit.rotation) > 3 ||
+            abs(lastCrop.width - crop.width) > lastCrop.width * 0.12 ||
+            hypot(lastCrop.midX - crop.midX, lastCrop.midY - crop.midY) > lastCrop.width * 0.12
     }
 
     static func isSteady(_ reference: FusionFrame, _ current: FusionFrame, crop: CGRect) -> Bool {

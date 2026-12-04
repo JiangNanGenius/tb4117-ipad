@@ -52,14 +52,14 @@ enum FusionAutoRegistration {
 
     static func fits(_ first: FusionCalibration, _ second: FusionCalibration) -> Bool {
         first.rear == second.rear && first.thermal == second.thermal && first.mirror == second.mirror &&
-            abs(first.x - second.x) <= 0.018 && abs(first.y - second.y) <= 0.018 &&
-            abs(first.scale - second.scale) <= 0.04 && angleDistance(Float(first.rotation), Float(second.rotation)) <= 4
+            abs(first.x - second.x) <= 0.012 && abs(first.y - second.y) <= 0.012 &&
+            abs(first.scale - second.scale) <= 0.025 && angleDistance(Float(first.rotation), Float(second.rotation)) <= 2
     }
 
     static func find(rear: FusionRegistrationPlane, thermal: FusionRegistrationPlane,
                      outputSize: FusionImageSize, sensorSize: FusionImageSize,
                      seed: FusionCalibration?, displayAngle: ThermalOrientation, focus: CGPoint? = nil,
-                     grayPolarity: Float = 0) -> Result? {
+                     grayPolarity: Float = 0, calibratedRange: FusionDistanceProfile? = nil) -> Result? {
         guard rear.isUsable, thermal.isUsable else { return nil }
         let samples = thermalEdges(thermal)
         guard samples.count >= 22, samples.filter({ $0.direction % 4 < 2 }).count >= 5,
@@ -68,13 +68,20 @@ enum FusionAutoRegistration {
         let width = Float(rear.width), height = Float(rear.height)
         let room = FusionCalibration.thirteenInchMount, near = FusionCalibration.thirteenInchNearMount
         let knownMount = seed == room || seed == near
-        let target = focus ?? (knownMount ? foreground(in: thermal, near: near, grayPolarity: grayPolarity) : nil)
+        let measured = calibratedRange.flatMap { profile in
+            profile.usable && profile.near.fit.matches(rear: outputSize, thermal: sensorSize) ? profile : nil
+        }
+        let nearFit = measured?.near.fit ?? (knownMount ? near : nil)
+        let target = focus ?? nearFit.flatMap { foreground(in: thermal, near: $0, grayPolarity: grayPolarity) }
         let center = target ?? CGPoint(x: 0.55, y: 0.55)
         let focusX = Float(center.x) * width, focusY = Float(center.y) * height
         let radiusX = width * (target == nil ? 0.28 : 0.23)
         let radiusY = height * (target == nil ? 0.30 : 0.27)
+        let presetSlope = Float((near.y - room.y) / (near.x - room.x))
 
-        func score(_ pose: Pose) -> Float {
+        func presetY(at x: Float) -> Float { Float(room.y) + (x - Float(room.x)) * presetSlope }
+
+        func score(_ pose: Pose, smooth: Bool = false, global: Bool = false) -> Float {
             let angle = pose.degrees * .pi / 180
             let cosine = cos(angle) * pose.scale * width
             let sine = sin(angle) * pose.scale * width
@@ -94,7 +101,18 @@ enum FusionAutoRegistration {
                 inside += 1
                 let gradient = pose.mirror ? -sample.direction : sample.direction
                 let bin = (gradient + orientation + 16) % 4
-                let scoreAtPoint = Float(rearScores[(Int(y) * rear.width + Int(x)) * 4 + bin])
+                let scoreAtPoint: Float
+                if smooth {
+                    let px = x - 0.5, py = y - 0.5
+                    let ix = Int(px), iy = Int(py)
+                    let dx = px - Float(ix), dy = py - Float(iy)
+                    let i = (iy * rear.width + ix) * 4 + bin, row = rear.width * 4
+                    let upper = Float(rearScores[i]) * (1 - dx) + Float(rearScores[i + 4]) * dx
+                    let lower = Float(rearScores[i + row]) * (1 - dx) + Float(rearScores[i + row + 4]) * dx
+                    scoreAtPoint = upper * (1 - dy) + lower * dy
+                } else {
+                    scoreAtPoint = Float(rearScores[(Int(y) * rear.width + Int(x)) * 4 + bin])
+                }
                 score += scoreAtPoint
                 if seed != nil {
                     let dx = (x - focusX) / radiusX, dy = (y - focusY) / radiusY
@@ -106,14 +124,16 @@ enum FusionAutoRegistration {
             }
             guard inside * 10 >= samples.count * (seed == nil ? 8 : 6) else { return 0 }
             let overall = score / Float(samples.count * 255)
+            if global { return overall }
             guard nearWeight >= 5, min(directionSupport.x, directionSupport.y) >= 1.6 else {
                 return target == nil ? overall : 0
             }
             let local = nearScore / (nearWeight * 255)
-            return target == nil ? overall * 0.56 + local * 0.44 : overall * 0.12 + local * 0.88
+            let positionPrior = smooth && knownMount && target != nil ? abs(pose.y - presetY(at: pose.x)) * 2.4 : 0
+            return target == nil ? overall * 0.56 + local * 0.44 : overall * 0.12 + local * 0.88 - positionPrior
         }
 
-        func improve(_ initial: Candidate, shift: Float, zoom: Float, roll: Float) -> Candidate {
+        func improve(_ initial: Candidate, shift: Float, zoom: Float, roll: Float, smooth: Bool = false) -> Candidate {
             var best = initial
             for dy in -1...1 {
                 for dx in -1...1 {
@@ -124,7 +144,7 @@ enum FusionAutoRegistration {
                             pose.y += Float(dy) * shift
                             pose.scale += Float(ds) * zoom
                             pose.degrees += Float(dr) * roll
-                            let value = score(pose)
+                            let value = score(pose, smooth: smooth)
                             if value > best.score { best = Candidate(pose: pose, score: value) }
                         }
                     }
@@ -137,8 +157,25 @@ enum FusionAutoRegistration {
         if let seed, seed.rear == outputSize, seed.thermal == sensorSize {
             let original = Pose(seed)
             let baseline = score(original)
-            let slope = Float((near.y - room.y) / (near.x - room.x))
-            var candidates: [Candidate] = []
+            var candidates = [Candidate(pose: original, score: baseline)]
+            if let measured {
+                let first = Pose(measured.far.fit), last = Pose(measured.near.fit)
+                for step in 0...8 {
+                    let t = Float(step) / 8
+                    let anchor = Pose(x: first.x + (last.x - first.x) * t, y: first.y + (last.y - first.y) * t,
+                                      scale: first.scale + (last.scale - first.scale) * t,
+                                      degrees: wrapped(first.degrees + wrapped(last.degrees - first.degrees) * t),
+                                      mirror: first.mirror)
+                    for dy in -2...2 {
+                        for dx in -2...2 {
+                            var pose = anchor
+                            pose.x += Float(dx) * 0.013
+                            pose.y += Float(dy) * 0.013
+                            candidates.append(Candidate(pose: pose, score: score(pose)))
+                        }
+                    }
+                }
+            }
             let range = knownMount ? 13 : (focus == nil ? 3 : 6)
             for dy in -range...range {
                 for dx in -range...range {
@@ -147,7 +184,7 @@ enum FusionAutoRegistration {
                     pose.y += Float(dy) * 0.023
                     if knownMount {
                         let travel = pose.x - Float(room.x)
-                        let expectedY = Float(room.y) + travel * slope
+                        let expectedY = presetY(at: pose.x)
                         guard (-0.062...0.30).contains(travel), abs(pose.y - expectedY) <= 0.042 else { continue }
                     }
                     candidates.append(Candidate(pose: pose, score: score(pose)))
@@ -165,16 +202,35 @@ enum FusionAutoRegistration {
             if knownMount {
                 let travel = refined.pose.x - Float(room.x)
                 guard (-0.070...0.307).contains(travel),
-                      abs(refined.pose.y - Float(room.y) - travel * slope) <= 0.046 else { return nil }
+                      abs(refined.pose.y - presetY(at: refined.pose.x)) <= 0.046 else { return nil }
             }
             let alternative = finalists.filter { distance($0.pose, refined.pose) >= 0.037 }.map(\.score).max() ?? 0
             let shift = distance(original, refined.pose)
-            let neededGain: Float = 0.028 + 0.20 * shift
+            let neededGain: Float = shift > 0.025 ? 0.028 + 0.20 * shift : 0.009
             guard refined.score >= (target == nil ? 0.37 : 0.41),
                   refined.score >= alternative + 0.030 else { return nil }
-            if shift <= 0.012 { return Result(fit: seed, score: baseline) }
-            guard refined.score >= baseline + neededGain else { return nil }
-            best = refined
+            if shift > 0.025, refined.score < baseline + neededGain { return nil }
+            let coarse = refined.score >= baseline + neededGain ? refined.pose : original
+            var start = Candidate(pose: coarse, score: score(coarse, smooth: true))
+            if knownMount, target != nil {
+                for step in -3...3 {
+                    var onAxis = coarse
+                    onAxis.x += Float(step) * 0.003
+                    onAxis.y = presetY(at: onAxis.x)
+                    let local = score(onAxis, smooth: true)
+                    if local > start.score { start = Candidate(pose: onAxis, score: local) }
+                }
+            }
+            let translated = improve(improve(start, shift: 0.004, zoom: 0, roll: 0, smooth: true),
+                                     shift: 0.0013, zoom: 0, roll: 0, smooth: true)
+            let shaped = improve(translated, shift: 0.0013, zoom: 0.009, roll: 0.8, smooth: true)
+            // A change in scale or roll needs support outside the foreground as well.
+            let shapeSupported = shaped.score >= translated.score + 0.009 &&
+                score(shaped.pose, smooth: true, global: true) >= score(translated.pose, smooth: true, global: true) + 0.004
+            let fine = shapeSupported ? shaped : translated
+            let originalScore = score(original, smooth: true)
+            guard fine.score >= originalScore + 0.003 else { return Result(fit: seed, score: baseline) }
+            best = fine
         } else {
             let hint: Float
             switch displayAngle {
@@ -355,11 +411,13 @@ import CoreGraphics
 
 extension FusionAutoRegistration {
     static func estimate(rear: FusionFrame, thermal: FusionFrame, seed: FusionCalibration?,
-                         displayAngle: ThermalOrientation, focus: CGPoint? = nil, grayPolarity: Float = 0) -> Result? {
+                         displayAngle: ThermalOrientation, focus: CGPoint? = nil, grayPolarity: Float = 0,
+                         calibratedRange: FusionDistanceProfile? = nil) -> Result? {
         let thermalImage = thermal.osd?.cleanImage ?? thermal.image
         guard let visible = plane(rear.image), let heat = plane(thermalImage, includeColor: true) else { return nil }
         return find(rear: visible, thermal: heat, outputSize: rear.size, sensorSize: thermal.size,
-                    seed: seed, displayAngle: displayAngle, focus: focus, grayPolarity: grayPolarity)
+                    seed: seed, displayAngle: displayAngle, focus: focus, grayPolarity: grayPolarity,
+                    calibratedRange: calibratedRange)
     }
 
     private static func plane(_ image: CGImage, includeColor: Bool = false) -> FusionRegistrationPlane? {

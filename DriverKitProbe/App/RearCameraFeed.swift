@@ -26,8 +26,13 @@ enum CaptureClock {
 }
 
 final class RearCameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
+    struct Capabilities: Equatable, Sendable {
+        let focus: Bool
+        let exposure: ClosedRange<Float>?
+    }
+
     enum Update: Sendable {
-        case frame(FusionFrame)
+        case frame(FusionFrame, Capabilities)
         case waiting(String)
         case failure(String)
     }
@@ -40,6 +45,8 @@ final class RearCameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     private var continuation: AsyncStream<Update>.Continuation?
     private var observers: [NSObjectProtocol] = []
     private var lastFrame: ContinuousClock.Instant?
+    private var camera: AVCaptureDevice?
+    private var capabilities = Capabilities(focus: false, exposure: nil)
 
     private init(_ continuation: AsyncStream<Update>.Continuation, minimumInterval: Duration) {
         self.continuation = continuation
@@ -54,13 +61,36 @@ final class RearCameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         }
     }
 
-    static func updates(minimumInterval: Duration = .milliseconds(80)) -> AsyncStream<Update> {
-        AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
-            let feed = RearCameraFeed(continuation, minimumInterval: minimumInterval)
-            continuation.onTermination = { _ in
-                feed.queue.async { feed.stop() }
+    static func updates(minimumInterval: Duration) -> (feed: RearCameraFeed, stream: AsyncStream<Update>) {
+        let (stream, continuation) = AsyncStream<Update>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let feed = RearCameraFeed(continuation, minimumInterval: minimumInterval)
+        continuation.onTermination = { _ in feed.queue.async { feed.stop() } }
+        feed.queue.async { feed.start() }
+        return (feed, stream)
+    }
+
+    func focus(at point: CGPoint) {
+        guard (0...1).contains(point.x), (0...1).contains(point.y) else { return }
+        queue.async {
+            guard let camera = self.camera, (try? camera.lockForConfiguration()) != nil else { return }
+            defer { camera.unlockForConfiguration() }
+            if camera.isFocusPointOfInterestSupported && camera.isFocusModeSupported(.autoFocus) {
+                camera.focusPointOfInterest = point
+                camera.focusMode = .autoFocus
             }
-            feed.queue.async { feed.start() }
+            if camera.isExposurePointOfInterestSupported && camera.isExposureModeSupported(.continuousAutoExposure) {
+                camera.exposurePointOfInterest = point
+                camera.exposureMode = .continuousAutoExposure
+            }
+        }
+    }
+
+    func exposureBias(_ bias: Float) {
+        queue.async {
+            guard bias.isFinite, let range = self.capabilities.exposure, let camera = self.camera,
+                  (try? camera.lockForConfiguration()) != nil else { return }
+            defer { camera.unlockForConfiguration() }
+            camera.setExposureTargetBias(min(range.upperBound, max(range.lowerBound, bias)), completionHandler: nil)
         }
     }
 
@@ -72,6 +102,11 @@ final class RearCameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         }
         do {
             try configure(for: camera)
+            self.camera = camera
+            let range = camera.minExposureTargetBias...camera.maxExposureTargetBias
+            capabilities = Capabilities(focus: (camera.isFocusPointOfInterestSupported && camera.isFocusModeSupported(.autoFocus)) ||
+                (camera.isExposurePointOfInterestSupported && camera.isExposureModeSupported(.continuousAutoExposure)),
+                exposure: range.lowerBound < range.upperBound ? range : nil)
         } catch {
             fail(error.localizedDescription)
             return
@@ -135,6 +170,7 @@ final class RearCameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     private func stop() {
         guard let active = continuation else { return }
         continuation = nil
+        camera = nil
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
         observers.removeAll()
         if session.isRunning { session.stopRunning() }
@@ -156,7 +192,7 @@ final class RearCameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         let resized = source.transformed(by: CGAffineTransform(scaleX: shrink, y: shrink))
         guard let image = context.createCGImage(resized, from: resized.extent.integral) else { return }
         lastFrame = arrival
-        continuation?.yield(.frame(FusionFrame(image: image, arrival: arrival, sourceTime: time)))
+        continuation?.yield(.frame(FusionFrame(image: image, arrival: arrival, sourceTime: time), capabilities))
     }
 
     private enum SetupError: LocalizedError {

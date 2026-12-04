@@ -43,6 +43,12 @@ enum FusionCrop {
     static let height = 720
     private static let inset = 2.0
 
+    static func zoomed(_ crop: CGRect, by factor: Double) -> CGRect {
+        let divisor = factor.isFinite ? min(3, max(1, factor)) : 1
+        let halfWidth = crop.width / (2 * divisor), halfHeight = crop.height / (2 * divisor)
+        return CGRect(x: crop.midX - halfWidth, y: crop.midY - halfHeight, width: halfWidth * 2, height: halfHeight * 2)
+    }
+
     static func fitted(to fit: FusionCalibration, retaining previous: CGRect?) -> CGRect? {
         let transform = FusionTransform(fit)
         if let previous, contains(previous, in: transform) { return previous }
@@ -230,6 +236,16 @@ enum FusionRenderer {
     private static let gpu = MetalFusion()
     private static let context = CIContext(options: [.cacheIntermediates: false, .workingColorSpace: FusionBitmap.colorSpace,
                                                      .outputColorSpace: FusionBitmap.colorSpace])
+    private static let ghostFilter = CIColorKernel(source: """
+        kernel vec4 edgeGate(__sample a, __sample ax, __sample ay, __sample b, __sample bx, __sample by) {
+            vec3 weights = vec3(0.2126, 0.7152, 0.0722);
+            vec2 u = vec2(dot(ax.rgb - a.rgb, weights), dot(ay.rgb - a.rgb, weights));
+            vec2 v = vec2(dot(bx.rgb - b.rgb, weights), dot(by.rgb - b.rgb, weights));
+            float support = smoothstep(0.045, 0.14, min(length(u), length(v)));
+            float parallel = abs(dot(u, v)) / max(0.00001, length(u) * length(v));
+            return b * (1.0 - 0.48 * support * (1.0 - smoothstep(0.35, 0.8, parallel)));
+        }
+        """)
     private static let colorFilter = CIColorKernel(source: """
         kernel vec4 thermalColor(__sample visible, __sample heat, float strength, float style, float polarity) {
             vec3 weights = vec3(0.2126, 0.7152, 0.0722);
@@ -257,12 +273,13 @@ enum FusionRenderer {
 
     static func render(rear: FusionFrame, thermal: FusionFrame, calibration: FusionCalibration,
                        crop: CGRect, strength: Float, hotspot: ThermalHotspot? = nil,
-                       style: FusionColorStyle = .module, grayPolarity: Float = 0) -> CGImage? {
+                       style: FusionColorStyle = .module, grayPolarity: Float = 0, suppressGhosts: Bool = false) -> CGImage? {
         guard calibration.matches(rear: rear.size, thermal: thermal.size) else { return nil }
         let transform = FusionTransform(calibration)
         let heat = thermal.osd?.cleanImage ?? thermal.image
         guard let image = renderColor(rear.image, heat: heat, transform: transform, crop: crop,
-                                      strength: strength, style: style, grayPolarity: grayPolarity) else { return nil }
+                                      strength: strength, style: style, grayPolarity: grayPolarity,
+                                      suppressGhosts: suppressGhosts) else { return nil }
 
         guard let hotspot else { return image }
         let p = transform.project(hotspot.position(in: thermal.size))
@@ -309,13 +326,25 @@ enum FusionRenderer {
     }
 
     private static func renderColor(_ rear: CGImage, heat: CGImage, transform: FusionTransform,
-                                    crop: CGRect, strength: Float, style: FusionColorStyle, grayPolarity: Float) -> CGImage? {
+                                    crop: CGRect, strength: Float, style: FusionColorStyle, grayPolarity: Float,
+                                    suppressGhosts: Bool = false) -> CGImage? {
         guard FusionCrop.contains(crop, in: transform) else { return nil }
         let mix = min(1, max(0, strength))
         return gpu?.render(rear: rear, thermal: heat, transform: transform, crop: crop,
-                           strength: mix, style: style, grayPolarity: grayPolarity) ??
+                           strength: mix, style: style, grayPolarity: grayPolarity, suppressGhosts: suppressGhosts) ??
             renderWithCoreImage(rear: rear, thermal: heat, transform: transform, crop: crop,
-                                strength: mix, style: style, grayPolarity: grayPolarity)
+                                strength: mix, style: style, grayPolarity: grayPolarity, suppressGhosts: suppressGhosts)
+    }
+
+    static func adjusted(_ image: CGImage, brightness: Double, contrast: Double, zoom: Double) -> CGImage {
+        guard brightness != 0 || contrast != 1 || zoom > 1 else { return image }
+        let original = CIImage(cgImage: image)
+        let crop = FusionCrop.zoomed(original.extent, by: zoom)
+        let move = CGAffineTransform(translationX: -crop.minX, y: -crop.minY)
+        let scale = CGAffineTransform(scaleX: original.extent.width / crop.width, y: original.extent.height / crop.height)
+        let result = original.clampedToExtent().transformed(by: move.concatenating(scale))
+            .applyingFilter("CIColorControls", parameters: [kCIInputBrightnessKey: brightness, kCIInputContrastKey: contrast])
+        return context.createCGImage(result, from: original.extent) ?? image
     }
 
     static func thermalImage(_ frame: FusionFrame, orientation: ThermalOrientation, uprightOSD: Bool,
@@ -360,7 +389,8 @@ enum FusionRenderer {
     }
 
     private static func renderWithCoreImage(rear: CGImage, thermal: CGImage, transform: FusionTransform,
-                                            crop: CGRect, strength: Float, style: FusionColorStyle, grayPolarity: Float) -> CGImage? {
+                                            crop: CGRect, strength: Float, style: FusionColorStyle, grayPolarity: Float,
+                                            suppressGhosts: Bool) -> CGImage? {
         func visiblePosition(_ x: Double, _ y: Double) -> CGPoint {
             let p = transform.project(CGPoint(x: x * Double(transform.thermal.width) / Double(thermal.width),
                                                y: Double(transform.thermal.height) * (1 - y / Double(thermal.height))))
@@ -374,7 +404,13 @@ enum FusionRenderer {
         let placement = CGAffineTransform(translationX: -bounds.minX, y: -bounds.minY).concatenating(scale)
         let output = CGRect(x: 0, y: 0, width: FusionCrop.width, height: FusionCrop.height)
         let visible = CIImage(cgImage: rear).transformed(by: placement)
-        let heat = CIImage(cgImage: thermal).transformed(by: registration).transformed(by: placement)
+        let originalHeat = CIImage(cgImage: thermal).transformed(by: registration).transformed(by: placement)
+        var heat = originalHeat
+        if suppressGhosts {
+            let x = CGAffineTransform(translationX: -3, y: 0), y = CGAffineTransform(translationX: 0, y: 3)
+            heat = ghostFilter?.apply(extent: output, arguments: [visible, visible.transformed(by: x), visible.transformed(by: y),
+                originalHeat, originalHeat.transformed(by: x), originalHeat.transformed(by: y)]) ?? originalHeat
+        }
         guard let fused = colorFilter?.apply(extent: output, arguments: [visible, heat, NSNumber(value: strength),
                                                                         NSNumber(value: style.rawValue), NSNumber(value: grayPolarity)])
         else { return nil }
@@ -399,7 +435,7 @@ private final class MetalFusion: @unchecked Sendable {
     }
 
     func render(rear: CGImage, thermal: CGImage, transform: FusionTransform, crop: CGRect,
-                strength: Float, style: FusionColorStyle, grayPolarity: Float) -> CGImage? {
+                strength: Float, style: FusionColorStyle, grayPolarity: Float, suppressGhosts: Bool) -> CGImage? {
         let width = FusionCrop.width, height = FusionCrop.height
         let stepX = crop.width / Double(width), stepY = crop.height / Double(height)
         let start = transform.unproject(crop.origin)
@@ -408,7 +444,7 @@ private final class MetalFusion: @unchecked Sendable {
         let geometry: [SIMD4<Float>] = [
             SIMD4(Float(crop.minX), Float(crop.minY), Float(stepX), Float(stepY)),
             SIMD4(Float(start.x), Float(start.y), Float(right.x - start.x), Float(right.y - start.y)),
-            SIMD4(Float(below.x - start.x), Float(below.y - start.y), strength, 0),
+            SIMD4(Float(below.x - start.x), Float(below.y - start.y), strength, suppressGhosts ? 1 : 0),
             SIMD4(Float(thermal.width) / Float(transform.thermal.width), Float(thermal.height) / Float(transform.thermal.height),
                   Float(style.rawValue), grayPolarity)
         ]

@@ -16,6 +16,7 @@
 struct TB4117USBDriver_IVars {
     IOService* owner;
     IOUSBHostInterface* interface;
+    IOUSBHostInterface* thermalInterface;
     IOUSBHostDevice* device;
     IOUSBHostPipe* pipe;
     IOBufferMemoryDescriptor* buffer;
@@ -26,6 +27,7 @@ struct TB4117USBDriver_IVars {
     uint16_t standardProbeSize;
     uint64_t info[TB4117InfoCount];
     uint64_t publishedInfo[TB4117InfoCount];
+    uint64_t thermalProbe[TB4117ChannelResultCount];
     bool deviceOpened;
     bool opened;
     bool streamReady;
@@ -34,6 +36,8 @@ struct TB4117USBDriver_IVars {
     bool reading;
     bool controlling;
     bool thermalReady;
+    bool thermalProbeComplete;
+    uint8_t thermalLengthRequest;
 };
 
 namespace {
@@ -46,6 +50,7 @@ constexpr uint8_t GetMaximum = 0x83;
 constexpr uint8_t GetResolution = 0x84;
 constexpr uint8_t GetLength = 0x85;
 constexpr uint8_t GetInformation = 0x86;
+constexpr uint16_t ThermalUnitIndex = (uvc::ThermalExtensionUnit << 8) | uvc::VideoControlInterface;
 constexpr uint16_t Probe = 0x0100;
 constexpr uint16_t Commit = 0x0200;
 constexpr uint32_t ControlTimeoutMS = 750;
@@ -102,8 +107,14 @@ kern_return_t transferControl(TB4117USBDriver_IVars* state, uint8_t direction, u
         if (traceSetup) {
             publishStage(state, stage, TB4117OperationSendControlRequest);
         }
-        status = state->device->DeviceRequest(state->owner, direction, request, selector, index,
-                                              length, buffer, &transferred, ControlTimeoutMS);
+        auto* thermalInterface = index == ThermalUnitIndex ? state->thermalInterface : nullptr;
+        if (thermalInterface != nullptr) {
+            status = thermalInterface->DeviceRequest(direction, request, selector, index,
+                                                      length, buffer, &transferred, ControlTimeoutMS);
+        } else {
+            status = state->device->DeviceRequest(state->owner, direction, request, selector, index,
+                                                   length, buffer, &transferred, ControlTimeoutMS);
+        }
         if (transferred > length) {
             status = kIOReturnOverrun;
         } else if (input && transferred != 0 &&
@@ -320,7 +331,7 @@ kern_return_t configureUSBDevice(TB4117USBDriver_IVars* state, IOService* client
     return kIOReturnSuccess;
 }
 
-kern_return_t findVideoInterface(IOUSBHostDevice* device, IOUSBHostInterface** found) {
+kern_return_t findUVCInterface(IOUSBHostDevice* device, IOUSBHostInterface** found, uint8_t number, uint8_t subclass) {
     uintptr_t iterator = 0;
     auto status = device->CreateInterfaceIterator(&iterator);
     if (status != kIOReturnSuccess) {
@@ -342,12 +353,12 @@ kern_return_t findVideoInterface(IOUSBHostDevice* device, IOUSBHostInterface** f
 
         const auto* configuration = candidate->CopyConfigurationDescriptor();
         const auto* descriptor = configuration ? candidate->GetInterfaceDescriptor(configuration) : nullptr;
-        const bool video = descriptor && descriptor->bInterfaceNumber == uvc::VideoStreamingInterface &&
-                           descriptor->bInterfaceClass == 14 && descriptor->bInterfaceSubClass == 2;
+        const bool matched = descriptor && descriptor->bInterfaceNumber == number &&
+                             descriptor->bInterfaceClass == 14 && descriptor->bInterfaceSubClass == subclass;
         if (configuration != nullptr) {
             IOUSBHostFreeDescriptor(configuration);
         }
-        if (video) {
+        if (matched) {
             *found = candidate;
             status = kIOReturnSuccess;
             break;
@@ -356,6 +367,13 @@ kern_return_t findVideoInterface(IOUSBHostDevice* device, IOUSBHostInterface** f
     }
     device->DestroyInterfaceIterator(iterator);
     return status;
+}
+
+void closeThermalInterface(TB4117USBDriver_IVars* state) {
+    if (state->thermalInterface != nullptr) {
+        state->thermalInterface->Close(state->owner, 0);
+        OSSafeReleaseNULL(state->thermalInterface);
+    }
 }
 
 void closeVideoInterface(TB4117USBDriver_IVars* state, IOService* client) {
@@ -396,7 +414,7 @@ kern_return_t openVideoStream(TB4117USBDriver_IVars* state, unsigned startingInd
     }
     if (state->interface == nullptr) {
         publishStage(state, TB4117StageFindInterface);
-        status = findVideoInterface(state->device, &state->interface);
+        status = findUVCInterface(state->device, &state->interface, uvc::VideoStreamingInterface, 2);
         if (status != kIOReturnSuccess) {
             return status;
         }
@@ -432,7 +450,6 @@ kern_return_t openVideoStream(TB4117USBDriver_IVars* state, unsigned startingInd
     return status;
 }
 
-constexpr uint16_t ThermalUnitIndex = 0x0a00;
 constexpr uint8_t ImageCommandGroup = 2;
 constexpr uint8_t ThermalCommandGroup = 3;
 constexpr uint16_t ThermalChunkSize = 512;
@@ -477,46 +494,90 @@ kern_return_t xu(TB4117USBDriver_IVars* state, uint8_t direction, uint8_t reques
                    bytes, length, ThermalUnitIndex);
 }
 
-kern_return_t xuLength(TB4117USBDriver_IVars* state, uint8_t selector, uint32_t& length) {
+kern_return_t xuLength(TB4117USBDriver_IVars* state, uint8_t selector, uint32_t& length,
+                       uint16_t requested = 0, uint16_t* received = nullptr) {
     uint8_t bytes[4]{};
     uint16_t transferred = 0;
+    const uint16_t count = requested != 0 ? requested : (state->thermalLengthRequest == 2 ? 2 : 4);
     const auto status = transferControl(state, ClassInterfaceIn, GetLength, static_cast<uint16_t>(selector) << 8,
-                                        ThermalUnitIndex, bytes, sizeof(bytes), transferred);
-    if (status != kIOReturnSuccess) {
-        return status;
-    }
-    if (transferred != 2 && transferred != 4) {
-        return kIOReturnUnderrun;
-    }
+                                        ThermalUnitIndex, bytes, count, transferred);
+    if (received != nullptr) *received = transferred;
+    if (status != kIOReturnSuccess) return status;
+    if (transferred != 2 && transferred != 4) return kIOReturnUnderrun;
     length = uvc::readLE32(bytes);
     return kIOReturnSuccess;
 }
 
-kern_return_t initializeThermal(TB4117USBDriver_IVars* state, ThermalTrace* trace) {
-    if (state->thermalReady) {
-        return kIOReturnSuccess;
-    }
+bool retryableThermalProbe(kern_return_t status) {
+    return status == kIOReturnUnsupported || status == kIOReturnUnderrun || status == kIOReturnTimeout ||
+           status == kUSBHostReturnPipeStalled;
+}
+
+kern_return_t probeThermalVersion(TB4117USBDriver_IVars* state, uint16_t requested) {
+    auto* report = state->thermalProbe;
+    report[TB4117ChannelStage] = TB4117SnapshotCheckVersionLength;
+    report[TB4117ChannelRequestSize] = requested;
+    report[TB4117ChannelVersionWord] = 0;
     uint32_t length = 0;
-    const auto query = xuLength(state, 4, length);
-    if (trace != nullptr) {
-        *trace = {TB4117SnapshotCheckVersionLength, length};
-    }
-    if (query != kIOReturnSuccess || (length != 3 && length != 4)) {
-        return query != kIOReturnSuccess ? query : kIOReturnUnsupported;
-    }
+    uint16_t received = 0;
+    auto status = xuLength(state, 4, length, requested, &received);
+    report[TB4117ChannelTransferSize] = received;
+    report[TB4117ChannelAdvertisedSize] = length;
+    if (status != kIOReturnSuccess) return status;
+    if (length != 3 && length != 4) return kIOReturnUnsupported;
+    report[TB4117ChannelStage] = TB4117SnapshotCheckVersion;
     uint8_t version[4]{};
-    const auto status = xu(state, ClassInterfaceIn, GetCurrent, 4, version, static_cast<uint16_t>(length));
-    if (trace != nullptr) {
-        *trace = {TB4117SnapshotCheckVersion, uvc::readLE32(version)};
-    }
-    if (status != kIOReturnSuccess) {
-        return status;
-    }
-    if (memcmp(version, "2.0", sizeof(version)) != 0) {
-        return kIOReturnUnsupported;
-    }
-    state->thermalReady = true;
+    uint16_t read = 0;
+    status = transferControl(state, ClassInterfaceIn, GetCurrent, 0x0400, ThermalUnitIndex,
+                             version, static_cast<uint16_t>(length), read);
+    report[TB4117ChannelVersionWord] = uvc::readLE32(version);
+    if (status != kIOReturnSuccess) return status;
+    if (read < 3 || memcmp(version, "2.0", sizeof(version)) != 0) return kIOReturnUnsupported;
+    state->thermalLengthRequest = static_cast<uint8_t>(requested);
     return kIOReturnSuccess;
+}
+
+kern_return_t initializeThermal(TB4117USBDriver_IVars* state, ThermalTrace* trace) {
+    auto* report = state->thermalProbe;
+    if (!state->thermalProbeComplete) {
+        report[TB4117ChannelIndex] = ThermalUnitIndex;
+        if (state->descriptors.hasThermalExtensionUnit) report[TB4117ChannelFlags] |= TB4117ChannelDeclaredUnit;
+        if ((state->descriptors.thermalSelectors & 0x1e) == 0x1e) report[TB4117ChannelFlags] |= TB4117ChannelDeclaredSelectors;
+        auto status = probeThermalVersion(state, 4);
+        report[TB4117ChannelFirstStatus] = static_cast<uint32_t>(status);
+        if (report[TB4117ChannelStage] == TB4117SnapshotCheckVersionLength && retryableThermalProbe(status)) {
+            status = probeThermalVersion(state, 2);
+        }
+        // An advertised control interface may be available even when the device client refuses interface requests.
+        if (state->descriptors.hasThermalExtensionUnit && report[TB4117ChannelStage] == TB4117SnapshotCheckVersionLength &&
+            retryableThermalProbe(status) && state->thermalInterface == nullptr) {
+            report[TB4117ChannelFlags] |= TB4117ChannelTriedInterface;
+            IOUSBHostInterface* interface = nullptr;
+            const auto found = findUVCInterface(state->device, &interface, uvc::VideoControlInterface, 1);
+            if (found == kIOReturnSuccess && interface != nullptr &&
+                interface->Open(state->owner, 0, nullptr) == kIOReturnSuccess) {
+                state->thermalInterface = interface;
+                status = probeThermalVersion(state, 4);
+                if (report[TB4117ChannelStage] == TB4117SnapshotCheckVersionLength && retryableThermalProbe(status)) {
+                    status = probeThermalVersion(state, 2);
+                }
+                if (status == kIOReturnSuccess) report[TB4117ChannelFlags] |= TB4117ChannelInterfaceTransport;
+                else closeThermalInterface(state);
+            } else {
+                OSSafeReleaseNULL(interface);
+            }
+        }
+        report[TB4117ChannelStatus] = static_cast<uint32_t>(status);
+        state->thermalProbeComplete = true;
+        state->thermalReady = status == kIOReturnSuccess;
+    }
+    if (trace != nullptr && !state->thermalReady) {
+        const auto stage = static_cast<unsigned>(report[TB4117ChannelStage]);
+        const auto detail = stage == TB4117SnapshotCheckVersion ? report[TB4117ChannelVersionWord] :
+                                                                report[TB4117ChannelAdvertisedSize];
+        *trace = {stage, static_cast<uint32_t>(detail)};
+    }
+    return static_cast<kern_return_t>(report[TB4117ChannelStatus]);
 }
 
 kern_return_t selectThermalCommand(TB4117USBDriver_IVars* state, uint8_t group, uint8_t command,
@@ -758,6 +819,7 @@ kern_return_t TB4117USBDriver::Start_Impl(IOService* provider) {
 
 kern_return_t TB4117USBDriver::Stop_Impl(IOService* provider) {
     __atomic_store_n(&ivars->stopping, true, __ATOMIC_RELEASE);
+    closeThermalInterface(ivars);
     closeVideoInterface(ivars, this);
     closeUSBDevice(ivars, this);
     return Stop(provider, SUPERDISPATCH);
@@ -822,6 +884,11 @@ void TB4117USBDriver::RunVideoSetup(unsigned startingIndex) {
         ExclusiveAccess read(ivars->reading);
         if (control && read) {
             ivars->streamReady = false;
+            closeThermalInterface(ivars);
+            ivars->thermalProbeComplete = false;
+            ivars->thermalReady = false;
+            ivars->thermalLengthRequest = 0;
+            memset(ivars->thermalProbe, 0, sizeof(ivars->thermalProbe));
             status = openVideoStream(ivars, startingIndex);
             ivars->streamReady = status == kIOReturnSuccess;
         }
@@ -920,6 +987,21 @@ kern_return_t vendorSetting(TB4117USBDriver_IVars* state, uint64_t setting, uint
     out[TB4117ControlStage] = TB4117ControlComplete;
     return kIOReturnSuccess;
 }
+}
+
+void TB4117USBDriver::ProbeThermalChannel(bool retry, uint64_t* output) {
+    memset(output, 0, TB4117ChannelResultCount * sizeof(uint64_t));
+    ExclusiveAccess access(ivars->controlling);
+    if (!access || !ivars->streamReady) {
+        output[TB4117ChannelStatus] = static_cast<uint32_t>(access ? kIOReturnNotReady : kIOReturnBusy);
+        return;
+    }
+    if (retry && !ivars->thermalReady) {
+        memset(ivars->thermalProbe, 0, sizeof(ivars->thermalProbe));
+        ivars->thermalProbeComplete = false;
+    }
+    initializeThermal(ivars, nullptr);
+    memcpy(output, ivars->thermalProbe, sizeof(ivars->thermalProbe));
 }
 
 void TB4117USBDriver::ReadWriteCameraSetting(uint64_t setting, uint64_t request, uint64_t* out) {
@@ -1140,7 +1222,8 @@ kern_return_t TB4117USBDriver::ReadTemperatures(uint64_t mask, uint64_t* output)
     constexpr uint32_t RegionSize = 21;
     for (uint8_t index = 0; index < count; ++index) {
         const uint32_t offset = FirstRegion + index * RegionSize;
-        if (length < offset + RegionSize || result[offset] != index + 1) break;
+        if (length < offset + RegionSize) break;
+        if (result[offset] != index + 1) continue;
         const auto* region = result + offset;
         const auto temperature = uvc::readLE32(region + 1);
         if (index == 0 && wantMaximum) {

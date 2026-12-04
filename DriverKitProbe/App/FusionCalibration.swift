@@ -54,6 +54,7 @@ struct FusionAdjustment: Equatable, Sendable {
     var rotation = 0.0
 
     func applied(to calibration: FusionCalibration) -> FusionCalibration {
+        if self == FusionAdjustment() { return calibration }
         let angle = (calibration.rotation + rotation + 540).truncatingRemainder(dividingBy: 360) - 180
         let aspect = Double(calibration.rear.height) / Double(calibration.rear.width)
         return FusionCalibration(rear: calibration.rear, thermal: calibration.thermal,
@@ -96,6 +97,8 @@ enum ThermalOrientation: Int, CaseIterable {
 enum FusionMountDistance: String, CaseIterable {
     case room = "室内／已保存"
     case near = "近处参考"
+
+    var shortLabel: String { self == .near ? "近处" : "室内" }
 
     var fit: FusionCalibration {
         switch self {
@@ -192,30 +195,74 @@ struct FusionCalibration: Codable, Equatable, Sendable {
         rear: FusionImageSize, thermal: FusionImageSize,
         rearPoints: [FusionPixel], thermalPoints: [FusionPixel], mirror: Bool
     ) -> Self? {
-        guard rearPoints.count == 2, thermalPoints.count == 2,
-              let rearFirst = rear.centered(rearPoints[0]), let rearSecond = rear.centered(rearPoints[1]),
-              var thermalFirst = thermal.centered(thermalPoints[0]), var thermalSecond = thermal.centered(thermalPoints[1])
-        else { return nil }
+        measurement(rear: rear, thermal: thermal, rearPoints: rearPoints, thermalPoints: thermalPoints, mirror: mirror)?.fit
+    }
 
-        if mirror {
-            thermalFirst.x.negate()
-            thermalSecond.x.negate()
+    static func measurement(rear: FusionImageSize, thermal: FusionImageSize,
+                            rearPoints: [FusionPixel], thermalPoints: [FusionPixel], mirror: Bool)
+        -> FusionDistanceProfile.Anchor? {
+        let count = rearPoints.count
+        guard (count == 2 || count == 4), thermalPoints.count == count else { return nil }
+        let visible = rearPoints.compactMap { rear.centered($0) }
+        let heat = thermalPoints.compactMap { thermal.centered($0) }.map { SIMD2(mirror ? -$0.x : $0.x, $0.y) }
+        guard visible.count == count, heat.count == count else { return nil }
+
+        func hasSpread(_ points: [SIMD2<Double>]) -> Bool {
+            guard let first = points.first else { return false }
+            let offsets = points.dropFirst().map { $0 - first }
+            guard offsets.contains(where: { hypot($0.x, $0.y) >= 0.04 }) else { return false }
+            return count == 2 || offsets.contains { a in offsets.contains { abs(a.x * $0.y - a.y * $0.x) >= 0.008 } }
         }
-        let source = thermalSecond - thermalFirst
-        let target = rearSecond - rearFirst
-        let distance = hypot(source.x, source.y)
-        let span = hypot(target.x, target.y)
-        guard distance >= 0.04, span >= 0.04 else { return nil }
+        guard hasSpread(visible), hasSpread(heat) else { return nil }
+        let rearCenter = visible.reduce(.zero, +) / Double(count)
+        let thermalCenter = heat.reduce(.zero, +) / Double(count)
+        var dot = 0.0, cross = 0.0, energy = 0.0
+        for (from, to) in zip(heat, visible) {
+            let a = from - thermalCenter, b = to - rearCenter
+            dot += a.x * b.x + a.y * b.y
+            cross += a.x * b.y - a.y * b.x
+            energy += a.x * a.x + a.y * a.y
+        }
+        let cosine = dot / energy, sine = cross / energy
+        func project(_ point: SIMD2<Double>) -> SIMD2<Double> {
+            SIMD2(cosine * point.x - sine * point.y, sine * point.x + cosine * point.y)
+        }
+        let translation = rearCenter - project(thermalCenter)
+        let fit = Self(rear: rear, thermal: thermal, scale: hypot(cosine, sine), rotation: atan2(sine, cosine) * 180 / .pi,
+                       x: translation.x, y: translation.y, mirror: mirror)
+        guard fit.isValid else { return nil }
+        let errors = zip(heat, visible).map { from, to in
+            let delta = project(from) + translation - to
+            return hypot(delta.x, delta.y) * Double(rear.width)
+        }
+        let rms = sqrt(errors.reduce(0) { $0 + $1 * $1 } / Double(count))
+        return FusionDistanceProfile.Anchor(fit: fit, errorPixels: rms)
+    }
+}
 
-        // The axes point right and down, matching SwiftUI's clockwise rotation.
-        let radians = atan2(source.x * target.y - source.y * target.x,
-                            source.x * target.x + source.y * target.y)
-        let scale = span / distance
-        let projectedFirst = SIMD2(cos(radians) * thermalFirst.x - sin(radians) * thermalFirst.y,
-                                   sin(radians) * thermalFirst.x + cos(radians) * thermalFirst.y) * scale
-        let translation = rearFirst - projectedFirst
-        let result = Self(rear: rear, thermal: thermal, scale: scale, rotation: radians * 180 / .pi,
-                          x: translation.x, y: translation.y, mirror: mirror)
-        return result.isValid ? result : nil
+struct FusionDistanceProfile: Equatable, Codable, Sendable {
+    struct Anchor: Equatable, Codable, Sendable {
+        let fit: FusionCalibration
+        let errorPixels: Double
+
+        var usable: Bool { errorPixels.isFinite && (0...max(3, Double(fit.rear.width) * 0.009)).contains(errorPixels) }
+    }
+
+    let near: Anchor
+    let far: Anchor
+
+    var usable: Bool {
+        near.usable && far.usable && near.fit.matches(rear: far.fit.rear, thermal: far.fit.thermal) && near.fit.mirror == far.fit.mirror
+    }
+
+    var code: String? {
+        guard usable, let data = try? JSONEncoder().encode(self) else { return nil }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    static func parse(_ code: String) -> Self? {
+        guard code.utf8.count <= 8192, let profile = try? JSONDecoder().decode(Self.self, from: Data(code.utf8)),
+              profile.usable else { return nil }
+        return profile
     }
 }

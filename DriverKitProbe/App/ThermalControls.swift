@@ -85,6 +85,7 @@ final class ThermalControlModel {
     private(set) var notice: Notice?
     private(set) var flipValue: Int?
     private(set) var geometryUnconfirmed = false
+    private(set) var channel: TB4117ChannelDiagnostics?
     @ObservationIgnored private var generation = UUID()
 
     var grayPolarity: Float {
@@ -92,38 +93,35 @@ final class ThermalControlModel {
         return palette.value == 1 ? 1 : (palette.value == 2 ? -1 : 0)
     }
 
-    func refreshPalette() {
-        guard values[.palette] == nil else { return }
-        accessPalette()
-    }
-
-    func selectGrayscale(whiteHot: Bool) {
-        accessPalette(newValue: whiteHot ? 1 : 2)
-    }
-
-    private func accessPalette(newValue: Int32? = nil) {
-        perform(newValue == nil ? "正在读取调色板…" : "正在切换模组灰阶…") {
+    func prepareChannel() {
+        guard channel == nil else { return }
+        perform("正在检测模组控制通道…") {
             var connection: UInt32 = 0
             let driver = TB4117Connect(&connection)
             defer { TB4117Close(connection) }
-            guard driver.hostStatus == 0 else { return Self.connectionError(driver.hostStatus) }
-            let read = await Self.request(connection, field: .palette)
-            guard let newValue, read.status == 0, read.writable != 0, read.value != newValue else { return read }
-            return await Self.request(connection, field: .palette, value: newValue, transport: read.transport)
-        } complete: { result in
-            self.store(.palette, result)
-            if let newValue {
-                let success = result.status == 0 && result.value == newValue
-                let label = newValue == 1 ? "白热" : "黑热"
-                self.notice = Notice(text: success ? "模组已切到\(label)" : Self.describe(.palette, result), isError: !success)
-            }
+            guard driver.hostStatus == 0 else { return (Self.channelError(driver.hostStatus), Self.connectionError(driver.hostStatus)) }
+            let probe = TB4117CheckThermalChannel(connection, 0)
+            return (probe, await Self.request(connection, field: .palette))
+        } complete: { probe, palette in
+            self.channel = probe
+            self.store(.palette, palette)
         }
     }
 
     var report: String {
-        CameraField.allCases.compactMap { field in
+        var lines = CameraField.allCases.compactMap { field in
             values[field].map { Self.describe(field, $0) }
-        }.joined(separator: "\n")
+        }
+        if let channel {
+            let declared = channel.flags & UInt32(TB4117ChannelDeclaredUnit) != 0 ? "描述符已列出" : "描述符未列出"
+            let route = channel.flags & UInt32(TB4117ChannelInterfaceTransport) != 0 ? "控制接口" : "设备端点"
+            let attempted = channel.flags & UInt32(TB4117ChannelTriedInterface) != 0 ? " · 已尝试控制接口" : ""
+            let stage = channel.stage == UInt32(TB4117SnapshotCheckVersion) ? "GET_CUR" : "GET_LEN"
+            lines.insert(String(format: "ThermalV2 · %@ · %@%@ · wIndex 0x%04X · %@ sel4 · 请求 %u 回包 %u 声明 %u · 版本 0x%08X · 首次 0x%08X 最终 0x%08X",
+                                declared, route, attempted, channel.index, stage, channel.requested, channel.received,
+                                channel.length, channel.version, channel.firstStatus, channel.status), at: 0)
+        }
+        return lines.joined(separator: "\n")
     }
 
     func reset() {
@@ -133,13 +131,20 @@ final class ThermalControlModel {
         notice = nil
         flipValue = nil
         geometryUnconfirmed = false
+        channel = nil
     }
 
-    func load() {
+    func load() { load(retryChannel: true) }
+
+    fileprivate func loadOnAppear() { load(retryChannel: false) }
+
+    private func load(retryChannel: Bool) {
         perform("正在读取模组设置…") {
             var connection: UInt32 = 0
             let driver = TB4117Connect(&connection)
             defer { TB4117Close(connection) }
+            let probe = driver.hostStatus == 0 ? TB4117CheckThermalChannel(connection, retryChannel ? 1 : 0) :
+                Self.channelError(driver.hostStatus)
             var readings: [(CameraField, TB4117ControlResult)] = []
             for field in CameraField.allCases {
                 let result = if driver.hostStatus == 0 {
@@ -149,8 +154,9 @@ final class ThermalControlModel {
                 }
                 readings.append((field, result))
             }
-            return readings
-        } complete: { readings in
+            return (probe, readings)
+        } complete: { probe, readings in
+            self.channel = probe
             for (field, result) in readings { self.store(field, result) }
         }
     }
@@ -202,6 +208,12 @@ final class ThermalControlModel {
         var result = TB4117ControlResult()
         result.status = status
         result.deviceError = UInt32.max
+        return result
+    }
+
+    private nonisolated static func channelError(_ status: UInt32) -> TB4117ChannelDiagnostics {
+        var result = TB4117ChannelDiagnostics()
+        result.status = status
         return result
     }
 
@@ -259,7 +271,7 @@ struct ThermalControls: View {
     let onDiagnostics: () -> Void
     @State private var more = false
 
-    private var canEdit: Bool { deviceReady && !busy && model.operation == nil }
+    private var canEdit: Bool { deviceReady && !busy && !recording && model.operation == nil }
     private var needsSettings: Bool { canEdit && model.values[.brightness] == nil }
 
     var body: some View {
@@ -273,6 +285,9 @@ struct ThermalControls: View {
                 }
                 if !deviceReady {
                     Text("连接 TB‑4117 后读取模组参数。").foregroundStyle(ThermalTheme.muted)
+                } else if let channel = model.channel, channel.status != 0 {
+                    Text("模组控制通道暂不可用。取景页的本地亮度、对比度和配色仍可调节。")
+                        .font(.footnote).foregroundStyle(ThermalTheme.muted)
                 }
                 if let operation = model.operation { ProgressView(operation).font(.footnote) }
                 if let notice = model.notice { ThermalNotice(message: notice.text, isError: notice.isError) }
@@ -298,7 +313,7 @@ struct ThermalControls: View {
         .frame(idealWidth: 410, minHeight: 300, idealHeight: 475)
         .background(ThermalTheme.canvas)
         .task(id: needsSettings) {
-            if needsSettings { model.load() }
+            if needsSettings { model.loadOnAppear() }
         }
         .scrollDismissesKeyboard(.interactively)
     }

@@ -20,94 +20,167 @@ struct CameraFrame: Sendable {
     var size: FusionImageSize { FusionImageSize(width: image.width, height: image.height) }
 }
 
+struct CameraOriginals: Sendable {
+    let rear: CGImage
+    let thermal: CGImage
+
+    func frames(at frame: CameraFrame) -> [CameraFrame] {
+        [CameraFrame(image: rear, mode: .rear, time: frame.time, arrival: frame.arrival),
+         CameraFrame(image: thermal, mode: .thermal, time: frame.time, arrival: frame.arrival)]
+    }
+}
+
+struct CameraCaptureGroup: Identifiable, Sendable {
+    let id: URL
+    let files: [URL]
+    let date: Date
+
+    var primary: URL? { files.first { $0.lastPathComponent.hasPrefix("01-") } ?? (files.count == 1 ? files.first : nil) }
+    var video: Bool { files.first?.pathExtension == "mp4" }
+
+    static func title(for url: URL) -> String {
+        let name = url.deletingPathExtension().lastPathComponent
+        if name.hasPrefix("02-") { return "后摄原片" }
+        if name.hasPrefix("03-") { return "热像原片" }
+        if name.hasPrefix("01-") { return String(name.dropFirst(3)) }
+        return "成片"
+    }
+}
+
+private struct CaptureFolder: Sendable {
+    let staging: URL
+    let final: URL
+
+    init() throws {
+        let name = "TB4117-\(Date.now.formatted(.iso8601.year().month().day().time(includingFractionalSeconds: true).dateSeparator(.omitted).timeSeparator(.omitted)))-\(UUID().uuidString.prefix(8))"
+        let root = Self.root
+        final = root.appending(path: name, directoryHint: .isDirectory)
+        staging = root.appending(path: ".\(name)-pending", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+    }
+
+    static var root: URL { .applicationSupportDirectory.appending(path: "CameraCaptures", directoryHint: .isDirectory) }
+
+    func destinations(mode: CameraMode, ext: String, originals: Bool) -> [URL] {
+        let names = originals ? ["01-\(mode.rawValue)成片", "02-后摄原片", "03-热像原片"] : ["01-\(mode.rawValue)成片"]
+        return names.map { staging.appending(path: "\($0).\(ext)") }
+    }
+
+    func publish() throws -> CameraCaptureGroup {
+        try FileManager.default.moveItem(at: staging, to: final)
+        guard let item = Self.group(at: final) else { throw CameraMediaError.empty }
+        return item
+    }
+
+    func discard() { try? FileManager.default.removeItem(at: staging) }
+
+    static func recent() -> [CameraCaptureGroup] {
+        let items = try? FileManager.default.contentsOfDirectory(at: root,
+            includingPropertiesForKeys: [.isDirectoryKey, .creationDateKey], options: .skipsHiddenFiles)
+        return (items ?? []).compactMap(group(at:)).sorted { $0.date > $1.date }
+    }
+
+    private static func group(at url: URL) -> CameraCaptureGroup? {
+        let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .creationDateKey])
+        let created = values?.creationDate ?? .distantPast
+        let files: [URL]
+        if values?.isDirectory == true {
+            files = ((try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil,
+                                                                     options: .skipsHiddenFiles)) ?? []).filter(isMedia)
+        } else {
+            files = isMedia(url) ? [url] : []
+        }
+        guard !files.isEmpty else { return nil }
+        return CameraCaptureGroup(id: url, files: files.sorted { $0.lastPathComponent < $1.lastPathComponent }, date: created)
+    }
+
+    private static func isMedia(_ url: URL) -> Bool { url.pathExtension == "jpg" || url.pathExtension == "mp4" }
+}
+
 @MainActor
 @Observable
 final class CameraMedia {
-    enum Phase: Equatable {
-        case idle, starting, recording, finishing
-    }
+    enum Phase: Equatable { case idle, starting, recording, finishing }
 
     private(set) var phase = Phase.idle
     private(set) var notice: String?
-    private(set) var exportURLs: [URL] = CameraMedia.pendingFiles()
+    private(set) var groups = CaptureFolder.recent()
     private(set) var recordingStarted: ContinuousClock.Instant?
     private(set) var audioActive = false
     private(set) var takingPhoto = false
+    private(set) var recordingOriginals = false
 
-    @ObservationIgnored private var movie: MovieFileWriter?
+    @ObservationIgnored private var movie: MovieRecording?
     @ObservationIgnored private var microphone: CameraMicrophone?
     @ObservationIgnored private var healthCheck: Task<Void, Never>?
     @ObservationIgnored private var request = UUID()
     @ObservationIgnored private var lastInput: ContinuousClock.Instant?
-    @ObservationIgnored private var lastSceneTime = -Double.infinity
 
     var locked: Bool { phase != .idle }
 
-    func takePhoto(_ frame: CameraFrame) {
+    func takePhoto(_ frame: CameraFrame, originals: CameraOriginals? = nil) {
         guard !takingPhoto else { return }
         takingPhoto = true
         notice = nil
         Task {
             defer { takingPhoto = false }
             do {
-                let url = try Self.fileURL("jpg")
-                try await Task.detached(priority: .userInitiated) {
-                    guard let jpeg = FusionRenderer.jpeg(frame.image) else { throw CameraMediaError.image }
-                    try jpeg.write(to: url, options: .atomic)
+                let group = try await Task.detached(priority: .userInitiated) {
+                    let folder = try CaptureFolder()
+                    do {
+                        let images = [frame] + (originals?.frames(at: frame) ?? [])
+                        for (image, url) in zip(images, folder.destinations(mode: frame.mode, ext: "jpg", originals: originals != nil)) {
+                            guard let jpeg = FusionRenderer.jpeg(image.image) else { throw CameraMediaError.image }
+                            try jpeg.write(to: url, options: .atomic)
+                        }
+                        return try folder.publish()
+                    } catch {
+                        folder.discard()
+                        throw error
+                    }
                 }.value
-                await saveToPhotos(url, type: .photo)
+                await add(group, type: .photo)
             } catch {
                 notice = "拍照失败 · \(error.localizedDescription)"
             }
         }
     }
 
-    func start(_ frame: CameraFrame, microphone enabled: Bool) {
+    func start(_ frame: CameraFrame, microphone enabled: Bool, originals: CameraOriginals? = nil) {
         guard phase == .idle, frame.live else { return }
         let ticket = UUID()
         request = ticket
         phase = .starting
         notice = nil
+        recordingOriginals = originals != nil
         Task {
             let permitted = enabled ? await AVCaptureDevice.requestAccess(for: .audio) : false
             guard request == ticket, phase == .starting else { return }
             do {
-                let url = try Self.fileURL("mp4")
-                let writer = try MovieFileWriter(url: url, mode: frame.mode, size: frame.size, withAudio: permitted)
+                var recording = try MovieRecording(frame: frame, originals: originals, withAudio: permitted)
                 var audio: CameraMicrophone?
                 if permitted {
-                    let mic = CameraMicrophone { [weak writer] packet in writer?.offerAudio(packet) }
-                    if await mic.start() {
-                        audio = mic
-                    } else {
-                        mic.stop()
-                        notice = "麦克风不可用，正在静音录像。"
-                    }
-                } else if enabled {
-                    notice = "麦克风未授权，正在静音录像。"
+                    let input = CameraMicrophone { [weak recording] packet in recording?.offerAudio(packet) }
+                    if await input.start() { audio = input }
+                    else { input.stop() }
                 }
-                guard request == ticket, phase == .starting else {
-                    audio?.stop()
-                    writer.cancel()
-                    return
-                }
+                guard request == ticket, phase == .starting else { audio?.stop(); recording.cancel(); return }
                 if permitted && audio == nil {
-                    writer.cancel()
-                    movie = try MovieFileWriter(url: Self.fileURL("mp4"), mode: frame.mode, size: frame.size, withAudio: false)
-                } else {
-                    movie = writer
+                    recording.cancel()
+                    recording = try MovieRecording(frame: frame, originals: originals, withAudio: false)
                 }
+                if enabled && audio == nil { notice = "麦克风不可用，正在静音录像。" }
+                movie = recording
                 microphone = audio
                 audioActive = audio != nil
                 recordingStarted = .now
                 lastInput = .now
-                lastSceneTime = -Double.infinity
                 phase = .recording
                 healthCheck = Task {
                     while !Task.isCancelled, phase == .recording {
                         try? await Task.sleep(for: .milliseconds(200))
                         guard !Task.isCancelled, request == ticket, phase == .recording else { return }
-                        if let lastInput, lastInput.duration(to: .now) > .seconds(1) {
+                        if movie?.failed == true || (lastInput.map { $0.duration(to: .now) > .seconds(1) } ?? false) {
                             finish(reason: "画面中断，已结束录像。")
                             return
                         }
@@ -115,20 +188,16 @@ final class CameraMedia {
                 }
             } catch {
                 phase = .idle
+                recordingOriginals = false
                 notice = "无法开始录像 · \(error.localizedDescription)"
             }
         }
     }
 
-    func offer(_ frame: CameraFrame) {
-        guard phase == .recording, let movie, frame.live, frame.mode == movie.mode,
-              frame.time > lastSceneTime else { return }
-        if movie.offerVideo(frame) {
-            lastSceneTime = frame.time
-            lastInput = .now
-        } else if movie.failed {
-            finish()
-        }
+    func offer(_ frame: CameraFrame, originals: CameraOriginals? = nil) {
+        guard phase == .recording, frame.live, let movie else { return }
+        if movie.offer(frame, originals: recordingOriginals ? originals : nil) { lastInput = .now }
+        else if movie.failed { finish(reason: "录像编码中断。") }
     }
 
     func finish(reason: String? = nil) {
@@ -140,10 +209,8 @@ final class CameraMedia {
         microphone = nil
         recordingStarted = nil
         audioActive = false
-        guard let writer = movie else {
-            phase = .idle
-            return
-        }
+        recordingOriginals = false
+        guard let recording = movie else { phase = .idle; return }
         movie = nil
         phase = .finishing
         let background = UIApplication.shared.beginBackgroundTask(withName: "保存 TB4117 录像", expirationHandler: nil)
@@ -153,53 +220,114 @@ final class CameraMedia {
                 if background != .invalid { UIApplication.shared.endBackgroundTask(background) }
             }
             do {
-                let url = try await writer.finish()
-                await saveToPhotos(url, type: .video, prefix: reason)
+                let item = try await recording.finish()
+                let prefix = (reason ?? "") + (item.files.count < recording.fileCount ? "已保留成功录制的文件。" : "")
+                await add(item, type: .video, prefix: prefix)
             } catch {
                 notice = "录像保存失败 · \(error.localizedDescription)"
             }
         }
     }
 
-    func exportCompleted(_ source: URL) {
-        try? FileManager.default.removeItem(at: source)
-        exportURLs = Self.pendingFiles()
-        notice = "已存到文件。"
-    }
-
-    private func saveToPhotos(_ url: URL, type: PHAssetResourceType, prefix: String? = nil) async {
+    private func add(_ group: CameraCaptureGroup, type: PHAssetResourceType, prefix: String = "") async {
+        groups.insert(group, at: 0)
+        guard let primary = group.primary, primary.lastPathComponent.hasPrefix("01-") else {
+            notice = prefix + "已保存到最近拍摄。"
+            return
+        }
         let authorized = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         if authorized == .authorized || authorized == .limited {
             do {
                 try await PHPhotoLibrary.shared().performChanges {
-                    PHAssetCreationRequest.forAsset().addResource(with: type, fileURL: url, options: nil)
+                    PHAssetCreationRequest.forAsset().addResource(with: type, fileURL: primary, options: nil)
                 }
-                try? FileManager.default.removeItem(at: url)
-                notice = (prefix ?? "") + "已存到照片。"
+                notice = prefix + (group.files.count > 1 ? "成片已存到照片，原片在最近拍摄。" : "已存到照片。")
                 return
             } catch {
-                notice = (prefix ?? "") + "照片保存失败，可从相机页存到文件。"
+                notice = prefix + "照片图库保存失败，文件在最近拍摄。"
+                return
             }
-        } else {
-            notice = (prefix ?? "") + "已保留拍摄文件，可从相机页存到文件。"
         }
-        exportURLs = Self.pendingFiles()
+        notice = prefix + "文件已保留在最近拍摄。"
+    }
+}
+
+private final class MovieRecording: @unchecked Sendable {
+    private let folder: CaptureFolder
+    private let queue: DispatchQueue
+    private let writers: [MovieFileWriter]
+    private let armedAt: Double
+    private let guardLock = NSLock()
+    private var pending = 0
+    private var closed = false
+    private var problem = false
+    private var newest = -Double.infinity
+
+    var fileCount: Int { writers.count }
+    var failed: Bool { guardLock.withLock { problem } || writers.contains(where: \.failed) }
+
+    init(frame: CameraFrame, originals: CameraOriginals?, withAudio: Bool) throws {
+        let folder = try CaptureFolder()
+        let queue = DispatchQueue(label: "com.jiangnangenius.tb4117.clip", qos: .userInitiated)
+        let sources = [frame] + (originals?.frames(at: frame) ?? [])
+        let urls = folder.destinations(mode: frame.mode, ext: "mp4", originals: originals != nil)
+        do {
+            writers = try zip(sources.indices, sources).map { index, source in
+                try MovieFileWriter(url: urls[index], mode: source.mode, size: source.size,
+                                    withAudio: index == 0 && withAudio, queue: queue)
+            }
+        } catch {
+            folder.discard()
+            throw error
+        }
+        self.folder = folder
+        self.queue = queue
+        armedAt = CaptureClock.now
     }
 
-    static func fileURL(_ ext: String) throws -> URL {
-        let folder = URL.applicationSupportDirectory.appending(path: "CameraCaptures", directoryHint: .isDirectory)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let stamp = Date.now.formatted(.iso8601.year().month().day().time(includingFractionalSeconds: true)
-            .dateSeparator(.omitted).timeSeparator(.omitted))
-        return folder.appending(path: "TB4117-\(stamp)-\(UUID().uuidString.prefix(6)).\(ext)")
+    func offer(_ frame: CameraFrame, originals: CameraOriginals?) -> Bool {
+        guard frame.time.isFinite, frame.time >= armedAt else { return false }
+        let sources = [frame] + (originals?.frames(at: frame) ?? [])
+        guard sources.count == writers.count, zip(writers, sources).allSatisfy({ $0.accepts($1) }) else { return false }
+        return guardLock.withLock {
+            guard !closed, !problem, pending < 3, frame.time > newest else { return false }
+            newest = frame.time
+            pending += 1
+            queue.async {
+                defer { self.guardLock.withLock { self.pending -= 1 } }
+                let time = CMTime(seconds: frame.time, preferredTimescale: 60_000)
+                var pixels: [CVPixelBuffer] = []
+                for (writer, source) in zip(self.writers, sources) {
+                    guard let buffer = writer.prepare(source.image, at: time) else { return }
+                    pixels.append(buffer)
+                }
+                // Queue one accepted frame set for all files. Backpressure drops the whole set.
+                for (writer, buffer) in zip(self.writers, pixels) {
+                    if !writer.append(buffer, at: time) { self.guardLock.withLock { self.problem = true } }
+                }
+            }
+            return true
+        }
     }
 
-    private static func pendingFiles() -> [URL] {
-        let folder = URL.applicationSupportDirectory.appending(path: "CameraCaptures", directoryHint: .isDirectory)
-        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil,
-                                                                  options: .skipsHiddenFiles)) ?? []
-        return files.filter { $0.pathExtension == "jpg" || $0.pathExtension == "mp4" }
-            .sorted { $0.lastPathComponent > $1.lastPathComponent }
+    func offerAudio(_ packet: CMSampleBuffer) { writers.first?.offerAudio(packet) }
+
+    func finish() async throws -> CameraCaptureGroup {
+        guardLock.withLock { closed = true }
+        let results = await withTaskGroup(of: Bool.self) { group in
+            for writer in writers { group.addTask { (try? await writer.finish()) != nil } }
+            var saved = false
+            for await result in group { saved = saved || result }
+            return saved
+        }
+        guard results else { folder.discard(); throw CameraMediaError.empty }
+        return try folder.publish()
+    }
+
+    func cancel() {
+        guardLock.withLock { closed = true }
+        for writer in writers { writer.cancel() }
+        queue.async { self.folder.discard() }
     }
 }
 
@@ -221,7 +349,7 @@ final class MovieFileWriter: @unchecked Sendable {
     private let url: URL
     private let stagingURL: URL
     private let size: FusionImageSize
-    private let queue = DispatchQueue(label: "com.jiangnangenius.tb4117.movie-writer", qos: .userInitiated)
+    private let queue: DispatchQueue
     private let writer: AVAssetWriter
     private let input: AVAssetWriterInput
     private let adaptor: AVAssetWriterInputPixelBufferAdaptor
@@ -240,7 +368,9 @@ final class MovieFileWriter: @unchecked Sendable {
 
     var failed: Bool { gate.withLock { hasError } }
 
-    init(url: URL, mode: CameraMode, size: FusionImageSize, withAudio: Bool) throws {
+    init(url: URL, mode: CameraMode, size: FusionImageSize, withAudio: Bool,
+         queue: DispatchQueue = DispatchQueue(label: "com.jiangnangenius.tb4117.movie-writer", qos: .userInitiated)) throws {
+        self.queue = queue
         let width = size.width & ~1, height = size.height & ~1
         guard width >= 16, height >= 16 else { throw CameraMediaError.video }
         self.url = url
@@ -281,8 +411,7 @@ final class MovieFileWriter: @unchecked Sendable {
 
     @discardableResult
     func offerVideo(_ frame: CameraFrame) -> Bool {
-        guard (frame.image.width & ~1) == size.width, (frame.image.height & ~1) == size.height,
-              frame.mode == mode, frame.time.isFinite, frame.time >= armedAt else { return false }
+        guard accepts(frame), frame.time.isFinite, frame.time >= armedAt else { return false }
         return gate.withLock {
             guard !sealed, !hasError, videoQueueCount < 3 else { return false }
             videoQueueCount += 1
@@ -353,40 +482,52 @@ final class MovieFileWriter: @unchecked Sendable {
         try? FileManager.default.removeItem(at: stagingURL)
     }
 
+    fileprivate func accepts(_ frame: CameraFrame) -> Bool {
+        (frame.image.width & ~1) == size.width && (frame.image.height & ~1) == size.height && frame.mode == mode
+    }
+
     private func appendVideo(_ frame: CameraFrame) {
         let time = CMTime(seconds: frame.time, preferredTimescale: 60_000)
-        if lastTime.isNumeric, CMTimeCompare(time, lastTime) <= 0 { return }
+        if let pixels = prepare(frame.image, at: time) { _ = append(pixels, at: time) }
+    }
+
+    fileprivate func prepare(_ image: CGImage, at time: CMTime) -> CVPixelBuffer? {
+        if lastTime.isNumeric, CMTimeCompare(time, lastTime) <= 0 { return nil }
         if firstTime == nil {
             guard writer.startWriting() else {
                 gate.withLock { hasError = true }
-                return
+                return nil
             }
             writer.startSession(atSourceTime: time)
             firstTime = time
         }
-        guard input.isReadyForMoreMediaData, let pool = adaptor.pixelBufferPool else { return }
+        guard input.isReadyForMoreMediaData, let pool = adaptor.pixelBufferPool else { return nil }
         var pixels: CVPixelBuffer?
-        guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pixels) == kCVReturnSuccess, let pixels else { return }
+        guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pixels) == kCVReturnSuccess, let pixels else { return nil }
         CVPixelBufferLockBaseAddress(pixels, [])
         let drawn: Bool
         if let base = CVPixelBufferGetBaseAddress(pixels),
            let canvas = CGContext(data: base, width: size.width, height: size.height, bitsPerComponent: 8,
                                   bytesPerRow: CVPixelBufferGetBytesPerRow(pixels), space: FusionBitmap.colorSpace,
                                   bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue) {
-            canvas.draw(frame.image, in: CGRect(x: 0, y: 0, width: size.width, height: size.height))
+            canvas.draw(image, in: CGRect(x: 0, y: 0, width: size.width, height: size.height))
             drawn = true
         } else {
             drawn = false
         }
         CVPixelBufferUnlockBaseAddress(pixels, [])
-        guard drawn else { return }
+        return drawn ? pixels : nil
+    }
+
+    fileprivate func append(_ pixels: CVPixelBuffer, at time: CMTime) -> Bool {
         if adaptor.append(pixels, withPresentationTime: time) {
             lastTime = time
             count += 1
             flushAudio(until: time)
-        } else if writer.status == .failed {
-            gate.withLock { hasError = true }
+            return true
         }
+        if writer.status == .failed { gate.withLock { hasError = true } }
+        return false
     }
 
     private func flushAudio(until end: CMTime) {
@@ -459,13 +600,13 @@ private final class CameraMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
 }
 
 struct CameraFileExport: UIViewControllerRepresentable {
-    let url: URL
+    let urls: [URL]
     let onSaved: () -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(onSaved: onSaved) }
 
     func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        let picker = UIDocumentPickerViewController(forExporting: [url], asCopy: true)
+        let picker = UIDocumentPickerViewController(forExporting: urls, asCopy: true)
         picker.delegate = context.coordinator
         return picker
     }

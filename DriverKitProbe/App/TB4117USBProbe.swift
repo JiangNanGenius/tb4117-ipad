@@ -97,11 +97,13 @@ struct ThermalWorkspace: View {
                 }
                 VStack(spacing: 0) {
                     if !sidebar { compactHeader }
-                    if page == .camera {
+                    if page == .camera || page == .alignment {
                         ThermalCamera(session: session, deviceControls: controls, media: media, orientation: orientationBinding,
                                       uprightOSD: $uprightOSD, useMountPreset: useMountPreset, running: thermalEnabled,
+                                      calibrating: page == .alignment, width: contentWidth, height: geometry.size.height,
                                       onStartThermal: startThermal, onStopThermal: pauseThermal,
                                       onCalibration: { page = .alignment }, onDiagnostics: { page = .diagnostics },
+                                      onFusion: { page = .camera },
                                       onSettings: openDriverSettings)
                             .padding(.horizontal, contentWidth >= 680 ? 22 : 12)
                             .padding(.vertical, contentWidth >= 680 ? 16 : 10)
@@ -130,6 +132,9 @@ struct ThermalWorkspace: View {
         .task(id: session.previewRequest) {
             if let request = session.previewRequest { await session.runPreview(request) }
         }
+        .task(id: session.phase == .live ? session.previewRequest : nil) {
+            if session.phase == .live { controls.prepareChannel() }
+        }
         .task(id: scenePhase == .active && thermalEnabled) {
             if scenePhase == .active && thermalEnabled { await followUSBDevice() }
         }
@@ -157,13 +162,8 @@ struct ThermalWorkspace: View {
     @ViewBuilder
     private func screen(width: CGFloat, height: CGFloat) -> some View {
         switch page {
-        case .camera:
+        case .camera, .alignment:
             EmptyView()
-        case .alignment:
-            ThermalAlignment(session: session, width: width, height: height, orientation: thermalOrientation,
-                             uprightOSD: uprightOSD, useMountPreset: useMountPreset, hardwareFlip: controls.flipValue ?? lastHardwareFlip,
-                             onStartThermal: startThermal, onSettings: openDriverSettings,
-                             onFusion: { page = .camera })
         case .measurement:
             ThermalMeasurement(session: session, orientation: thermalOrientation, uprightOSD: uprightOSD,
                                wide: width >= 790 && !dynamicType.isAccessibilitySize,

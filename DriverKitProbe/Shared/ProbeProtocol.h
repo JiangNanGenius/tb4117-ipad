@@ -14,12 +14,33 @@ enum {
     TB4117CaptureThermalDetailed = 6,
     TB4117CameraSettingDetailed = 7,
     TB4117ReadTemperatures = 8,
+    TB4117ProbeThermalChannel = 9,
     TB4117UserClientMethodCount,
     TB4117StreamProtocolMinimum = 2,
-    TB4117DriverProtocolVersion = 3,
+    TB4117DriverProtocolVersion = 4,
     TB4117PayloadCapacity = 65536,
     TB4117ThermalCapacity = 512 * 1024,
     TB4117VideoProfileCount = 6
+};
+
+enum {
+    TB4117ChannelStatus,
+    TB4117ChannelStage,
+    TB4117ChannelIndex,
+    TB4117ChannelRequestSize,
+    TB4117ChannelTransferSize,
+    TB4117ChannelAdvertisedSize,
+    TB4117ChannelVersionWord,
+    TB4117ChannelFirstStatus,
+    TB4117ChannelFlags,
+    TB4117ChannelResultCount
+};
+
+enum {
+    TB4117ChannelDeclaredUnit = 1,
+    TB4117ChannelDeclaredSelectors = 2,
+    TB4117ChannelInterfaceTransport = 4,
+    TB4117ChannelTriedInterface = 8
 };
 
 enum {

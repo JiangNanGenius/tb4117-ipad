@@ -7,142 +7,126 @@ struct ThermalAlignment: View {
     let height: CGFloat
     let orientation: ThermalOrientation
     let uprightOSD: Bool
-    @Binding var useMountPreset: Bool
     let hardwareFlip: Int?
+    let running: Bool
+    let pair: FusionViewPair?
+    let processed: CameraFrame?
+    let latestRear: FusionFrame?
+    let rearProblem: String?
+    let needsPermission: Bool
     let onStartThermal: () -> Void
     let onSettings: () -> Void
-    var onFusion: () -> Void = {}
+    let onFusion: () -> Void
 
-    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicType
     @AppStorage("tb4117.fusionCalibration") private var saved = ""
     @AppStorage("tb4117.savedCalibrationFlip") private var savedCalibrationFlip: Int?
-    @AppStorage("tb4117.mountReferenceFlip") private var mountReferenceFlip: Int?
     @AppStorage("tb4117.mountAlignmentDistance") private var mountDistance = FusionMountDistance.room
-    @AppStorage("tb4117.automaticThermalLag") private var automaticLag: Int?
+    @AppStorage("tb4117.fusionDistanceProfile") private var profileCode = ""
+    @AppStorage("tb4117.fusionColorStrength") private var strength = 0.65
+    @AppStorage("tb4117.fusionColorStyle") private var style = FusionColorStyle.amber
     @AppStorage("tb4117.manualThermalLag") private var manualLag: Int?
-    @State private var rearRequested = false
-    @State private var latestRear: FusionFrame?
-    @State private var rearHistory: [FusionFrame] = []
-    @State private var rearStatus = "等待启动后摄。"
-    @State private var needsPermission = false
     @State private var frozen: FrozenPair?
     @State private var takingSnapshot = false
     @State private var rearPoints: [FusionPixel] = []
     @State private var thermalPoints: [FusionPixel] = []
     @State private var draft: FusionCalibration?
-    @State private var savedFit: FusionCalibration?
+    @State private var draftAnchor: FusionDistanceProfile.Anchor?
+    @State private var draftImage: CGImage?
+    @State private var stage: DistanceStage?
+    @State private var nearAnchor: FusionDistanceProfile.Anchor?
     @State private var mirror = false
     @State private var showOverlay = false
-    @State private var opacity = 0.50
     @State private var notice: (message: String, failed: Bool)?
     @State private var importing = false
     @State private var importCode = ""
 
-    private struct FrozenPair {
+    private enum DistanceStage {
+        case near, far
+
+        var instruction: String {
+            switch self {
+            case .near: "近处 · 将带有四个清楚轮廓的物体放在约 0.5 米处。"
+            case .far: "远处 · 保持模组安装位置，在约 2 米处选取同一物体的四个位置。"
+            }
+        }
+    }
+
+    private struct FrozenPair: Sendable {
         let rear: FusionFrame
         let thermal: FusionFrame
-        let thermalStill: Bool
-        var delayMilliseconds = 0
-
-        var timingLabel: String {
-            if thermalStill { return "热像来自本次测温快照" }
-            let residual = abs((thermal.captureTime - rear.captureTime) * 1000 - Double(delayMilliseconds))
-            return "配对残差 \(residual.formatted(.number.precision(.fractionLength(0)))) ms"
-        }
+        let geometry: FusionViewGeometry?
+        let image: CGImage?
+        let residual: Double?
     }
 
-    private var rear: FusionFrame? { frozen?.rear ?? latestRear }
-    private var thermal: FusionFrame? { frozen?.thermal ?? session.fusionFrame }
-    private var usingRear: Bool { rearRequested && frozen == nil }
-    private var mountPreset: FusionCalibration? {
-        useMountPreset && (mountReferenceFlip == nil || hardwareFlip == mountReferenceFlip) ? mountDistance.fit : nil
-    }
     private var delay: Int { session.appliedFusionLag }
-    private var lagFit: FusionCalibration? {
-        usingRear && session.phase == .live && manualLag == nil ? activeFit : nil
-    }
-
-    private var activeFit: FusionCalibration? {
-        guard let rear, let thermal else { return nil }
-        let reference = savedCalibrationFlip ?? mountReferenceFlip
-        let savedForFlip = reference == nil || reference == hardwareFlip ? savedFit : nil
-        let choices = mountDistance == .near ? [draft, mountPreset, savedForFlip] : [draft, savedForFlip, mountPreset]
-        return choices.compactMap { $0 }.first {
-            $0.matches(rear: rear.size, thermal: thermal.size)
-        }
+    private var rear: FusionFrame? { frozen?.rear ?? pair?.rear ?? latestRear }
+    private var thermal: FusionFrame? { frozen?.thermal ?? pair?.thermal ?? session.fusionFrame }
+    private var geometry: FusionViewGeometry? { frozen.map(\.geometry) ?? pair?.geometry }
+    private var activeFit: FusionCalibration? { draft ?? geometry?.fit }
+    private var overlay: CGImage? {
+        if draft != nil { return draftImage }
+        if let frozen { return frozen.image }
+        guard let pair, let processed, processed.arrival == pair.thermal.arrival else { return nil }
+        return processed.image
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             ThermalHeading(title: "后摄校准") { mainAction }
-            if let frozen {
-                Text("两路已定格 · \(frozen.timingLabel)")
-                    .font(.footnote.monospacedDigit())
-                    .foregroundStyle(ThermalTheme.muted)
+            if let stage {
+                HStack {
+                    Text(stage.instruction).foregroundStyle(ThermalTheme.text)
+                    Spacer(minLength: 10)
+                    Button("取消双距离", action: cancelProfile).buttonStyle(ThermalActionStyle())
+                }
             } else {
                 Text("将模组固定在 iPad 后摄旁，朝向同一个静止目标。")
-                    .font(.subheadline)
-                    .foregroundStyle(ThermalTheme.muted)
+                    .font(.subheadline).foregroundStyle(ThermalTheme.muted)
             }
-            if let fit = activeFit, let rear, let thermal {
+            Text(pairLabel).font(.footnote.monospacedDigit()).foregroundStyle(ThermalTheme.muted)
+            if overlay != nil || showOverlay {
                 Picker("显示方式", selection: $showOverlay) {
                     Text("双画面").tag(false)
-                    Text("叠加预览").tag(true)
+                    Text("成片预览").tag(true)
                 }
-                .pickerStyle(.segmented)
-                .frame(maxWidth: 320)
-                if showOverlay {
-                    overlayPanel(rear: rear, thermal: thermal, fit: fit)
-                } else {
-                    sourcePanels
-                }
-            } else {
-                sourcePanels
+                .pickerStyle(.segmented).frame(maxWidth: 320)
+                .accessibilityIdentifier("alignment.display")
             }
+            if showOverlay { overlayPanel } else { sourcePanels }
             if frozen != nil { calibrationActions }
             if let fit = activeFit { parameters(fit) }
             synchronizationPanel
             if let notice { ThermalNotice(message: notice.message, isError: notice.failed) }
         }
-        .task(id: usingRear) {
-            if usingRear { await receiveRear() }
-        }
-        .task(id: lagFit) {
-            if let fit = lagFit { await trackLag(fit) }
-        }
         .task(id: takingSnapshot) {
             if takingSnapshot { await freezeSnapshot() }
         }
-        .onChange(of: saved, initial: true) { _, updated in
-            savedFit = FusionCalibration.parse(updated)
-        }
-        .onChange(of: scenePhase) { _, newPhase in
-            if newPhase == .background {
-                rearRequested = false
-                latestRear = nil
-                rearHistory = []
-            }
-        }
+        .task(id: draft) { await renderDraft() }
         .sheet(isPresented: $importing) { importSheet }
+    }
+
+    private var pairLabel: String {
+        if let frozen {
+            return frozen.residual.map { "已定格 · 配对残差 \($0.formatted(.number.precision(.fractionLength(0)))) ms" } ?? "已定格测温快照 · 静止场景"
+        }
+        guard let pair else { return "等待同步帧" }
+        return "同步配对 · 补偿 \(pair.lagMilliseconds) ms · 残差 \(pair.residualMilliseconds.formatted(.number.precision(.fractionLength(0)))) ms"
     }
 
     @ViewBuilder
     private var mainAction: some View {
         if frozen != nil {
-            Button("返回实时", systemImage: "play.fill") {
-                frozen = nil
-                rearPoints = []
-                thermalPoints = []
-                start()
-            }
-            .buttonStyle(ThermalActionStyle())
-        } else if rearRequested {
+            Button("返回实时", systemImage: "play.fill", action: resumeLive).buttonStyle(ThermalActionStyle())
+        } else if running {
             Button(takingSnapshot ? "正在读取快照…" : "定格双画面", systemImage: "pause.fill", action: freeze)
                 .buttonStyle(ThermalActionStyle(prominent: true))
-                .disabled(rear == nil || (thermal == nil && session.phase != .snapshot) || session.capturing || takingSnapshot)
+                .disabled((pair == nil && (stage != nil || session.phase != .snapshot || latestRear == nil)) ||
+                          session.capturing || takingSnapshot)
+                .accessibilityIdentifier("alignment.freeze")
         } else {
-            Button("开始校准", systemImage: "camera", action: start)
+            Button("开始校准", systemImage: "camera", action: onStartThermal)
                 .buttonStyle(ThermalActionStyle(prominent: true))
         }
     }
@@ -152,116 +136,74 @@ struct ThermalAlignment: View {
         let layout = wide ? AnyLayout(HStackLayout(alignment: .top, spacing: 12)) :
             AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
         let panelHeight = min(310, max(180, height * (wide ? 0.43 : 0.28)))
+        let maxPoints = stage == nil ? 2 : 4
         return layout {
             AlignmentSource(title: "iPad 后摄", symbol: "camera", frame: rear, height: panelHeight,
-                            status: rearStatus, orientation: .original, uprightOSD: false,
-                            points: $rearPoints, marking: frozen != nil) {
+                            status: rearProblem ?? "等待后摄画面。", orientation: .original, uprightOSD: false,
+                            points: $rearPoints, marking: frozen != nil, maximumPoints: maxPoints) {
                 if needsPermission {
-                    Button("打开相机设置", systemImage: "gearshape", action: onSettings)
-                        .buttonStyle(ThermalActionStyle())
+                    Button("打开相机设置", systemImage: "gearshape", action: onSettings).buttonStyle(ThermalActionStyle())
                 }
             }
             AlignmentSource(title: "TB‑4117 热像", symbol: "viewfinder", frame: thermal, height: panelHeight,
-                            status: session.phase == .snapshot ? "可定格一张测温快照。" : session.message,
-                            orientation: orientation, uprightOSD: uprightOSD,
-                            points: $thermalPoints, marking: frozen != nil) {
-                if rearRequested && session.previewRequest == nil {
+                            status: session.message, orientation: orientation, uprightOSD: uprightOSD,
+                            points: $thermalPoints, marking: frozen != nil, maximumPoints: maxPoints) {
+                if session.previewRequest == nil {
                     Button("重试热像", systemImage: "arrow.clockwise", action: onStartThermal)
-                        .buttonStyle(ThermalActionStyle())
-                        .disabled(session.capturing)
+                        .buttonStyle(ThermalActionStyle()).disabled(session.capturing)
                 }
             }
         }
     }
 
-    private func overlayPanel(rear: FusionFrame, thermal: FusionFrame, fit: FusionCalibration) -> some View {
-        let transform = FusionTransform(fit)
-        return VStack(alignment: .leading, spacing: 13) {
-            GeometryReader { geometry in
-                let rect = fitImage(rear.size, in: geometry.size)
-                let displayScale = rect.width / Double(rear.size.width)
-                let layerWidth = displayScale * Double(thermal.size.width) * transform.magnification
-                ZStack(alignment: .topLeading) {
-                    Color.black
-                    Image(decorative: rear.image, scale: 1)
-                        .resizable()
-                        .frame(width: rect.width, height: rect.height)
-                        .position(x: rect.midX, y: rect.midY)
-                    ThermalImageSurface(image: thermal.osd?.cleanImage ?? thermal.image, orientation: .original)
-                        .frame(width: layerWidth, height: layerWidth * Double(thermal.size.height) / Double(thermal.size.width))
-                        .scaleEffect(x: fit.mirror ? -1 : 1, y: 1)
-                        .rotationEffect(.degrees(fit.rotation))
-                        .opacity(opacity)
-                        .position(x: rect.minX + transform.center.x * displayScale,
-                                  y: rect.minY + transform.center.y * displayScale)
-                }
-                .mask {
-                    Rectangle()
-                        .frame(width: rect.width, height: rect.height)
-                        .position(x: rect.midX, y: rect.midY)
-                }
-            }
-            .frame(height: min(490, max(225, height * 0.57)))
-            .background(ThermalTheme.inset)
-            .clipShape(.rect(cornerRadius: 11))
-            .accessibilityLabel("后摄与热像叠加画面")
-
-            HStack(spacing: 12) {
-                Text("热像透明度").font(.subheadline)
-                Slider(value: $opacity, in: 0...1) { Text("热像透明度") }
-                Text(opacity.formatted(.percent.precision(.fractionLength(0))))
-                    .font(.subheadline.monospacedDigit())
+    private var overlayPanel: some View {
+        Group {
+            if let overlay {
+                Image(decorative: overlay, scale: 1).resizable().scaledToFit()
+                    .accessibilityLabel("后摄与热像成片")
+                    .accessibilityIdentifier("alignment.processed-image")
+            } else {
+                ProgressView("等待成片预览")
             }
         }
-        .padding(13)
-        .thermalPanel()
+        .frame(maxWidth: .infinity)
+        .frame(height: min(490, max(225, height * 0.57)))
+        .background(ThermalTheme.inset)
+        .clipShape(.rect(cornerRadius: 11))
     }
 
     private var calibrationActions: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("在两张图上点同一个位置可修正偏移。各点两个相距较远的位置可同时校准比例和角度。")
-                .font(.subheadline)
-                .foregroundStyle(ThermalTheme.muted)
-            Toggle("对齐时镜像热像", isOn: $mirror)
-                .font(.subheadline)
+            Text(stage == nil ? "在两张图点同一个位置可修正偏移，各点两个位置可校准比例和角度。" :
+                    "按相同顺序在两张图上各点四个分散的位置，再检查成片和标点误差。")
+                .font(.subheadline).foregroundStyle(ThermalTheme.muted)
+            Toggle("镜像热像", isOn: $mirror)
+                .disabled(stage == .far)
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 9) {
-                    solveButton
-                    resetButton
-                    reportButton
-                }
-                VStack(alignment: .leading, spacing: 9) {
-                    solveButton
-                    resetButton
-                    reportButton
-                }
+                HStack(spacing: 9) { solveButton; resetButton; reportButton }
+                VStack(alignment: .leading, spacing: 9) { solveButton; resetButton; reportButton }
             }
-            Button("导入校准参数", systemImage: "doc.on.clipboard") {
-                importCode = ""
-                importing = true
+            if stage == nil {
+                Button("导入校准参数", systemImage: "doc.on.clipboard") {
+                    importCode = ""
+                    importing = true
+                }
+                .buttonStyle(ThermalActionStyle())
             }
-            .buttonStyle(ThermalActionStyle())
         }
-        .padding(14)
-        .thermalPanel()
+        .padding(14).thermalPanel()
     }
 
     private var solveButton: some View {
-        let onePoint = rearPoints.count == 1 && thermalPoints.count == 1 && activeFit?.mirror == mirror
-        let twoPoints = rearPoints.count == 2 && thermalPoints.count == 2
-        return Button(onePoint ? "按单点对齐" : "按两点校准", systemImage: "scope", action: solve)
-            .buttonStyle(ThermalActionStyle(prominent: true))
-            .disabled(!onePoint && !twoPoints)
+        let countsAgree = rearPoints.count == thermalPoints.count
+        let single = stage == nil && rearPoints.count == 1 && activeFit?.mirror == mirror
+        let multiple = rearPoints.count == (stage == nil ? 2 : 4)
+        return Button(single ? "按单点对齐" : "计算校准", systemImage: "scope", action: solve)
+            .buttonStyle(ThermalActionStyle(prominent: true)).disabled(!countsAgree || !(single || multiple))
     }
 
     private var resetButton: some View {
-        Button("重选标点", systemImage: "arrow.counterclockwise") {
-            rearPoints = []
-            thermalPoints = []
-            showOverlay = false
-            notice = nil
-        }
-        .buttonStyle(ThermalActionStyle())
+        Button("重选标点", systemImage: "arrow.counterclockwise", action: clearDraft).buttonStyle(ThermalActionStyle())
     }
 
     private var reportButton: some View {
@@ -271,8 +213,11 @@ struct ThermalAlignment: View {
             TB4117 后摄校准
             后摄 \(frozen.rear.size.label) · \(pointLabels(rearPoints))
             热像原始尺寸 \(frozen.thermal.size.label) · \(pointLabels(thermalPoints)) · 显示 \(orientation.title)
-            \(frozen.timingLabel) · 热像镜像 \(mirror ? "开" : "关")
+            \(pairLabel) · \(geometry?.source ?? "手动标点")
             \(activeFit?.code ?? "尚未生成对齐参数")
+            \(session.synchronizationReport)
+            \(session.spatialReport)
+            \(session.report)
             """
             notice = ("已复制校准报告。", false)
         }
@@ -282,238 +227,181 @@ struct ThermalAlignment: View {
     private func parameters(_ fit: FusionCalibration) -> some View {
         VStack(alignment: .leading, spacing: 9) {
             ThermalPanelTitle(title: "对齐参数", symbol: "slider.horizontal.3")
-            if mountPreset != nil, draft == nil {
-                Picker("13 英寸安装距离", selection: $mountDistance) {
-                    ForEach(FusionMountDistance.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }
-                .pickerStyle(.segmented)
-                .frame(maxWidth: 320)
-            }
-            if fit == mountPreset && savedFit != fit && draft != fit {
-                Text(mountDistance == .near ? "13 英寸近处参考" : "13 英寸安装预置")
-                    .font(.subheadline)
-                    .foregroundStyle(ThermalTheme.accent)
-            }
-            Text(String(format: "比例 %.3f× · 旋转 %+.1f° · X %+.1f%% · Y %+.1f%%",
+            Text(draft == nil ? (geometry?.source ?? "当前校准") : "校准预览")
+                .font(.subheadline).foregroundStyle(ThermalTheme.accent)
+            Text(String(format: "比例 %.3f× · 旋转 %+.2f° · X %+.2f%% · Y %+.2f%%",
                         fit.scale, fit.rotation, fit.x * 100, fit.y * 100))
-                .font(.system(.footnote, design: .monospaced))
-                .foregroundStyle(ThermalTheme.muted)
-                .textSelection(.enabled)
-            if draft == fit {
-                Button("保存校准", systemImage: "checkmark.circle") {
-                    guard let code = fit.code else { return }
-                    savedCalibrationFlip = hardwareFlip
-                    saved = code
-                    savedFit = fit
-                    mountDistance = .room
-                    draft = nil
-                    notice = ("已保存当前两路尺寸的校准。", false)
-                }
-                .buttonStyle(ThermalActionStyle())
+                .font(.system(.footnote, design: .monospaced)).foregroundStyle(ThermalTheme.muted).textSelection(.enabled)
+            if let anchor = draftAnchor {
+                Text(String(format: "标点均方根误差 %.1f 后摄像素", anchor.errorPixels))
+                    .font(.footnote.monospacedDigit())
             }
-            if savedFit == fit || mountPreset == fit {
+            if draft != nil {
+                Button(stage == .near ? "确认近处" : (stage == .far ? "保存双距离" : "保存校准"),
+                       systemImage: "checkmark.circle", action: saveDraft)
+                    .buttonStyle(ThermalActionStyle(prominent: true))
+                    .disabled(stage != nil && draftAnchor?.usable != true)
+            } else if stage == nil {
                 Button("打开实时融合", systemImage: "square.2.layers.3d", action: onFusion)
                     .buttonStyle(ThermalActionStyle(prominent: true))
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .thermalPanel()
+        .frame(maxWidth: .infinity, alignment: .leading).padding(14).thermalPanel()
     }
 
     private var synchronizationPanel: some View {
         VStack(alignment: .leading, spacing: 10) {
             ThermalPanelTitle(title: "双路同步", symbol: "timer")
-            Toggle("手动补偿热像延迟", isOn: Binding(
-                get: { manualLag != nil },
-                set: { enabled in
-                    let value = enabled ? delay : nil
-                    manualLag = value
-                    session.manualFusionLag = value
-                }
-            ))
-            if manualLag != nil {
-                Slider(value: Binding(get: { Double(delay) }, set: { value in
-                    manualLag = Int(value)
-                    session.manualFusionLag = Int(value)
-                }),
-                       in: 0...Double(FusionLagEstimator.maximumMilliseconds), step: 10) {
-                    Text("热像延迟")
-                }
+            Text(manualLag == nil ? session.lagProgress.description : "手动同步 · \(delay) ms")
+                .font(.footnote.monospacedDigit()).foregroundStyle(ThermalTheme.muted)
+            if stage == nil {
+                Button("双距离校准", systemImage: "scope") { resumeLive(); stage = .near; onStartThermal() }
+                    .buttonStyle(ThermalActionStyle()).accessibilityIdentifier("alignment.distance-calibration")
             }
-            Text(synchronizationLabel)
-                .font(.footnote.monospacedDigit())
-                .foregroundStyle(ThermalTheme.muted)
         }
-        .padding(14)
-        .thermalPanel()
-    }
-
-    private var synchronizationLabel: String {
-        if manualLag != nil { return "手动同步 · \(delay) ms" }
-        if usingRear && lagFit == nil { return "自动同步 · 等待两路画面对齐" }
-        return session.lagProgress.description
+        .frame(maxWidth: .infinity, alignment: .leading).padding(14).thermalPanel()
     }
 
     private var importSheet: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    Text("粘贴校准参数后可预览对齐。")
-                        .font(.subheadline)
-                        .foregroundStyle(ThermalTheme.muted)
-                    TextEditor(text: $importCode)
-                        .font(.system(.body, design: .monospaced))
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .frame(minHeight: 120, maxHeight: 230)
-                        .accessibilityLabel("校准参数")
+            TextEditor(text: $importCode)
+                .font(.system(.body, design: .monospaced)).textInputAutocapitalization(.never).autocorrectionDisabled()
+                .padding(18).accessibilityLabel("校准参数")
+                .navigationTitle("导入校准参数").navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("取消") { importing = false } }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("导入", action: applyCode).disabled(importCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
                 }
-                .padding(18)
-            }
-            .scrollDismissesKeyboard(.interactively)
-            .navigationTitle("导入校准参数")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { importing = false }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("导入", action: applyCode)
-                        .disabled(importCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-            }
-        }
-    }
-
-    private func start() {
-        notice = nil
-        rearRequested = true
-        needsPermission = false
-        latestRear = nil
-        rearHistory = []
-        rearStatus = "正在启动后摄…"
-        if session.previewRequest == nil && session.phase != .snapshot { onStartThermal() }
-    }
-
-    private func receiveRear() async {
-        let allowed = await RearCameraFeed.requestAccess()
-        guard !Task.isCancelled else { return }
-        guard allowed else {
-            needsPermission = true
-            rearStatus = "请允许相机权限后重试。"
-            rearRequested = false
-            return
-        }
-        for await update in RearCameraFeed.updates(minimumInterval: .milliseconds(28)) {
-            guard !Task.isCancelled else { return }
-            switch update {
-            case .frame(let frame):
-                latestRear = frame
-                rearHistory.append(frame)
-                rearHistory.removeAll { $0.arrival.duration(to: frame.arrival) > .seconds(FusionLagEstimator.rearHistorySeconds) }
-                if rearHistory.count > 44 { rearHistory.removeFirst(rearHistory.count - 44) }
-            case .waiting(let message):
-                latestRear = nil
-                rearHistory = []
-                rearStatus = message
-            case .failure(let message):
-                latestRear = nil
-                rearHistory = []
-                rearStatus = message
-                rearRequested = false
-            }
-        }
-    }
-
-    private func trackLag(_ fit: FusionCalibration) async {
-        guard let crop = FusionCrop.intersection(FusionTransform(fit)) else { return }
-        let history = FusionMotionHistory()
-        while !Task.isCancelled {
-            let (lag, progress) = await history.observe(rear: rearHistory, thermal: session.recentThermalFramesForSync(),
-                                                        fit: fit, crop: crop)
-            guard !Task.isCancelled, lagFit == fit else { return }
-            if let lag {
-                let applied = session.storeMeasuredLag(Int((lag * 1000).rounded()))
-                if session.cachedFusionLag != applied {
-                    session.cachedFusionLag = applied
-                    automaticLag = applied
-                }
-            } else if session.lagProgress.milliseconds == nil && session.lagProgress != progress {
-                session.lagProgress = progress
-            }
-            try? await Task.sleep(for: .milliseconds(22))
         }
     }
 
     private func freeze() {
-        if session.phase == .snapshot {
+        if session.phase == .snapshot, stage == nil {
             takingSnapshot = true
             return
         }
-        let now = ContinuousClock.now
-        guard let thermal = session.fusionFrame, thermal.arrival.duration(to: now) <= .milliseconds(400),
-              let matched = FusionLagEstimator.nearest(to: thermal.captureTime, rearTimes: rearHistory.map(\.captureTime),
-                                                      lag: Double(delay) / 1000) else {
-            notice = ("等待两路都收到新的画面，再定格。", true)
+        guard let pair, FusionTiming.isRecent(pair.thermal.arrival, now: .now) else {
+            notice = ("等待一对新的同步帧，再定格。", true)
             return
         }
-        setFrozen(rear: rearHistory[matched], thermal: thermal, thermalStill: false)
+        let image = processed.flatMap { $0.arrival == pair.thermal.arrival ? $0.image : nil }
+        clearDraft()
+        frozen = FrozenPair(rear: pair.rear, thermal: pair.thermal, geometry: pair.geometry,
+                            image: image, residual: pair.residualMilliseconds)
+        mirror = nearAnchor?.fit.mirror ?? pair.geometry?.fit.mirror ?? false
     }
 
     private func freezeSnapshot() async {
         defer { takingSnapshot = false }
         let capture = await session.captureSnapshot()
         guard !Task.isCancelled else { return }
-        guard let capture, let latestRear, latestRear.arrival.duration(to: .now) <= .seconds(1) else {
-            notice = (session.captureError ?? "未能定格两路，请重试。", true)
+        guard let capture, let latestRear, FusionTiming.isRecent(latestRear.arrival, now: .now) else {
+            notice = (session.captureError ?? "请固定设备后重试。", true)
             return
         }
+        clearDraft()
         let thermal = FusionFrame(image: capture.image, arrival: .now, osd: capture.osd)
-        setFrozen(rear: latestRear, thermal: thermal, thermalStill: true)
+        frozen = FrozenPair(rear: latestRear, thermal: thermal, geometry: nil, image: nil, residual: nil)
+        mirror = false
     }
 
-    private func setFrozen(rear: FusionFrame, thermal: FusionFrame, thermalStill: Bool) {
-        frozen = FrozenPair(rear: rear, thermal: thermal, thermalStill: thermalStill, delayMilliseconds: delay)
-        mirror = activeFit?.mirror ?? false
+    private func clearDraft() {
         rearPoints = []
         thermalPoints = []
+        draft = nil
+        draftAnchor = nil
+        draftImage = nil
         showOverlay = false
         notice = nil
     }
 
+    private func resumeLive() {
+        frozen = nil
+        clearDraft()
+    }
+
+    private func cancelProfile() {
+        stage = nil
+        nearAnchor = nil
+        resumeLive()
+    }
+
     private func solve() {
         guard let frozen else { return }
-        let fit: FusionCalibration?
-        if rearPoints.count == 1, thermalPoints.count == 1, let base = activeFit, base.mirror == mirror {
-            fit = base.aligning(rearPixel: rearPoints[0], thermalPixel: thermalPoints[0])
+        if stage == nil, rearPoints.count == 1, thermalPoints.count == 1, let baseline = activeFit, baseline.mirror == mirror {
+            draftAnchor = nil
+            draft = baseline.aligning(rearPixel: rearPoints[0], thermalPixel: thermalPoints[0])
         } else {
-            fit = FusionCalibration.solve(rear: frozen.rear.size, thermal: frozen.thermal.size,
-                                          rearPoints: rearPoints, thermalPoints: thermalPoints, mirror: mirror)
+            let result = FusionCalibration.measurement(rear: frozen.rear.size, thermal: frozen.thermal.size,
+                                                       rearPoints: rearPoints, thermalPoints: thermalPoints, mirror: mirror)
+            draftAnchor = result
+            draft = result?.fit
         }
-        guard let fit else {
-            notice = ("标点间距太短或参数超出范围，请重选相距更远的同一对位置。", true)
+        guard draft != nil else {
+            notice = ("标点太集中或参数超出范围，请重选分散的共同位置。", true)
             return
         }
-        draft = fit
         showOverlay = true
-        notice = nil
+        notice = draftAnchor?.usable == false ? ("标点误差较大，请核对两张图上的位置。", true) : nil
+    }
+
+    private func renderDraft() async {
+        guard let frozen, let draft, let crop = FusionCrop.intersection(FusionTransform(draft)) else {
+            draftImage = nil
+            return
+        }
+        let color = style, amount = Float(strength)
+        let image = await Task.detached(priority: .userInitiated) {
+            FusionRenderer.render(rear: frozen.rear, thermal: frozen.thermal, calibration: draft,
+                                  crop: crop, strength: amount, style: color)
+        }.value
+        guard !Task.isCancelled, self.draft == draft else { return }
+        draftImage = image
+    }
+
+    private func saveDraft() {
+        guard let draft else { return }
+        if let stage {
+            guard let anchor = draftAnchor, anchor.usable else { return }
+            if stage == .near {
+                nearAnchor = anchor
+                resumeLive()
+                self.stage = .far
+                return
+            }
+            guard let nearAnchor else { return }
+            let profile = FusionDistanceProfile(near: nearAnchor, far: anchor)
+            guard let code = profile.code else {
+                notice = ("两次校准的方向或分辨率不同，请重新定格两组画面。", true)
+                return
+            }
+            profileCode = code
+        }
+        guard let code = draft.code else { return }
+        savedCalibrationFlip = hardwareFlip
+        saved = code
+        mountDistance = .room
+        let paired = stage != nil
+        cancelProfile()
+        notice = (paired ? "已保存近处和远处校准，实时画面会自动微调。" : "已保存校准，实时画面会自动微调。", false)
     }
 
     private func applyCode() {
         importing = false
         guard let frozen, let fit = FusionCalibration.parse(importCode),
-              fit.rear == frozen.rear.size, fit.thermal == frozen.thermal.size else {
-            notice = ("校准参数格式无效，或分辨率与当前两路画面不一致。", true)
+              fit.matches(rear: frozen.rear.size, thermal: frozen.thermal.size) else {
+            notice = ("参数格式无效，或分辨率与当前画面不同。", true)
             return
         }
         draft = fit
+        draftAnchor = nil
         mirror = fit.mirror
         showOverlay = true
         notice = nil
     }
 }
-
 private struct AlignmentSource<Actions: View>: View {
     let title: String
     let symbol: String
@@ -524,6 +412,7 @@ private struct AlignmentSource<Actions: View>: View {
     let uprightOSD: Bool
     @Binding var points: [FusionPixel]
     let marking: Bool
+    let maximumPoints: Int
     @ViewBuilder let actions: () -> Actions
 
     var body: some View {
@@ -574,7 +463,7 @@ private struct AlignmentSource<Actions: View>: View {
             .frame(width: rect.width, height: rect.height)
             .contentShape(Rectangle())
             .onTapGesture(coordinateSpace: .local) { point in
-                guard marking, points.count < 2, rect.width > 0, rect.height > 0 else { return }
+                guard marking, points.count < maximumPoints, rect.width > 0, rect.height > 0 else { return }
                 let x = min(dimensions.width - 1, max(0, Int(point.x / rect.width * Double(dimensions.width))))
                 let y = min(dimensions.height - 1, max(0, Int(point.y / rect.height * Double(dimensions.height))))
                 points.append(orientation.sourcePixel(FusionPixel(x: x, y: y), in: frame.size))
@@ -603,12 +492,12 @@ private struct AlignmentSource<Actions: View>: View {
 }
 
 private func pointLabels(_ points: [FusionPixel]) -> String {
-    (0..<2).map { index in
+    (0..<max(2, points.count)).map { index in
         "点\(index + 1) \(points.indices.contains(index) ? points[index].label : "—")"
     }.joined(separator: "　")
 }
 
-private func fitImage(_ dimensions: FusionImageSize, in container: CGSize) -> CGRect {
+func fitImage(_ dimensions: FusionImageSize, in container: CGSize) -> CGRect {
     let scale = min(container.width / Double(dimensions.width), container.height / Double(dimensions.height))
     let width = Double(dimensions.width) * scale
     let height = Double(dimensions.height) * scale

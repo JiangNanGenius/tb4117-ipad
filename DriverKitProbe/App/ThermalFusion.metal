@@ -26,6 +26,19 @@ kernel void renderThermalColor(texture2d<float, access::sample> visible [[textur
     const float light = dot(camera, weights);
     float3 heat = field.rgb / max(field.a, 0.00001f);
     float amount = g.thermalDownAndStrength.z * field.a;
+    if (g.thermalDownAndStrength.w > 0.5f && amount > 0.f) {
+        const float2 vX = v + float2(3.f * g.visibleOriginAndStep.z, 0.f);
+        const float2 vY = v + float2(0.f, 3.f * g.visibleOriginAndStep.w);
+        const float2 tX = (t + 3.f * g.thermalOriginAndRight.zw) * g.fieldScale.xy;
+        const float2 tY = (t + 3.f * g.thermalDownAndStrength.xy) * g.fieldScale.xy;
+        const float2 u(dot(visible.sample(linearPixels, vX).rgb - camera, weights),
+                       dot(visible.sample(linearPixels, vY).rgb - camera, weights));
+        const float2 h(dot(thermal.sample(linearPixels, tX).rgb - field.rgb, weights),
+                       dot(thermal.sample(linearPixels, tY).rgb - field.rgb, weights));
+        const float support = smoothstep(0.045f, 0.14f, min(length(u), length(h)));
+        const float parallel = abs(dot(u, h)) / max(0.00001f, length(u) * length(h));
+        amount *= 1.f - 0.48f * support * (1.f - smoothstep(0.35f, 0.8f, parallel));
+    }
     const float style = g.fieldScale.z;
     const float polarity = g.fieldScale.w;
     if (style > 0.5f) {
