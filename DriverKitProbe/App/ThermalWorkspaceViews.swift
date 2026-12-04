@@ -289,4 +289,4 @@ struct ThermalDiagnostics: View {
     }
 }
 
-#Preview("调参空态") { ThermalWorkspace(page: .controls) }
+#Preview("相机空态") { ThermalWorkspace() }

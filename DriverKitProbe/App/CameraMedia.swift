@@ -219,6 +219,7 @@ final class MovieFileWriter: @unchecked Sendable {
     let mode: CameraMode
 
     private let url: URL
+    private let stagingURL: URL
     private let size: FusionImageSize
     private let queue = DispatchQueue(label: "com.jiangnangenius.tb4117.movie-writer", qos: .userInitiated)
     private let writer: AVAssetWriter
@@ -243,10 +244,11 @@ final class MovieFileWriter: @unchecked Sendable {
         let width = size.width & ~1, height = size.height & ~1
         guard width >= 16, height >= 16 else { throw CameraMediaError.video }
         self.url = url
+        stagingURL = url.deletingLastPathComponent().appending(path: ".\(url.lastPathComponent)")
         self.size = FusionImageSize(width: width, height: height)
         self.mode = mode
         armedAt = CaptureClock.now
-        writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        writer = try AVAssetWriter(outputURL: stagingURL, fileType: .mp4)
         input = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: width, AVVideoHeightKey: height,
             AVVideoCompressionPropertiesKey: [
@@ -279,8 +281,10 @@ final class MovieFileWriter: @unchecked Sendable {
 
     @discardableResult
     func offerVideo(_ frame: CameraFrame) -> Bool {
-        gate.withLock {
-            guard !sealed, !hasError, videoQueueCount < 3, frame.time.isFinite, frame.time >= armedAt else { return false }
+        guard (frame.image.width & ~1) == size.width, (frame.image.height & ~1) == size.height,
+              frame.mode == mode, frame.time.isFinite, frame.time >= armedAt else { return false }
+        return gate.withLock {
+            guard !sealed, !hasError, videoQueueCount < 3 else { return false }
             videoQueueCount += 1
             queue.async {
                 defer { self.gate.withLock { self.videoQueueCount -= 1 } }
@@ -307,12 +311,12 @@ final class MovieFileWriter: @unchecked Sendable {
     func finish() async throws -> URL {
         try await withCheckedThrowingContinuation { continuation in
             gate.withLock {
+                guard !sealed else { continuation.resume(throwing: CameraMediaError.video); return }
                 sealed = true
                 queue.async {
                     guard self.writer.status == .writing, self.count > 0 else {
                         let failure = self.writer.error ?? CameraMediaError.empty
-                        self.writer.cancelWriting()
-                        try? FileManager.default.removeItem(at: self.url)
+                        self.removeStagingFile()
                         continuation.resume(throwing: failure)
                         return
                     }
@@ -322,11 +326,13 @@ final class MovieFileWriter: @unchecked Sendable {
                     self.input.markAsFinished()
                     self.audio?.markAsFinished()
                     self.writer.finishWriting {
-                        if self.writer.status == .completed {
+                        do {
+                            guard self.writer.status == .completed else { throw self.writer.error ?? CameraMediaError.video }
+                            try FileManager.default.moveItem(at: self.stagingURL, to: self.url)
                             continuation.resume(returning: self.url)
-                        } else {
-                            try? FileManager.default.removeItem(at: self.url)
-                            continuation.resume(throwing: self.writer.error ?? CameraMediaError.video)
+                        } catch {
+                            self.removeStagingFile()
+                            continuation.resume(throwing: error)
                         }
                     }
                 }
@@ -336,16 +342,18 @@ final class MovieFileWriter: @unchecked Sendable {
 
     func cancel() {
         gate.withLock {
+            guard !sealed else { return }
             sealed = true
-            queue.async {
-                self.writer.cancelWriting()
-                try? FileManager.default.removeItem(at: self.url)
-            }
+            queue.async { self.removeStagingFile() }
         }
     }
 
+    private func removeStagingFile() {
+        if writer.status == .writing { writer.cancelWriting() }
+        try? FileManager.default.removeItem(at: stagingURL)
+    }
+
     private func appendVideo(_ frame: CameraFrame) {
-        guard (frame.image.width & ~1) == size.width, (frame.image.height & ~1) == size.height else { return }
         let time = CMTime(seconds: frame.time, preferredTimescale: 60_000)
         if lastTime.isNumeric, CMTimeCompare(time, lastTime) <= 0 { return }
         if firstTime == nil {
