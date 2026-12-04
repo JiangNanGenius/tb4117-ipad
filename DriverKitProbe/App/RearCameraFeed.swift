@@ -21,12 +21,14 @@ final class RearCameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     private let queue = DispatchQueue(label: "com.jiangnangenius.tb4117.rear-camera", qos: .userInitiated)
     private let session = AVCaptureSession()
     private let context = CIContext(options: [.cacheIntermediates: false])
+    private let minimumInterval: Duration
     private var continuation: AsyncStream<Update>.Continuation?
     private var observers: [NSObjectProtocol] = []
     private var lastFrame: ContinuousClock.Instant?
 
-    private init(_ continuation: AsyncStream<Update>.Continuation) {
+    private init(_ continuation: AsyncStream<Update>.Continuation, minimumInterval: Duration) {
         self.continuation = continuation
+        self.minimumInterval = minimumInterval
     }
 
     static func requestAccess() async -> Bool {
@@ -37,9 +39,9 @@ final class RearCameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         }
     }
 
-    static func updates() -> AsyncStream<Update> {
+    static func updates(minimumInterval: Duration = .milliseconds(80)) -> AsyncStream<Update> {
         AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
-            let feed = RearCameraFeed(continuation)
+            let feed = RearCameraFeed(continuation, minimumInterval: minimumInterval)
             continuation.onTermination = { _ in
                 feed.queue.async { feed.stop() }
             }
@@ -127,7 +129,7 @@ final class RearCameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     func captureOutput(_ output: AVCaptureOutput, didOutput sample: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard continuation != nil, let pixels = CMSampleBufferGetImageBuffer(sample) else { return }
         let arrival = ContinuousClock.now
-        if let lastFrame, lastFrame.duration(to: arrival) < .milliseconds(80) { return }
+        if let lastFrame, lastFrame.duration(to: arrival) < minimumInterval { return }
         let source = CIImage(cvPixelBuffer: pixels)
         // Limit conversion cost if the camera falls back to a larger preset.
         let maxSide = max(source.extent.width, source.extent.height)

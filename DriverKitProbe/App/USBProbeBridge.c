@@ -222,6 +222,21 @@ TB4117SettingResult TB4117WriteSetting(uint32_t connection, uint32_t setting, ui
     return cameraSetting(connection, setting, value);
 }
 
+TB4117HotspotResult TB4117QueryHotspot(uint32_t connection) {
+    uint32_t count = TB4117HotspotResultCount;
+    uint64_t values[TB4117HotspotResultCount] = {0};
+    kern_return_t status = IOConnectCallScalarMethod(connection, TB4117ReadHotspot, NULL, 0, values, &count);
+    if (status != KERN_SUCCESS) {
+        return (TB4117HotspotResult){.status = (uint32_t)status};
+    }
+    if (count != TB4117HotspotResultCount || values[0] >= TB4117HotspotWidth ||
+        values[1] >= TB4117HotspotHeight || values[2] > UINT32_MAX) {
+        return (TB4117HotspotResult){.status = (uint32_t)kIOReturnBadMedia};
+    }
+    return (TB4117HotspotResult){.x = (uint32_t)values[0], .y = (uint32_t)values[1],
+                                .temperatureTenths = (uint32_t)values[2]};
+}
+
 void TB4117Close(uint32_t connection) {
     if (connection != IO_OBJECT_NULL) {
         IOServiceClose(connection);

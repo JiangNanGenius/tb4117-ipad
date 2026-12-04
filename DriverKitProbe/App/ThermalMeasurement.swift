@@ -123,6 +123,11 @@ struct ThermalMeasurement: View {
                 TemperatureReading(title: "最高", value: snapshot.maximum, tint: ThermalTheme.accent)
             }
             Divider().overlay(ThermalTheme.rule)
+            Button("定位最高温", systemImage: "smallcircle.filled.circle") {
+                let point = snapshot.maximumPixel
+                session.selectedPoint = ThermalPoint(x: point.x, y: point.y, celsius: snapshot.maximum)
+            }
+            .buttonStyle(ThermalActionStyle())
             if let point = session.selectedPoint {
                 let size = FusionImageSize(width: snapshot.width, height: snapshot.height)
                 let coordinate = orientation.displayPixel(point.pixel, in: size)
@@ -188,8 +193,8 @@ private struct SnapshotImage: View {
                             geometry.size.height / CGFloat(displayedImage.height))
             let width = CGFloat(displayedImage.width) * scale
             let height = CGFloat(displayedImage.height) * scale
-            let osd = uprightOSD && orientation != .original ? capture.osd : nil
-            ThermalImageSurface(image: image, orientation: orientation, osd: osd)
+            let label = uprightOSD && orientation != .original ? capture.osd?.label : nil
+            ThermalImageSurface(image: image, orientation: orientation)
                 .frame(width: width, height: height)
                 .contentShape(Rectangle())
                 .gesture(SpatialTapGesture().onEnded { tap in
@@ -201,8 +206,9 @@ private struct SnapshotImage: View {
                 .overlay(alignment: .topLeading) {
                     if let selected {
                         let point = orientation.displayPixel(selected.pixel, in: matrixSize)
-                        Image(systemName: "scope")
-                            .font(.system(size: 23, weight: .semibold))
+                        Circle()
+                            .strokeBorder(.white, lineWidth: 1.4)
+                            .frame(width: 12, height: 12)
                             .foregroundStyle(.white)
                             .shadow(color: .black, radius: 2)
                             .position(x: (CGFloat(point.x) + 0.5) * width / CGFloat(displayedMatrix.width),
@@ -212,7 +218,7 @@ private struct SnapshotImage: View {
                     }
                 }
                 .overlay(alignment: .bottomLeading) {
-                    if let osd { ThermalOSDBadge(osd: osd).padding(8) }
+                    if let label { ThermalOSDBadge(image: label).padding(8) }
                 }
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("热像测温图")

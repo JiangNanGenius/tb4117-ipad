@@ -11,11 +11,12 @@ struct TB4117USBProbeApp: App {
 }
 
 enum ThermalPage: String, CaseIterable {
-    case preview, alignment, controls, measurement, diagnostics
+    case preview, fusion, alignment, controls, measurement, diagnostics
 
     var title: String {
         switch self {
         case .preview: "实时预览"
+        case .fusion: "融合影像"
         case .alignment: "后摄校准"
         case .controls: "设备调参"
         case .measurement: "测温快照"
@@ -26,6 +27,7 @@ enum ThermalPage: String, CaseIterable {
     var shortTitle: String {
         switch self {
         case .preview: "预览"
+        case .fusion: "融合"
         case .alignment: "校准"
         case .controls: "调参"
         case .measurement: "测温"
@@ -36,6 +38,7 @@ enum ThermalPage: String, CaseIterable {
     var symbol: String {
         switch self {
         case .preview: "viewfinder"
+        case .fusion: "square.2.layers.3d"
         case .alignment: "scope"
         case .controls: "slider.horizontal.3"
         case .measurement: "thermometer.medium"
@@ -124,10 +127,21 @@ struct ThermalWorkspace: View {
             } onSave: {
                 if let jpeg = session.liveJPEG { save(jpeg, type: .jpeg, title: "TB4117-Preview") }
             }
+        case .fusion:
+            ThermalFusion(session: session, orientation: thermalOrientation, height: height,
+                          onStartThermal: startThermal, onStopThermal: session.stopPreview,
+                          onCalibration: { page = .alignment }, onSettings: openDriverSettings) { image in
+                if let jpeg = FusionRenderer.jpeg(image) {
+                    save(jpeg, type: .jpeg, title: "TB4117-Fusion")
+                } else {
+                    exportError = "无法编码融合照片。"
+                }
+            }
         case .alignment:
             ThermalAlignment(session: session, width: width, height: height, orientation: thermalOrientation,
                              uprightOSD: uprightOSD,
-                             onStartThermal: startThermal, onSettings: openDriverSettings)
+                             onStartThermal: startThermal, onSettings: openDriverSettings,
+                             onFusion: { page = .fusion })
         case .controls:
             ThermalControls(model: controls, enabled: session.deviceReady && !session.capturing,
                             deviceReady: session.deviceReady, wide: width >= 790 && !dynamicType.isAccessibilitySize) {

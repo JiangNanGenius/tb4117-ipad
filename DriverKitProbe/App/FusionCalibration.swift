@@ -23,6 +23,26 @@ struct FusionPixel: Equatable, Sendable {
     var label: String { "(\(x), \(y))" }
 }
 
+enum FusionTiming {
+    static func isRecent(_ arrival: ContinuousClock.Instant, now: ContinuousClock.Instant) -> Bool {
+        arrival.duration(to: now) <= .milliseconds(500)
+    }
+
+    static func closest(to reference: ContinuousClock.Instant, candidates: [ContinuousClock.Instant],
+                        now: ContinuousClock.Instant) -> Int? {
+        var best: Int?
+        var limit = Duration.milliseconds(120)
+        for (index, candidate) in candidates.enumerated() where isRecent(candidate, now: now) {
+            let distance = min(reference, candidate).duration(to: max(reference, candidate))
+            if distance <= limit {
+                limit = distance
+                best = index
+            }
+        }
+        return best
+    }
+}
+
 enum ThermalOrientation: Int, CaseIterable {
     case original, clockwise, upsideDown, counterclockwise
 

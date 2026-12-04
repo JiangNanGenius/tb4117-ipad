@@ -8,6 +8,7 @@ struct ThermalSnapshot: Sendable {
     let minimum: Float
     let maximum: Float
     let average: Float
+    let maximumPixel: FusionPixel
 
     init?(payload: Data) {
         guard payload.count >= 27, payload[payload.startIndex] == 1 else { return nil }
@@ -29,6 +30,7 @@ struct ThermalSnapshot: Sendable {
         values.reserveCapacity(width * height)
         var low = Float.infinity
         var high = -Float.infinity
+        var highIndex = 0
         var sum = 0.0
         var valid = 0
         for offset in stride(from: 27 + jpegSize, to: 27 + jpegSize + dataSize, by: 4) {
@@ -36,7 +38,10 @@ struct ThermalSnapshot: Sendable {
             values.append(value)
             if value.isFinite {
                 low = min(low, value)
-                high = max(high, value)
+                if value > high {
+                    high = value
+                    highIndex = values.count - 1
+                }
                 sum += Double(value)
                 valid += 1
             }
@@ -49,6 +54,7 @@ struct ThermalSnapshot: Sendable {
         self.temperatures = values
         self.minimum = low
         self.maximum = high
+        self.maximumPixel = FusionPixel(x: highIndex % width, y: highIndex / width)
         self.average = Float(sum / Double(valid))
     }
 

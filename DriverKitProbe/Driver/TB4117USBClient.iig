@@ -21,6 +21,8 @@ private:
                                               IOUserClientMethodArguments* arguments) LOCALONLY;
     static kern_return_t SendPayload(OSObject* target, void* reference,
                                       IOUserClientMethodArguments* arguments) LOCALONLY;
+    static kern_return_t SendHotspot(OSObject* target, void* reference,
+                                     IOUserClientMethodArguments* arguments) LOCALONLY;
 };
 
 #endif

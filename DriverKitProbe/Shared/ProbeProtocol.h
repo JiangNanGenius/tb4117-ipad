@@ -10,6 +10,7 @@ enum {
     TB4117CameraSetting = 2,
     TB4117CaptureThermal = 3,
     TB4117ReadVideoStatus = 4,
+    TB4117ReadHotspot = 5,
     TB4117DriverProtocolVersion = 2,
     TB4117PayloadCapacity = 65536,
     TB4117ThermalCapacity = 512 * 1024,
@@ -24,9 +25,17 @@ enum {
     TB4117OverlayMax,
     TB4117OverlayMin,
     TB4117OverlayAverage,
-    TB4117SettingCount,
-    TB4117CalibrateManually = TB4117SettingCount,
-    TB4117CalibrateBackground
+    TB4117CalibrateManually,
+    TB4117CalibrateBackground,
+    TB4117OverlayStream,
+    TB4117OverlayCenter,
+    TB4117SettingCount
+};
+
+enum {
+    TB4117HotspotWidth = 480,
+    TB4117HotspotHeight = 640,
+    TB4117HotspotResultCount = 3
 };
 
 enum {

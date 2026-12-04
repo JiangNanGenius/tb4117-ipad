@@ -1,0 +1,350 @@
+import SwiftUI
+
+struct ThermalFusion: View {
+    let session: ThermalSession
+    let orientation: ThermalOrientation
+    let height: CGFloat
+    let onStartThermal: () -> Void
+    let onStopThermal: () -> Void
+    let onCalibration: () -> Void
+    let onSettings: () -> Void
+    let onSave: (CGImage) -> Void
+
+    @Environment(\.scenePhase) private var scenePhase
+    @AppStorage("tb4117.fusionCalibration") private var savedCode = ""
+    @AppStorage("tb4117.fusionOpacity") private var opacity = 0.55
+    @AppStorage("tb4117.fusionEnhancement") private var enhanced = false
+    @State private var mode: Mode = .fused
+    @State private var running = false
+    @State private var rearFrames: [FusionFrame] = []
+    @State private var rearStatus = "正在启动 iPad 后摄…"
+    @State private var rearNeedsPermission = false
+    @State private var rearFailed = false
+    @State private var rearRefresh = 0
+    @State private var calibration: FusionCalibration?
+    @State private var rendered: Rendered?
+    @State private var markHotspot = false
+    @State private var hotspot: ThermalHotspot?
+    @State private var hotspotTime: ContinuousClock.Instant?
+    @State private var hotspotStatus: String?
+
+    private enum Mode: String, CaseIterable {
+        case fused = "融合"
+        case rear = "后摄"
+        case thermal = "热像"
+    }
+
+    private struct RenderKey: Equatable, Sendable {
+        let rear: ContinuousClock.Instant
+        let thermal: ContinuousClock.Instant
+        let calibration: FusionCalibration
+        let opacity: Double
+        let enhanced: Bool
+        let hotspot: ThermalHotspot?
+    }
+
+    private struct Rendered {
+        let image: CGImage
+        let key: RenderKey
+    }
+
+    private var readsHotspot: Bool { running && markHotspot && mode == .fused }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            ThermalHeading(title: "融合影像") {
+                Button(running ? "停止融合" : "开始融合", systemImage: running ? "stop.fill" : "play.fill") {
+                    if running { stop() } else { start() }
+                }
+                .buttonStyle(ThermalActionStyle(prominent: !running))
+            }
+
+            TimelineView(.periodic(from: .now, by: 0.4)) { _ in
+                let now = ContinuousClock.now
+                VStack(alignment: .leading, spacing: 12) {
+                    if running {
+                        picture(now: now)
+                    } else {
+                        ThermalPlaceholder(symbol: "square.2.layers.3d", title: "等待启动融合",
+                                           detail: "同时使用 iPad 后摄和 TB‑4117 热像。") {
+                            if calibration == nil { calibrationButton }
+                        }
+                    }
+                    controls(now: now)
+                }
+            }
+        }
+        .onChange(of: savedCode, initial: true) { _, code in
+            calibration = FusionCalibration.parse(code)
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { stop() }
+        }
+        .task(id: running ? rearRefresh : nil) { if running { await receiveRear() } }
+        .task(id: running) { if running { await renderWhileRunning() } }
+        .task(id: readsHotspot) { if readsHotspot { await trackHotspot() } }
+    }
+
+    private func picture(now: ContinuousClock.Instant) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            ZStack {
+                ThermalTheme.previewBackground
+                if mode == .thermal, let thermal = currentThermal(now) {
+                    ThermalImageSurface(image: thermal.image, orientation: orientation)
+                        .accessibilityLabel("模组热像")
+                } else if mode == .fused, let frame = currentOutput(now) {
+                    Image(decorative: frame.image, scale: 1)
+                        .resizable().scaledToFit()
+                        .accessibilityLabel("实时融合影像")
+                } else if mode != .thermal, let rear = currentRear(now) {
+                    Image(decorative: rear.image, scale: 1)
+                        .resizable().scaledToFit()
+                        .accessibilityLabel("iPad 后摄画面")
+                } else {
+                    Text(mode == .thermal ? session.message : rearStatus)
+                        .foregroundStyle(ThermalTheme.muted)
+                        .multilineTextAlignment(.center)
+                        .padding(18)
+                }
+            }
+            .frame(height: min(690, max(250, height * 0.66)))
+            .frame(maxWidth: .infinity)
+            .clipShape(.rect(cornerRadius: 12))
+
+            if mode == .fused, currentOutput(now) == nil {
+                if calibration == nil {
+                    statusRow("先在「后摄校准」保存对齐参数。") { calibrationButton }
+                } else if let rear = currentRear(now), let thermal = currentThermal(now),
+                          let calibration, calibration.rear != rear.size || calibration.thermal != thermal.size {
+                    statusRow("当前两路尺寸与已保存的校准不同。") { calibrationButton }
+                } else if currentRear(now) != nil && currentThermal(now) != nil {
+                    statusRow("正在等待相近的两路画面。") { EmptyView() }
+                }
+            }
+            if mode != .thermal && rearFailed {
+                statusRow(rearStatus) {
+                    Button(rearNeedsPermission ? "相机设置" : "重试后摄") {
+                        if rearNeedsPermission { onSettings() } else { restartRear() }
+                    }
+                    .buttonStyle(ThermalActionStyle())
+                }
+            }
+            if mode != .rear && currentThermal(now) == nil {
+                statusRow(session.message) {
+                    if session.previewRequest == nil {
+                        Button("重连热像", action: onStartThermal)
+                            .buttonStyle(ThermalActionStyle())
+                            .disabled(session.capturing)
+                    }
+                }
+            }
+        }
+    }
+
+    private func controls(now: ContinuousClock.Instant) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Picker("显示画面", selection: $mode) {
+                ForEach(Mode.allCases, id: \.self) { option in Text(option.rawValue).tag(option) }
+            }
+            .pickerStyle(.segmented)
+            .frame(maxWidth: 330)
+
+            if mode == .fused {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 18) { alphaControl; saveControl(now: now) }
+                    VStack(alignment: .leading, spacing: 9) { alphaControl; saveControl(now: now) }
+                }
+                Toggle("后摄引导增强", isOn: $enhanced)
+                Toggle("标出热点", isOn: $markHotspot)
+                if let frame = currentOutput(now) {
+                    Text("融合画面 \(frame.image.width) × \(frame.image.height)")
+                        .font(.footnote.monospacedDigit())
+                        .foregroundStyle(ThermalTheme.muted)
+                }
+                if markHotspot, let hotspot = currentHotspot(now) {
+                    Text("热点 \(hotspot.celsius.formatted(.number.precision(.fractionLength(1)))) °C")
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(ThermalTheme.accent)
+                } else if markHotspot, let hotspotStatus {
+                    Text(hotspotStatus).font(.footnote).foregroundStyle(ThermalTheme.muted)
+                }
+            }
+        }
+        .padding(14)
+        .thermalPanel()
+    }
+
+    private var alphaControl: some View {
+        HStack(spacing: 9) {
+            Text("热像不透明度").fixedSize(horizontal: true, vertical: false)
+            Slider(value: $opacity, in: 0...1) { Text("热像不透明度") }.frame(minWidth: 105)
+            Text(opacity.formatted(.percent.precision(.fractionLength(0))))
+                .monospacedDigit().foregroundStyle(ThermalTheme.muted)
+        }
+        .font(.subheadline)
+    }
+
+    private func saveControl(now: ContinuousClock.Instant) -> some View {
+        let frame = currentOutput(now)
+        return Button("保存融合照片", systemImage: "square.and.arrow.down") {
+            if let current = currentOutput(.now) { onSave(current.image) }
+        }
+        .buttonStyle(ThermalActionStyle())
+        .disabled(frame == nil)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var calibrationButton: some View {
+        Button("后摄校准", systemImage: "scope", action: onCalibration)
+            .buttonStyle(ThermalActionStyle())
+    }
+
+    private func statusRow<Actions: View>(_ message: String, @ViewBuilder actions: () -> Actions) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) { Text(message); actions() }
+            VStack(alignment: .leading, spacing: 8) { Text(message); actions() }
+        }
+        .font(.subheadline)
+        .foregroundStyle(ThermalTheme.muted)
+    }
+
+    private func start() {
+        restartRear()
+        running = true
+        onStartThermal()
+    }
+
+    private func restartRear() {
+        rearFrames = []
+        rearFailed = false
+        rearNeedsPermission = false
+        rearStatus = "正在启动 iPad 后摄…"
+        rearRefresh += 1
+    }
+
+    private func stop() {
+        guard running else { return }
+        running = false
+        rearFrames = []
+        rendered = nil
+        hotspot = nil
+        hotspotTime = nil
+        hotspotStatus = nil
+        onStopThermal()
+    }
+
+    private func receiveRear() async {
+        let allowed = await RearCameraFeed.requestAccess()
+        guard !Task.isCancelled else { return }
+        guard allowed else {
+            rearStatus = "请在设置中允许访问后置摄像头。"
+            rearFailed = true
+            rearNeedsPermission = true
+            return
+        }
+        for await update in RearCameraFeed.updates(minimumInterval: .milliseconds(28)) {
+            guard !Task.isCancelled else { return }
+            switch update {
+            case .frame(let frame):
+                rearFrames.append(frame)
+                if rearFrames.count > 5 { rearFrames.removeFirst() }
+            case .waiting(let message):
+                rearFrames = []
+                rearStatus = message
+            case .failure(let message):
+                rearFrames = []
+                rearStatus = message
+                rearFailed = true
+            }
+        }
+    }
+
+    private func currentRear(_ now: ContinuousClock.Instant) -> FusionFrame? {
+        rearFrames.last { FusionTiming.isRecent($0.arrival, now: now) }
+    }
+
+    private func currentThermal(_ now: ContinuousClock.Instant) -> FusionFrame? {
+        guard let frame = session.fusionFrame, FusionTiming.isRecent(frame.arrival, now: now) else { return nil }
+        return frame
+    }
+
+    private func currentOutput(_ now: ContinuousClock.Instant) -> Rendered? {
+        guard let rendered, running, currentThermal(now)?.size == rendered.key.calibration.thermal,
+              currentRear(now)?.size == rendered.key.calibration.rear,
+              rendered.key.calibration == calibration, FusionTiming.isRecent(rendered.key.thermal, now: now) else { return nil }
+        return rendered
+    }
+
+    private func currentHotspot(_ now: ContinuousClock.Instant) -> ThermalHotspot? {
+        guard markHotspot, let hotspotTime, hotspotTime.duration(to: now) <= .seconds(2) else { return nil }
+        return hotspot
+    }
+
+    private func renderWhileRunning() async {
+        var previous: RenderKey?
+        while !Task.isCancelled {
+            let now = ContinuousClock.now
+            if mode == .fused, let calibration, let thermal = currentThermal(now), calibration.thermal == thermal.size,
+               let index = FusionTiming.closest(to: thermal.arrival, candidates: rearFrames.map(\.arrival), now: now),
+               rearFrames[index].size == calibration.rear {
+                let rear = rearFrames[index]
+                let key = RenderKey(rear: rear.arrival, thermal: thermal.arrival, calibration: calibration,
+                                    opacity: min(1, max(0, opacity)), enhanced: enhanced, hotspot: currentHotspot(now))
+                if key != previous {
+                    let image = await Task.detached(priority: .userInitiated) {
+                        FusionRenderer.render(rear: rear, thermal: thermal, calibration: calibration,
+                                              opacity: key.opacity, enhanced: key.enhanced, hotspot: key.hotspot)
+                    }.value
+                    guard !Task.isCancelled else { return }
+                    rendered = image.map { Rendered(image: $0, key: key) }
+                    previous = key
+                }
+            } else {
+                rendered = nil
+                previous = nil
+            }
+            try? await Task.sleep(for: .milliseconds(34))
+        }
+    }
+
+    private func trackHotspot() async {
+        hotspot = nil
+        hotspotTime = nil
+        hotspotStatus = "正在读取模组热点…"
+        var failures = 0
+        while !Task.isCancelled {
+            if let thermal = currentThermal(.now), thermal.size.width * 4 == thermal.size.height * 3 {
+                let requestedAt = ContinuousClock.now
+                let result = await Task.detached(priority: .utility) { () -> TB4117HotspotResult in
+                    var connection: UInt32 = 0
+                    let driver = TB4117Connect(&connection)
+                    defer { TB4117Close(connection) }
+                    guard driver.hostStatus == 0 else { return TB4117HotspotResult(status: driver.hostStatus, x: 0, y: 0, temperatureTenths: 0) }
+                    return TB4117QueryHotspot(connection)
+                }.value
+                guard !Task.isCancelled else { return }
+                let celsius = Double(Int32(bitPattern: result.temperatureTenths)) / 10
+                if result.status == 0, (-80...1500).contains(celsius) {
+                    hotspot = ThermalHotspot(x: result.x, y: result.y, celsius: celsius)
+                    hotspotTime = requestedAt
+                    failures = 0
+                } else if result.status != 0xE00002D5 { // kIOReturnBusy
+                    failures += 1
+                    if failures >= 2 || result.status == 0xE00002C7 { // kIOReturnUnsupported
+                        hotspot = nil
+                        hotspotTime = nil
+                        hotspotStatus = "模组热点读取失败，可在测温快照中定位最高温。"
+                        return
+                    }
+                }
+            } else {
+                hotspot = nil
+                hotspotTime = nil
+                hotspotStatus = session.phase == .live ? "当前热像尺寸不支持热点定位。" : "等待实时热像。"
+            }
+            try? await Task.sleep(for: .seconds(1))
+        }
+    }
+}
+
+#Preview("融合空态") { ThermalWorkspace(page: .fusion) }

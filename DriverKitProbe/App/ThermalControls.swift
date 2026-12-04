@@ -2,9 +2,9 @@ import Observation
 import SwiftUI
 
 fileprivate enum CameraField: UInt32, CaseIterable, Sendable {
-    case brightness, contrast, palette, flip, overlayMax, overlayMin, overlayAverage
+    case brightness, contrast, palette, flip, overlayMax, overlayMin, overlayAverage, overlayStream, overlayCenter
 
-    static let overlays: [Self] = [.overlayMax, .overlayMin, .overlayAverage]
+    static let overlays: [Self] = [.overlayStream, .overlayCenter, .overlayMax, .overlayMin, .overlayAverage]
 
     var title: String {
         switch self {
@@ -15,6 +15,8 @@ fileprivate enum CameraField: UInt32, CaseIterable, Sendable {
         case .overlayMax: "画面显示最高温"
         case .overlayMin: "画面显示最低温"
         case .overlayAverage: "画面显示平均温"
+        case .overlayStream: "模组测温叠字"
+        case .overlayCenter: "画面显示中心温度"
         }
     }
 
@@ -27,6 +29,8 @@ fileprivate enum CameraField: UInt32, CaseIterable, Sendable {
         case .overlayMax: UInt32(TB4117OverlayMax)
         case .overlayMin: UInt32(TB4117OverlayMin)
         case .overlayAverage: UInt32(TB4117OverlayAverage)
+        case .overlayStream: UInt32(TB4117OverlayStream)
+        case .overlayCenter: UInt32(TB4117OverlayCenter)
         }
     }
 }
@@ -72,7 +76,10 @@ final class ThermalControlModel {
                     self.store(field, value: result.value)
                 } else {
                     self.values[field] = nil
-                    issues.append("\(field.title) \(Self.hex(result.status))")
+                    let optionalOverlay = field == .overlayStream || field == .overlayCenter
+                    if !optionalOverlay || result.status != 0xE00002C7 { // kIOReturnUnsupported
+                        issues.append("\(field.title) \(Self.hex(result.status))")
+                    }
                 }
             }
             self.notice = issues.isEmpty ? Notice(text: "已读取设备设置", isError: false) :

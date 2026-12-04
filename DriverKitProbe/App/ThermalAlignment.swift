@@ -9,6 +9,7 @@ struct ThermalAlignment: View {
     let uprightOSD: Bool
     let onStartThermal: () -> Void
     let onSettings: () -> Void
+    var onFusion: () -> Void = {}
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicType
@@ -151,23 +152,25 @@ struct ThermalAlignment: View {
     }
 
     private func overlayPanel(rear: FusionFrame, thermal: FusionFrame, fit: FusionCalibration) -> some View {
-        let osd = uprightOSD ? thermal.osd : nil
+        let transform = FusionTransform(fit)
         return VStack(alignment: .leading, spacing: 13) {
             GeometryReader { geometry in
                 let rect = fitImage(rear.size, in: geometry.size)
-                let layerWidth = rect.width * fit.scale
+                let displayScale = rect.width / Double(rear.size.width)
+                let layerWidth = displayScale * Double(thermal.size.width) * transform.magnification
                 ZStack(alignment: .topLeading) {
                     Color.black
                     Image(decorative: rear.image, scale: 1)
                         .resizable()
                         .frame(width: rect.width, height: rect.height)
                         .position(x: rect.midX, y: rect.midY)
-                    ThermalImageSurface(image: thermal.image, orientation: .original, osd: osd)
+                    ThermalImageSurface(image: thermal.osd?.cleanImage ?? thermal.image, orientation: .original)
                         .frame(width: layerWidth, height: layerWidth * Double(thermal.size.height) / Double(thermal.size.width))
                         .scaleEffect(x: fit.mirror ? -1 : 1, y: 1)
                         .rotationEffect(.degrees(fit.rotation))
                         .opacity(opacity)
-                        .position(x: rect.midX + rect.width * fit.x, y: rect.midY + rect.width * fit.y)
+                        .position(x: rect.minX + transform.center.x * displayScale,
+                                  y: rect.minY + transform.center.y * displayScale)
                 }
                 .mask {
                     Rectangle()
@@ -176,9 +179,6 @@ struct ThermalAlignment: View {
                 }
             }
             .frame(height: min(490, max(225, height * 0.57)))
-            .overlay(alignment: .bottomLeading) {
-                if let osd { ThermalOSDBadge(osd: osd).padding(12) }
-            }
             .background(ThermalTheme.inset)
             .clipShape(.rect(cornerRadius: 11))
             .accessibilityLabel("后摄与热像叠加画面")
@@ -271,6 +271,10 @@ struct ThermalAlignment: View {
                     notice = ("已保存当前两路尺寸的校准。", false)
                 }
                 .buttonStyle(ThermalActionStyle())
+            }
+            if savedFit == fit {
+                Button("打开实时融合", systemImage: "square.2.layers.3d", action: onFusion)
+                    .buttonStyle(ThermalActionStyle(prominent: true))
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -457,8 +461,8 @@ private struct AlignmentSource<Actions: View>: View {
     private func image(_ frame: FusionFrame, in container: CGSize) -> some View {
         let dimensions = orientation.displaySize(frame.size)
         let rect = fitImage(dimensions, in: container)
-        let osd = uprightOSD && orientation != .original ? frame.osd : nil
-        return ThermalImageSurface(image: frame.image, orientation: orientation, osd: osd)
+        let label = uprightOSD && orientation != .original ? frame.osd?.label : nil
+        return ThermalImageSurface(image: frame.image, orientation: orientation)
             .frame(width: rect.width, height: rect.height)
             .contentShape(Rectangle())
             .onTapGesture(coordinateSpace: .local) { point in
@@ -483,7 +487,7 @@ private struct AlignmentSource<Actions: View>: View {
                 }
             }
             .overlay(alignment: .bottomLeading) {
-                if let osd { ThermalOSDBadge(osd: osd).padding(8) }
+                if let label { ThermalOSDBadge(image: label).padding(8) }
             }
             .position(x: rect.midX, y: rect.midY)
             .accessibilityLabel(title)

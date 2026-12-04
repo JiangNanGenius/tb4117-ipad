@@ -52,47 +52,106 @@ struct ThermalOSDBounds: Equatable, Sendable {
         guard green >= 90, green * 10 >= red * 13 else { return 0 }
         return green - max(red, blue)
     }
+
+    static func crosshair(in rgba: [UInt8], width: Int, height: Int) -> Self? {
+        guard width >= 9, height >= 9 else { return nil }
+        func highlighted(_ x: Int, _ y: Int) -> Bool {
+            green(in: rgba, at: (y * width + x) * 4) >= 28
+        }
+        var columns = [Int](repeating: 0, count: width)
+        var rows = [Int](repeating: 0, count: height)
+        for y in 0..<height {
+            for x in 0..<width where highlighted(x, y) {
+                columns[x] += 1
+                rows[y] += 1
+            }
+        }
+        guard let x = columns.indices.max(by: { columns[$0] < columns[$1] }),
+              let y = rows.indices.max(by: { rows[$0] < rows[$1] }),
+              (7...24).contains(columns[x]), (7...24).contains(rows[y]), highlighted(x, y) else { return nil }
+
+        func arm(_ dx: Int, _ dy: Int) -> Int {
+            for i in 1...23 {
+                let xx = x + i * dx
+                let yy = y + i * dy
+                guard (0..<width).contains(xx), (0..<height).contains(yy), highlighted(xx, yy) else { return i - 1 }
+            }
+            return 23
+        }
+        let left = arm(-1, 0), right = arm(1, 0), top = arm(0, -1), bottom = arm(0, 1)
+        guard min(left, right, top, bottom) >= 3, max(left, right, top, bottom) <= 13,
+              !highlighted(x - left, y - top), !highlighted(x + right, y - top),
+              !highlighted(x - left, y + bottom), !highlighted(x + right, y + bottom) else { return nil }
+        let x0 = max(0, x - left - 3), y0 = max(0, y - top - 3)
+        return Self(x: x0, y: y0, width: min(width, x + right + 4) - x0,
+                    height: min(height, y + bottom + 4) - y0)
+    }
 }
 
 #if canImport(CoreGraphics)
 import CoreGraphics
 
 struct ThermalOSD: Sendable {
-    let bounds: ThermalOSDBounds
-    let glyphs: CGImage
+    let label: CGImage?
+    let cleanImage: CGImage?
 
     static func extract(from frame: CGImage) -> Self? {
-        let width = min(frame.width, 120)
-        let height = min(frame.height, 20)
-        let rect = CGRect(x: 0, y: 0, width: width, height: height)
-        guard let strip = frame.cropping(to: rect) else { return nil }
+        let strip = Patch(frame: frame, rect: CGRect(x: 0, y: 0, width: min(frame.width, 120),
+                                                     height: min(frame.height, 20)))
+        let center = Patch(frame: frame, rect: CGRect(x: frame.width * 40 / 100, y: frame.height * 34 / 100,
+                                                      width: frame.width * 27 / 100, height: frame.height * 24 / 100))
+        // Keep the original full strip for the optional upright reader.
+        let text = strip.flatMap { ThermalOSDBounds.locate(in: $0.rgba, width: $0.width, height: $0.height) }
+        let cross = center.flatMap { ThermalOSDBounds.crosshair(in: $0.rgba, width: $0.width, height: $0.height) }
+        guard text != nil || cross != nil else { return nil }
 
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmap = CGBitmapInfo.byteOrder32Big.union(CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue))
-        var rgba = [UInt8](repeating: 0, count: width * height * 4)
-        let drawn = rgba.withUnsafeMutableBytes { buffer -> Bool in
-            guard let context = CGContext(data: buffer.baseAddress, width: width, height: height,
-                                          bitsPerComponent: 8, bytesPerRow: width * 4,
-                                          space: colorSpace, bitmapInfo: bitmap.rawValue) else { return false }
-            context.draw(strip, in: rect)
-            return true
+        // In a fusion overlay, let the aligned rear image show through the
+        // glyphs and their compression fringe. Keep the rest of the thermal field.
+        var alpha = Data(repeating: 255, count: frame.width * frame.height)
+        if let strip, let text { strip.erase(&alpha, bounds: text, stride: frame.width, rows: frame.height) }
+        if let center, let cross { center.erase(&alpha, bounds: cross, stride: frame.width, rows: frame.height) }
+        let mask = CGDataProvider(data: alpha as CFData).flatMap {
+            CGImage(width: frame.width, height: frame.height, bitsPerComponent: 8, bitsPerPixel: 8,
+                    bytesPerRow: frame.width, space: CGColorSpaceCreateDeviceGray(),
+                    bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue), provider: $0,
+                    decode: nil, shouldInterpolate: false, intent: .defaultIntent)
         }
-        guard drawn, let region = ThermalOSDBounds.locate(in: rgba, width: width, height: height) else { return nil }
+        return Self(label: text == nil ? nil : strip?.image, cleanImage: mask.flatMap { frame.masking($0) })
+    }
 
-        var glyphs = Data(capacity: region.width * region.height * 4)
-        for y in region.y..<(region.y + region.height) {
-            for x in region.x..<(region.x + region.width) {
-                let excess = ThermalOSDBounds.green(in: rgba, at: (y * width + x) * 4)
-                let alpha = UInt8(clamping: (excess - 20) * 4)
-                glyphs.append(contentsOf: [alpha, alpha, alpha, alpha])
+    private struct Patch {
+        let image: CGImage
+        let rgba: [UInt8]
+        let x: Int
+        let y: Int
+        var width: Int { image.width }
+        var height: Int { image.height }
+
+        init?(frame: CGImage, rect: CGRect) {
+            guard rect.width > 0, rect.height > 0, let image = frame.cropping(to: rect),
+                  let rgba = FusionBitmap.rgba(image) else { return nil }
+            self.image = image
+            self.rgba = rgba
+            x = Int(rect.minX)
+            y = Int(rect.minY)
+        }
+
+        func erase(_ alpha: inout Data, bounds: ThermalOSDBounds, stride: Int, rows: Int) {
+            alpha.withUnsafeMutableBytes { (pixels: UnsafeMutableRawBufferPointer) in
+                for row in bounds.y..<(bounds.y + bounds.height) {
+                    for column in bounds.x..<(bounds.x + bounds.width) {
+                        let offset = (row * width + column) * 4
+                        guard ThermalOSDBounds.green(in: rgba, at: offset) >= 20 else { continue }
+                        let mx = x + column, my = y + row
+                        for yy in max(0, my - 1)...min(rows - 1, my + 1) {
+                            for xx in max(0, mx - 1)...min(stride - 1, mx + 1) {
+                                pixels[yy * stride + xx] = 0
+                            }
+                        }
+                    }
+                }
             }
         }
-        guard let data = CGDataProvider(data: glyphs as CFData),
-              let image = CGImage(width: region.width, height: region.height, bitsPerComponent: 8,
-                                  bitsPerPixel: 32, bytesPerRow: region.width * 4, space: colorSpace,
-                                  bitmapInfo: bitmap, provider: data, decode: nil,
-                                  shouldInterpolate: false, intent: .defaultIntent) else { return nil }
-        return Self(bounds: region, glyphs: image)
     }
 }
 #endif

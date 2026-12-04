@@ -451,6 +451,10 @@ constexpr CameraField CameraFields[TB4117SettingCount] = {
     {ThermalCommandGroup, 1, 2, 0, 1}, // Maximum overlay
     {ThermalCommandGroup, 1, 3, 0, 1}, // Minimum overlay
     {ThermalCommandGroup, 1, 4, 0, 1}, // Average overlay
+    {}, // Manual correction has no configuration field.
+    {}, // Background correction has no configuration field.
+    {ThermalCommandGroup, 1, 31, 0, 1}, // byThermometryStreamOverlay
+    {ThermalCommandGroup, 1, 44, 0, 1}, // byDisplayCenTempEnabled
 };
 
 kern_return_t xu(TB4117USBDriver_IVars* state, uint8_t direction, uint8_t request,
@@ -516,7 +520,7 @@ kern_return_t readCameraField(TB4117USBDriver_IVars* state, CameraField field,
     // the 32-byte layout observed on TB-4117-3/S.
     const bool knownLayout = field.wireSize != 0 ? length == field.wireSize :
         (length == 32 || length == 47);
-    if (!knownLayout) {
+    if (!knownLayout || field.offset >= length) {
         return kIOReturnUnsupported;
     }
     wireSize = static_cast<uint16_t>(length);
@@ -725,7 +729,7 @@ kern_return_t TB4117USBDriver::ReadPayload(void* output, uint32_t* length) {
 }
 
 kern_return_t TB4117USBDriver::CameraSetting(uint64_t setting, uint64_t request, uint64_t* value) {
-    if (setting > TB4117CalibrateBackground) {
+    if (setting >= TB4117SettingCount) {
         return kIOReturnBadArgument;
     }
     ExclusiveAccess access(ivars->controlling);
@@ -735,7 +739,7 @@ kern_return_t TB4117USBDriver::CameraSetting(uint64_t setting, uint64_t request,
     if (!ivars->streamCommitted) {
         return kIOReturnNotReady;
     }
-    if (setting >= TB4117SettingCount) {
+    if (setting == TB4117CalibrateManually || setting == TB4117CalibrateBackground) {
         if (request != 1) {
             return kIOReturnBadArgument;
         }
@@ -753,6 +757,9 @@ kern_return_t TB4117USBDriver::CameraSetting(uint64_t setting, uint64_t request,
     if (status != kIOReturnSuccess) {
         return status;
     }
+    if ((setting == TB4117OverlayStream || setting == TB4117OverlayCenter) && bytes[field.offset] > 1) {
+        return kIOReturnUnsupported;
+    }
     if (!readOnly && bytes[field.offset] != request) {
         // The first byte of a GET is not the channel byte expected by SET.
         bytes[0] = 1;
@@ -768,41 +775,31 @@ kern_return_t TB4117USBDriver::CameraSetting(uint64_t setting, uint64_t request,
     return status;
 }
 
-kern_return_t TB4117USBDriver::CaptureThermal(uint8_t* output, uint32_t* length) {
+namespace {
+kern_return_t thermalDoubleGet(TB4117USBDriver_IVars* state, uint8_t command, uint8_t* request,
+                               uint16_t requestSize, uint8_t* output, uint32_t capacity, uint32_t* length) {
     *length = 0;
-    ExclusiveAccess access(ivars->controlling);
-    if (!access) {
-        return kIOReturnBusy;
-    }
-    if (!ivars->streamCommitted) {
-        return kIOReturnNotReady;
-    }
-
-    auto status = selectThermalCommand(ivars, ThermalCommandGroup, 9);
+    auto status = selectThermalCommand(state, ThermalCommandGroup, command);
     if (status != kIOReturnSuccess) {
         return status;
     }
-    // Channel 1 is the thermal channel. A nonzero year is sufficient for this request.
-    uint8_t request[13]{1};
-    request[8] = 0xea;
-    request[9] = 0x07;
-    status = xu(ivars, ClassInterfaceOut, SetCurrent, ThermalCommandGroup, request, sizeof(request));
+    status = xu(state, ClassInterfaceOut, SetCurrent, ThermalCommandGroup, request, requestSize);
     if (status != kIOReturnSuccess) {
         return status;
     }
     uint32_t headerLength = 0;
-    status = xuLength(ivars, ThermalCommandGroup, headerLength);
+    status = xuLength(state, ThermalCommandGroup, headerLength);
     if (status != kIOReturnSuccess || headerLength != ThermalChunkHeader) {
         return status != kIOReturnSuccess ? status : kIOReturnUnsupported;
     }
     uint8_t chunk[ThermalChunkSize]{};
-    status = xu(ivars, ClassInterfaceIn, GetCurrent, ThermalCommandGroup, chunk, ThermalChunkHeader);
+    status = xu(state, ClassInterfaceIn, GetCurrent, ThermalCommandGroup, chunk, ThermalChunkHeader);
     if (status != kIOReturnSuccess || chunk[0] != 1) {
         return status != kIOReturnSuccess ? status : kIOReturnBadMedia;
     }
 
     const auto total = uvc::readLE32(chunk + 1);
-    if (total < 27 || total > TB4117ThermalCapacity) {
+    if (total == 0 || total > capacity) {
         return kIOReturnNoSpace;
     }
     uint32_t expectedSequence = 0;
@@ -810,7 +807,7 @@ kern_return_t TB4117USBDriver::CaptureThermal(uint8_t* output, uint32_t* length)
         const auto remaining = total - offset;
         uint16_t transferred = 0;
         const uint16_t selector = static_cast<uint16_t>(ThermalCommandGroup) << 8;
-        status = transferControl(ivars, ClassInterfaceIn, GetCurrent, selector, ThermalUnitIndex,
+        status = transferControl(state, ClassInterfaceIn, GetCurrent, selector, ThermalUnitIndex,
                                  chunk, sizeof(chunk), transferred);
         if (status != kIOReturnSuccess) {
             return status;
@@ -832,5 +829,66 @@ kern_return_t TB4117USBDriver::CaptureThermal(uint8_t* output, uint32_t* length)
         offset += body;
     }
     *length = total;
+    return kIOReturnSuccess;
+}
+}
+
+kern_return_t TB4117USBDriver::CaptureThermal(uint8_t* output, uint32_t* length) {
+    *length = 0;
+    ExclusiveAccess access(ivars->controlling);
+    if (!access) {
+        return kIOReturnBusy;
+    }
+    if (!ivars->streamCommitted) {
+        return kIOReturnNotReady;
+    }
+
+    // Channel 1 is the thermal channel. A nonzero year is sufficient for this request.
+    uint8_t request[13]{1};
+    request[8] = 0xea;
+    request[9] = 0x07;
+    return thermalDoubleGet(ivars, 9, request, sizeof(request), output, TB4117ThermalCapacity, length);
+}
+
+kern_return_t TB4117USBDriver::ReadHotspot(uint64_t* output) {
+    ExclusiveAccess access(ivars->controlling);
+    if (!access) {
+        return kIOReturnBusy;
+    }
+    if (!ivars->streamCommitted) {
+        return kIOReturnNotReady;
+    }
+
+    // Request one full-frame ROI, without a JPEG or camera-rendered overlays.
+    uint8_t request[234]{1};
+    request[8] = 0xea;
+    request[9] = 0x07;
+    request[13] = 1; // Region count
+    request[14] = 1; // Region ID
+    request[15] = 1; // Enabled
+    uvc::writeLE32(request + 24, TB4117HotspotWidth);
+    uvc::writeLE32(request + 28, TB4117HotspotHeight);
+    uvc::writeLE32(request + 32, 100); // Reference distance in the ROI request
+
+    uint8_t result[ThermalChunkSize - ThermalChunkHeader]{};
+    uint32_t length = 0;
+    const auto status = thermalDoubleGet(ivars, 10, request, sizeof(request), result, sizeof(result), &length);
+    if (status != kIOReturnSuccess) {
+        return status;
+    }
+    constexpr uint32_t FirstRegion = 26;
+    constexpr uint32_t RegionSize = 21;
+    if (length < FirstRegion + RegionSize || result[FirstRegion] != 1) {
+        return kIOReturnBadMedia;
+    }
+    const auto* region = result + FirstRegion;
+    const auto x = uvc::readLE32(region + 13);
+    const auto y = uvc::readLE32(region + 17);
+    if (x >= TB4117HotspotWidth || y >= TB4117HotspotHeight) {
+        return kIOReturnBadMedia;
+    }
+    output[0] = x;
+    output[1] = y;
+    output[2] = uvc::readLE32(region + 1);
     return kIOReturnSuccess;
 }
