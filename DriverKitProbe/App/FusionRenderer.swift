@@ -62,8 +62,13 @@ enum GuidedThermalUpsampling {
         let rw = transform.rear.width, rh = transform.rear.height
         let tw = transform.thermal.width, th = transform.thermal.height
         var result = rear
-        let luminance = stride(from: 0, to: rear.count, by: 4).map { pixel in
-            (77 * Int(rear[pixel]) + 150 * Int(rear[pixel + 1]) + 29 * Int(rear[pixel + 2])) >> 8
+        var luminance = [Int]()
+        luminance.reserveCapacity(rw * rh)
+        for pixel in stride(from: 0, to: rear.count, by: 4) {
+            let red = 77 * Int(rear[pixel])
+            let green = 150 * Int(rear[pixel + 1])
+            let blue = 29 * Int(rear[pixel + 2])
+            luminance.append((red + green + blue) >> 8)
         }
         var guide = [Int](repeating: 0, count: tw * th)
         for y in 0..<th {
@@ -99,9 +104,15 @@ enum GuidedThermalUpsampling {
                              Float(thermal[c * 4 + 3]) * wc + Float(thermal[d * 4 + 3]) * wd) * amount / 255
                 let target = (y * rw + x) * 4
                 for channel in 0..<3 {
-                    let sum = Float(thermal[a * 4 + channel]) * wa + Float(thermal[b * 4 + channel]) * wb +
-                        Float(thermal[c * 4 + channel]) * wc + Float(thermal[d * 4 + channel]) * wd
-                    result[target + channel] = UInt8(clamping: Int((Float(rear[target + channel]) * (1 - alpha) + sum * amount).rounded()))
+                    let sampleA = Float(thermal[a * 4 + channel]) * wa
+                    let sampleB = Float(thermal[b * 4 + channel]) * wb
+                    let sampleC = Float(thermal[c * 4 + channel]) * wc
+                    let sampleD = Float(thermal[d * 4 + channel]) * wd
+                    let heat = (sampleA + sampleB + sampleC + sampleD) * amount
+                    let offset = target + channel
+                    let visible = Float(rear[offset]) * (1 - alpha)
+                    let channelValue = (visible + heat).rounded()
+                    result[offset] = UInt8(clamping: Int(channelValue))
                 }
             }
         }
