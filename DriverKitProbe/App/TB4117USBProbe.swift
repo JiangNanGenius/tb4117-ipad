@@ -48,6 +48,7 @@ struct ThermalWorkspace: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
     @Environment(\.dynamicTypeSize) private var dynamicType
+    @AppStorage("tb4117.thermalOrientation") private var thermalOrientation: ThermalOrientation = .original
     @State private var page: ThermalPage
     @State private var session = ThermalSession()
     @State private var controls = ThermalControlModel()
@@ -113,7 +114,8 @@ struct ThermalWorkspace: View {
     private func screen(width: CGFloat, height: CGFloat) -> some View {
         switch page {
         case .preview:
-            ThermalMonitor(session: session, wide: width >= 790 && !dynamicType.isAccessibilitySize,
+            ThermalMonitor(session: session, orientation: $thermalOrientation,
+                           wide: width >= 790 && !dynamicType.isAccessibilitySize,
                            height: height, onPreview: togglePreview, onSettings: openDriverSettings,
                            onDiagnostics: { page = .diagnostics }) {
                 page = .measurement
@@ -122,15 +124,16 @@ struct ThermalWorkspace: View {
                 if let jpeg = session.liveJPEG { save(jpeg, type: .jpeg, title: "TB4117-Preview") }
             }
         case .alignment:
-            ThermalAlignment(session: session, width: width, height: height, onStartThermal: startThermal,
-                             onSettings: openDriverSettings)
+            ThermalAlignment(session: session, width: width, height: height, orientation: thermalOrientation,
+                             onStartThermal: startThermal, onSettings: openDriverSettings)
         case .controls:
             ThermalControls(model: controls, enabled: session.deviceReady && !session.capturing,
                             deviceReady: session.deviceReady, wide: width >= 790 && !dynamicType.isAccessibilitySize) {
                 page = .preview
             }
         case .measurement:
-            ThermalMeasurement(session: session, wide: width >= 790 && !dynamicType.isAccessibilitySize,
+            ThermalMeasurement(session: session, orientation: thermalOrientation,
+                               wide: width >= 790 && !dynamicType.isAccessibilitySize,
                                height: height, onPreview: { page = .preview }) {
                 Task { await session.captureSnapshot() }
             } onExport: { data, type in

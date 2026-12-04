@@ -5,6 +5,7 @@ struct ThermalAlignment: View {
     let session: ThermalSession
     let width: CGFloat
     let height: CGFloat
+    let orientation: ThermalOrientation
     let onStartThermal: () -> Void
     let onSettings: () -> Void
 
@@ -128,7 +129,7 @@ struct ThermalAlignment: View {
         let panelHeight = min(310, max(180, height * (wide ? 0.43 : 0.28)))
         return layout {
             AlignmentSource(title: "iPad 后摄", symbol: "camera", frame: rear, height: panelHeight,
-                            status: rearStatus, points: $rearPoints, marking: frozen != nil) {
+                            status: rearStatus, orientation: .original, points: $rearPoints, marking: frozen != nil) {
                 if needsPermission {
                     Button("打开相机设置", systemImage: "gearshape", action: onSettings)
                         .buttonStyle(ThermalActionStyle())
@@ -136,7 +137,7 @@ struct ThermalAlignment: View {
             }
             AlignmentSource(title: "TB‑4117 热像", symbol: "viewfinder", frame: thermal, height: panelHeight,
                             status: session.phase == .snapshot ? "可定格一张测温快照。" : session.message,
-                            points: $thermalPoints, marking: frozen != nil) {
+                            orientation: orientation, points: $thermalPoints, marking: frozen != nil) {
                 if rearRequested && session.previewRequest == nil {
                     Button("重试热像", systemImage: "arrow.clockwise", action: onStartThermal)
                         .buttonStyle(ThermalActionStyle())
@@ -239,7 +240,7 @@ struct ThermalAlignment: View {
             UIPasteboard.general.string = """
             TB4117 后摄校准
             后摄 \(frozen.rear.size.label) · \(pointLabels(rearPoints))
-            热像 \(frozen.thermal.size.label) · \(pointLabels(thermalPoints))
+            热像原始尺寸 \(frozen.thermal.size.label) · \(pointLabels(thermalPoints)) · 显示 \(orientation.title)
             \(frozen.timingLabel) · 热像镜像 \(mirror ? "开" : "关")
             \(activeFit?.code ?? "尚未生成对齐参数")
             """
@@ -401,6 +402,7 @@ private struct AlignmentSource<Actions: View>: View {
     let frame: FusionFrame?
     let height: CGFloat
     let status: String
+    let orientation: ThermalOrientation
     @Binding var points: [FusionPixel]
     let marking: Bool
     @ViewBuilder let actions: () -> Actions
@@ -411,7 +413,7 @@ private struct AlignmentSource<Actions: View>: View {
                 ThermalPanelTitle(title: title, symbol: symbol)
                 Spacer(minLength: 4)
                 if let frame {
-                    Text(frame.size.label)
+                    Text(orientation.displaySize(frame.size).label)
                         .font(.system(.caption, design: .monospaced))
                         .foregroundStyle(ThermalTheme.muted)
                 }
@@ -434,8 +436,8 @@ private struct AlignmentSource<Actions: View>: View {
             .frame(height: height)
             .background(ThermalTheme.inset)
             .clipShape(.rect(cornerRadius: 10))
-            if marking {
-                Text(pointLabels(points))
+            if marking, let frame {
+                Text(pointLabels(points.map { orientation.displayPixel($0, in: frame.size) }))
                     .font(.system(.caption, design: .monospaced))
                     .foregroundStyle(ThermalTheme.muted)
             }
@@ -446,23 +448,24 @@ private struct AlignmentSource<Actions: View>: View {
     }
 
     private func image(_ frame: FusionFrame, in container: CGSize) -> some View {
-        let rect = fitImage(frame.size, in: container)
-        return Image(decorative: frame.image, scale: 1)
+        let dimensions = orientation.displaySize(frame.size)
+        let rect = fitImage(dimensions, in: container)
+        return Image(decorative: frame.image, scale: 1, orientation: orientation.imageOrientation)
             .resizable()
             .interpolation(.none)
             .frame(width: rect.width, height: rect.height)
             .contentShape(Rectangle())
             .onTapGesture(coordinateSpace: .local) { point in
                 guard marking, points.count < 2, rect.width > 0, rect.height > 0 else { return }
-                let x = min(frame.size.width - 1, max(0, Int(point.x / rect.width * Double(frame.size.width))))
-                let y = min(frame.size.height - 1, max(0, Int(point.y / rect.height * Double(frame.size.height))))
-                points.append(FusionPixel(x: x, y: y))
+                let x = min(dimensions.width - 1, max(0, Int(point.x / rect.width * Double(dimensions.width))))
+                let y = min(dimensions.height - 1, max(0, Int(point.y / rect.height * Double(dimensions.height))))
+                points.append(orientation.sourcePixel(FusionPixel(x: x, y: y), in: frame.size))
             }
             .overlay(alignment: .topLeading) {
                 ForEach(points.indices, id: \.self) { index in
-                    let point = points[index]
-                    let x = (Double(point.x) + 0.5) / Double(frame.size.width) * rect.width
-                    let y = (Double(point.y) + 0.5) / Double(frame.size.height) * rect.height
+                    let point = orientation.displayPixel(points[index], in: frame.size)
+                    let x = (Double(point.x) + 0.5) / Double(dimensions.width) * rect.width
+                    let y = (Double(point.y) + 0.5) / Double(dimensions.height) * rect.height
                     Text("\(index + 1)")
                         .font(.caption.weight(.bold).monospacedDigit())
                         .foregroundStyle(.black)

@@ -173,8 +173,29 @@ struct ThermalNotice: View {
     }
 }
 
+extension ThermalOrientation {
+    var title: String {
+        switch self {
+        case .original: "原始方向"
+        case .clockwise: "向右转 90°"
+        case .upsideDown: "旋转 180°"
+        case .counterclockwise: "向左转 90°"
+        }
+    }
+
+    var imageOrientation: Image.Orientation {
+        switch self {
+        case .original: .up
+        case .clockwise: .right
+        case .upsideDown: .down
+        case .counterclockwise: .left
+        }
+    }
+}
+
 struct ThermalMonitor: View {
     let session: ThermalSession
+    @Binding var orientation: ThermalOrientation
     let wide: Bool
     let height: CGFloat
     let onPreview: () -> Void
@@ -208,16 +229,18 @@ struct ThermalMonitor: View {
 
     private var monitor: some View {
         VStack(spacing: 0) {
-            Viewport(session: session)
+            Viewport(session: session, orientation: orientation)
                 .frame(height: min(640, max(280, height * (wide ? 0.70 : 0.57))))
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 14) {
                     zoomControl.frame(width: 158)
                     Spacer(minLength: 0)
+                    orientationControl.fixedSize(horizontal: true, vertical: false)
                     saveControl.fixedSize(horizontal: true, vertical: false)
                 }
                 VStack(alignment: .leading, spacing: 8) {
                     zoomControl
+                    orientationControl
                     saveControl
                 }
             }
@@ -226,6 +249,21 @@ struct ThermalMonitor: View {
         .frame(maxWidth: .infinity)
         .thermalPanel()
         .clipShape(.rect(cornerRadius: 18))
+    }
+
+    private var orientationControl: some View {
+        Menu {
+            Picker("热像方向", selection: $orientation) {
+                ForEach(ThermalOrientation.allCases, id: \.self) { direction in
+                    Text(direction.title).tag(direction)
+                }
+            }
+        } label: {
+            Label(orientation == .original ? "旋转画面" : orientation.title, systemImage: "rotate.right")
+        }
+        .buttonStyle(ThermalActionStyle())
+        .accessibilityLabel("旋转画面")
+        .accessibilityValue(orientation.title)
     }
 
     private var zoomControl: some View {
@@ -254,7 +292,8 @@ struct ThermalMonitor: View {
                 .foregroundStyle(ThermalTheme.subtle)
             Divider().overlay(ThermalTheme.rule)
             if session.phase == .live, let frame = session.liveFrame {
-                LabeledContent("画面尺寸", value: "\(frame.width) × \(frame.height)")
+                let dimensions = orientation.displaySize(FusionImageSize(width: frame.width, height: frame.height))
+                LabeledContent("画面尺寸", value: dimensions.label)
                 LabeledContent("实收帧率", value: session.framesPerSecond.map {
                     $0.formatted(.number.precision(.fractionLength(1))) + " fps"
                 } ?? "测量中")
@@ -297,22 +336,17 @@ struct ThermalMonitor: View {
 
 private struct Viewport: View {
     let session: ThermalSession
+    let orientation: ThermalOrientation
 
     var body: some View {
         ZStack {
             ThermalTheme.previewBackground
             if let frame = session.liveFrame {
-                Image(decorative: frame, scale: 1)
-                    .resizable()
-                    .interpolation(.none)
-                    .scaledToFit()
+                fittedImage(frame)
                     .scaleEffect(CGFloat(session.zoom))
                     .accessibilityLabel("模组实时热像")
             } else if session.phase == .snapshot, let capture = session.capture {
-                Image(decorative: capture.image, scale: 1)
-                    .resizable()
-                    .interpolation(.none)
-                    .scaledToFit()
+                fittedImage(capture.image)
                     .accessibilityLabel("最近一次测温快照")
             } else {
                 standby
@@ -332,6 +366,14 @@ private struct Viewport: View {
                 .background(ThermalTheme.inset.opacity(0.94), in: Capsule())
                 .padding(21)
         }
+    }
+
+    private func fittedImage(_ frame: CGImage) -> some View {
+        let dimensions = orientation.displaySize(FusionImageSize(width: frame.width, height: frame.height))
+        return Image(decorative: frame, scale: 1, orientation: orientation.imageOrientation)
+            .resizable()
+            .interpolation(.none)
+            .aspectRatio(CGFloat(dimensions.width) / CGFloat(dimensions.height), contentMode: .fit)
     }
 
     private var standby: some View {

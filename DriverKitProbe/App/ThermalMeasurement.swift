@@ -32,10 +32,13 @@ struct ThermalPoint {
     let x: Int
     let y: Int
     let celsius: Float
+
+    var pixel: FusionPixel { FusionPixel(x: x, y: y) }
 }
 
 struct ThermalMeasurement: View {
     let session: ThermalSession
+    let orientation: ThermalOrientation
     let wide: Bool
     let height: CGFloat
     let onPreview: () -> Void
@@ -84,11 +87,11 @@ struct ThermalMeasurement: View {
             HStack(spacing: 10) {
                 ThermalPanelTitle(title: "点选测温", symbol: "scope")
                 Spacer(minLength: 4)
-                Text("\(capture.data.width) × \(capture.data.height)")
+                Text(orientation.displaySize(FusionImageSize(width: capture.data.width, height: capture.data.height)).label)
                     .font(.system(.caption, design: .monospaced))
                     .foregroundStyle(ThermalTheme.muted)
             }
-            SnapshotImage(capture: capture, selected: Binding(
+            SnapshotImage(capture: capture, orientation: orientation, selected: Binding(
                 get: { session.selectedPoint },
                 set: { session.selectedPoint = $0 }
             ))
@@ -120,8 +123,10 @@ struct ThermalMeasurement: View {
             }
             Divider().overlay(ThermalTheme.rule)
             if let point = session.selectedPoint {
+                let size = FusionImageSize(width: snapshot.width, height: snapshot.height)
+                let coordinate = orientation.displayPixel(point.pixel, in: size)
                 TemperatureReading(title: "选中点", value: point.celsius, tint: ThermalTheme.accent)
-                Text("X \(point.x) · Y \(point.y)")
+                Text("X \(coordinate.x) · Y \(coordinate.y)")
                     .font(.system(.footnote, design: .monospaced))
                     .foregroundStyle(ThermalTheme.muted)
             } else {
@@ -168,34 +173,39 @@ private struct TemperatureReading: View {
 
 private struct SnapshotImage: View {
     let capture: ThermalSession.Capture
+    let orientation: ThermalOrientation
     @Binding var selected: ThermalPoint?
 
     var body: some View {
         GeometryReader { geometry in
             let image = capture.image
-            let snapshot = capture.data
-            let scale = min(geometry.size.width / CGFloat(image.width), geometry.size.height / CGFloat(image.height))
-            let width = CGFloat(image.width) * scale
-            let height = CGFloat(image.height) * scale
-            Image(decorative: image, scale: 1)
+            let matrixSize = FusionImageSize(width: capture.data.width, height: capture.data.height)
+            let displayedMatrix = orientation.displaySize(matrixSize)
+            let displayedImage = orientation.displaySize(FusionImageSize(width: image.width, height: image.height))
+            let scale = min(geometry.size.width / CGFloat(displayedImage.width),
+                            geometry.size.height / CGFloat(displayedImage.height))
+            let width = CGFloat(displayedImage.width) * scale
+            let height = CGFloat(displayedImage.height) * scale
+            Image(decorative: image, scale: 1, orientation: orientation.imageOrientation)
                 .resizable()
                 .interpolation(.none)
                 .frame(width: width, height: height)
                 .contentShape(Rectangle())
                 .gesture(SpatialTapGesture().onEnded { tap in
                     guard width > 0, height > 0 else { return }
-                    let x = min(snapshot.width - 1, max(0, Int(tap.location.x * CGFloat(snapshot.width) / width)))
-                    let y = min(snapshot.height - 1, max(0, Int(tap.location.y * CGFloat(snapshot.height) / height)))
-                    select(x: x, y: y)
+                    let x = min(displayedMatrix.width - 1, max(0, Int(tap.location.x * CGFloat(displayedMatrix.width) / width)))
+                    let y = min(displayedMatrix.height - 1, max(0, Int(tap.location.y * CGFloat(displayedMatrix.height) / height)))
+                    select(orientation.sourcePixel(FusionPixel(x: x, y: y), in: matrixSize))
                 })
                 .overlay(alignment: .topLeading) {
                     if let selected {
+                        let point = orientation.displayPixel(selected.pixel, in: matrixSize)
                         Image(systemName: "scope")
                             .font(.system(size: 23, weight: .semibold))
                             .foregroundStyle(.white)
                             .shadow(color: .black, radius: 2)
-                            .position(x: (CGFloat(selected.x) + 0.5) * width / CGFloat(snapshot.width),
-                                      y: (CGFloat(selected.y) + 0.5) * height / CGFloat(snapshot.height))
+                            .position(x: (CGFloat(point.x) + 0.5) * width / CGFloat(displayedMatrix.width),
+                                      y: (CGFloat(point.y) + 0.5) * height / CGFloat(displayedMatrix.height))
                             .allowsHitTesting(false)
                             .accessibilityHidden(true)
                     }
@@ -203,16 +213,20 @@ private struct SnapshotImage: View {
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("热像测温图")
                 .accessibilityValue(selected.map {
-                    "X \($0.x) · Y \($0.y) · \($0.celsius.formatted(.number.precision(.fractionLength(1)))) °C"
+                    let point = orientation.displayPixel($0.pixel, in: matrixSize)
+                    return "X \(point.x) · Y \(point.y) · \($0.celsius.formatted(.number.precision(.fractionLength(1)))) °C"
                 } ?? "尚未选点")
                 .accessibilityAction(named: Text("测量中心点")) {
-                    select(x: snapshot.width / 2, y: snapshot.height / 2)
+                    let center = FusionPixel(x: displayedMatrix.width / 2, y: displayedMatrix.height / 2)
+                    select(orientation.sourcePixel(center, in: matrixSize))
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
-    private func select(x: Int, y: Int) {
-        selected = capture.data.sample(x: x, y: y).map { ThermalPoint(x: x, y: y, celsius: $0) }
+    private func select(_ point: FusionPixel) {
+        selected = capture.data.sample(x: point.x, y: point.y).map {
+            ThermalPoint(x: point.x, y: point.y, celsius: $0)
+        }
     }
 }

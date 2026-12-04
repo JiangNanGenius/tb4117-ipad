@@ -23,6 +23,36 @@ struct FusionPixel: Equatable, Sendable {
     var label: String { "(\(x), \(y))" }
 }
 
+enum ThermalOrientation: Int, CaseIterable {
+    case original, clockwise, upsideDown, counterclockwise
+
+    func displaySize(_ source: FusionImageSize) -> FusionImageSize {
+        switch self {
+        case .original, .upsideDown: source
+        case .clockwise, .counterclockwise: FusionImageSize(width: source.height, height: source.width)
+        }
+    }
+
+    func displayPixel(_ pixel: FusionPixel, in source: FusionImageSize) -> FusionPixel {
+        switch self {
+        case .original: pixel
+        case .clockwise: FusionPixel(x: source.height - 1 - pixel.y, y: pixel.x)
+        case .upsideDown: FusionPixel(x: source.width - 1 - pixel.x, y: source.height - 1 - pixel.y)
+        case .counterclockwise: FusionPixel(x: pixel.y, y: source.width - 1 - pixel.x)
+        }
+    }
+
+    func sourcePixel(_ pixel: FusionPixel, in source: FusionImageSize) -> FusionPixel {
+        let displayed = displaySize(source)
+        switch self {
+        case .original: return pixel
+        case .clockwise: return Self.counterclockwise.displayPixel(pixel, in: displayed)
+        case .upsideDown: return displayPixel(pixel, in: displayed)
+        case .counterclockwise: return Self.clockwise.displayPixel(pixel, in: displayed)
+        }
+    }
+}
+
 struct FusionCalibration: Codable, Equatable, Sendable {
     private let version = 1
     let rear: FusionImageSize
