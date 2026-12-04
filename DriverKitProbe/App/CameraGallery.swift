@@ -1,5 +1,6 @@
 import AVKit
 import SwiftUI
+import UIKit
 
 struct CameraGallery: View {
     let groups: [CameraCaptureGroup]
@@ -54,9 +55,6 @@ struct CameraGallery: View {
                     .frame(minHeight: 44)
                 }
                 .buttonStyle(.plain)
-                .swipeActions {
-                    Button("存到文件", systemImage: "square.and.arrow.up") { export = Export(files: [file]) }
-                }
             }
             Button(group.files.count > 1 ? "整组存到文件" : "存到文件", systemImage: "square.and.arrow.up") {
                 export = Export(files: group.files)
@@ -72,11 +70,13 @@ private struct CameraGalleryPreview: View {
     let file: URL
     @State private var player: AVPlayer?
     @State private var photo: UIImage?
+    @State private var unreadable = false
 
     var body: some View {
         Group {
             if let player { VideoPlayer(player: player) }
             else if let photo { Image(uiImage: photo).resizable().scaledToFit() }
+            else if unreadable { ContentUnavailableView("无法打开照片", systemImage: "photo.badge.exclamationmark") }
             else { ProgressView() }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -85,7 +85,10 @@ private struct CameraGalleryPreview: View {
         .toolbar { ShareLink(item: file) }
         .task(id: file) {
             if file.pathExtension == "mp4" { player = AVPlayer(url: file) }
-            else { photo = UIImage(contentsOfFile: file.path) }
+            else {
+                photo = UIImage(contentsOfFile: file.path)
+                unreadable = photo == nil
+            }
         }
         .onDisappear { player?.pause() }
     }

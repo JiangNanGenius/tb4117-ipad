@@ -100,7 +100,7 @@ final class ThermalControlModel {
             let driver = TB4117Connect(&connection)
             defer { TB4117Close(connection) }
             guard driver.hostStatus == 0 else { return (Self.channelError(driver.hostStatus), Self.connectionError(driver.hostStatus)) }
-            let probe = TB4117CheckThermalChannel(connection, 0)
+            let probe = await Self.probeChannel(connection, retry: false)
             return (probe, await Self.request(connection, field: .palette))
         } complete: { probe, palette in
             self.channel = probe
@@ -143,7 +143,7 @@ final class ThermalControlModel {
             var connection: UInt32 = 0
             let driver = TB4117Connect(&connection)
             defer { TB4117Close(connection) }
-            let probe = driver.hostStatus == 0 ? TB4117CheckThermalChannel(connection, retryChannel ? 1 : 0) :
+            let probe = driver.hostStatus == 0 ? await Self.probeChannel(connection, retry: retryChannel) :
                 Self.channelError(driver.hostStatus)
             var readings: [(CameraField, TB4117ControlResult)] = []
             for field in CameraField.allCases {
@@ -215,6 +215,14 @@ final class ThermalControlModel {
         var result = TB4117ChannelDiagnostics()
         result.status = status
         return result
+    }
+
+    private nonisolated static func probeChannel(_ connection: UInt32, retry: Bool) async -> TB4117ChannelDiagnostics {
+        let request: UInt32 = retry ? 1 : 0
+        let result = TB4117CheckThermalChannel(connection, request)
+        guard result.status == 0xE00002D5 else { return result }
+        try? await Task.sleep(for: .milliseconds(100))
+        return TB4117CheckThermalChannel(connection, request)
     }
 
     private nonisolated static func request(_ connection: UInt32, field: CameraField,

@@ -185,6 +185,7 @@ struct ThermalHotspot: Equatable, Sendable {
 #if canImport(CoreGraphics)
 import CoreGraphics
 import CoreImage
+import CoreText
 import ImageIO
 import MetalKit
 import UniformTypeIdentifiers
@@ -345,6 +346,34 @@ enum FusionRenderer {
         let result = original.clampedToExtent().transformed(by: move.concatenating(scale))
             .applyingFilter("CIColorControls", parameters: [kCIInputBrightnessKey: brightness, kCIInputContrastKey: contrast])
         return context.createCGImage(result, from: original.extent) ?? image
+    }
+
+    static func annotated(_ image: CGImage, with labels: [String]) -> CGImage {
+        guard !labels.isEmpty, let canvas = FusionBitmap.context(width: image.width, height: image.height) else { return image }
+        let width = CGFloat(image.width), height = CGFloat(image.height)
+        let fontSize = max(10, min(20, width / 44))
+        let padding = max(4, fontSize * 0.56)
+        let font = CTFontCreateWithName("Menlo" as CFString, fontSize, nil)
+        let foreground = CGColor(gray: 1, alpha: 1)
+        canvas.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        canvas.textMatrix = .identity
+        for (index, label) in labels.enumerated() {
+            let text = NSAttributedString(string: label, attributes: [
+                .init(kCTFontAttributeName as String): font,
+                .init(kCTForegroundColorAttributeName as String): foreground
+            ])
+            let line = CTLineCreateWithAttributedString(text as CFAttributedString)
+            let textWidth = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+            let y = height - padding - (fontSize + 2 * padding) * CGFloat(index + 1)
+            let rect = CGRect(x: max(0, width - 3 * padding - textWidth), y: y, width: textWidth + 2 * padding,
+                              height: fontSize + padding * 1.55)
+            canvas.setFillColor(CGColor(gray: 0, alpha: 0.72))
+            canvas.addPath(CGPath(roundedRect: rect, cornerWidth: padding, cornerHeight: padding, transform: nil))
+            canvas.fillPath()
+            canvas.textPosition = CGPoint(x: rect.minX + padding, y: rect.minY + padding * 0.64)
+            CTLineDraw(line, canvas)
+        }
+        return canvas.makeImage() ?? image
     }
 
     static func thermalImage(_ frame: FusionFrame, orientation: ThermalOrientation, uprightOSD: Bool,

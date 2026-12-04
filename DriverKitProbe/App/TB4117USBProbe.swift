@@ -132,7 +132,7 @@ struct ThermalWorkspace: View {
         .task(id: session.previewRequest) {
             if let request = session.previewRequest { await session.runPreview(request) }
         }
-        .task(id: session.phase == .live ? session.previewRequest : nil) {
+        .task(id: session.phase == .live) {
             if session.phase == .live { controls.prepareChannel() }
         }
         .task(id: scenePhase == .active && thermalEnabled) {

@@ -16,6 +16,7 @@ struct CameraFrame: Sendable {
     let time: Double
     let arrival: ContinuousClock.Instant
     var live = true
+    var annotations: [String] = []
 
     var size: FusionImageSize { FusionImageSize(width: image.width, height: image.height) }
 }
@@ -114,7 +115,6 @@ final class CameraMedia {
     @ObservationIgnored private var microphone: CameraMicrophone?
     @ObservationIgnored private var healthCheck: Task<Void, Never>?
     @ObservationIgnored private var request = UUID()
-    @ObservationIgnored private var lastInput: ContinuousClock.Instant?
 
     var locked: Bool { phase != .idle }
 
@@ -174,13 +174,12 @@ final class CameraMedia {
                 microphone = audio
                 audioActive = audio != nil
                 recordingStarted = .now
-                lastInput = .now
                 phase = .recording
                 healthCheck = Task {
                     while !Task.isCancelled, phase == .recording {
                         try? await Task.sleep(for: .milliseconds(200))
                         guard !Task.isCancelled, request == ticket, phase == .recording else { return }
-                        if movie?.failed == true || (lastInput.map { $0.duration(to: .now) > .seconds(1) } ?? false) {
+                        if let movie, movie.failed || movie.stalled {
                             finish(reason: "画面中断，已结束录像。")
                             return
                         }
@@ -196,8 +195,8 @@ final class CameraMedia {
 
     func offer(_ frame: CameraFrame, originals: CameraOriginals? = nil) {
         guard phase == .recording, frame.live, let movie else { return }
-        if movie.offer(frame, originals: recordingOriginals ? originals : nil) { lastInput = .now }
-        else if movie.failed { finish(reason: "录像编码中断。") }
+        _ = movie.offer(frame, originals: recordingOriginals ? originals : nil)
+        if movie.failed { finish(reason: "录像编码中断。") }
     }
 
     func finish(reason: String? = nil) {
@@ -262,9 +261,11 @@ private final class MovieRecording: @unchecked Sendable {
     private var closed = false
     private var problem = false
     private var newest = -Double.infinity
+    private var lastWrite = ContinuousClock.now
 
     var fileCount: Int { writers.count }
     var failed: Bool { guardLock.withLock { problem } || writers.contains(where: \.failed) }
+    var stalled: Bool { guardLock.withLock { lastWrite.duration(to: .now) > .seconds(1) } }
 
     init(frame: CameraFrame, originals: CameraOriginals?, withAudio: Bool) throws {
         let folder = try CaptureFolder()
@@ -305,6 +306,7 @@ private final class MovieRecording: @unchecked Sendable {
                 for (writer, buffer) in zip(self.writers, pixels) {
                     if !writer.append(buffer, at: time) { self.guardLock.withLock { self.problem = true } }
                 }
+                self.guardLock.withLock { self.lastWrite = .now }
             }
             return true
         }

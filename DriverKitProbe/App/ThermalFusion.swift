@@ -112,6 +112,7 @@ struct ThermalCamera: View {
         let grayPolarity: Float
         let hotspot: ThermalHotspot?
         let look: Look
+        let annotations: [String]
     }
 
     private struct Work: Sendable {
@@ -127,6 +128,7 @@ struct ThermalCamera: View {
         let colorStyle: FusionColorStyle
         let grayPolarity: Float
         let look: Look
+        let annotations: [String]
         let live: Bool
 
         func render() -> CameraFrame? {
@@ -137,13 +139,15 @@ struct ThermalCamera: View {
                                                         crop: geometry.crop, strength: colorStrength, hotspot: hotspot,
                                                         style: colorStyle, grayPolarity: grayPolarity,
                                                         suppressGhosts: true) else { return nil }
-                return CameraFrame(image: tune(image, zoom: 1), mode: mode, time: rear.captureTime, arrival: thermal.arrival)
+                return CameraFrame(image: tune(image, zoom: 1), mode: mode, time: rear.captureTime, arrival: thermal.arrival,
+                                   annotations: annotations)
             case .thermal:
                 guard let thermal, let image = FusionRenderer.thermalImage(thermal, orientation: orientation,
                                                                            uprightOSD: uprightOSD, hotspot: hotspot,
                                                                            showModuleAnnotations: showModuleAnnotations)
                 else { return nil }
-                return CameraFrame(image: tune(image, zoom: look.zoom), mode: mode, time: thermal.captureTime, arrival: thermal.arrival, live: live)
+                return CameraFrame(image: tune(image, zoom: look.zoom), mode: mode, time: thermal.captureTime, arrival: thermal.arrival,
+                                   live: live, annotations: annotations)
             case .rear:
                 guard let rear else { return nil }
                 return CameraFrame(image: tune(rear.image, zoom: look.zoom), mode: mode, time: rear.captureTime, arrival: rear.arrival)
@@ -151,7 +155,8 @@ struct ThermalCamera: View {
         }
 
         private func tune(_ image: CGImage, zoom: Double) -> CGImage {
-            FusionRenderer.adjusted(image, brightness: look.brightness, contrast: look.contrast, zoom: zoom)
+            let adjusted = FusionRenderer.adjusted(image, brightness: look.brightness, contrast: look.contrast, zoom: zoom)
+            return FusionRenderer.annotated(adjusted, with: annotations)
         }
     }
 
@@ -423,14 +428,16 @@ struct ThermalCamera: View {
                     }
                 }
                 .position(x: rect.midX, y: rect.midY)
-                .accessibilityLabel(frame.mode == .fused ? "处理后的融合热像" : "\(frame.mode.rawValue)取景画面")
+                .accessibilityLabel(([frame.mode == .fused ? "处理后的融合热像" : "\(frame.mode.rawValue)取景画面"] + frame.annotations)
+                    .joined(separator: "，"))
                 .accessibilityIdentifier("camera.processed-image")
         }
     }
 
     @ViewBuilder
     private func temperatureBadges(_ now: ContinuousClock.Instant) -> some View {
-        if active, mode != .rear, showCenterTemperature || markHotspot {
+        if active, mode != .rear, showCenterTemperature || markHotspot,
+           currentOutput(now)?.annotations.isEmpty != false {
             let current = recentReadings(now)
             let map = temperatureMap?.data
             let center = map.map { $0.sample(x: $0.width / 2, y: $0.height / 2) } ?? current?.center.map { Float($0) }
@@ -455,6 +462,17 @@ struct ThermalCamera: View {
             .padding(.horizontal, 9).padding(.vertical, 5)
             .background(.black.opacity(0.74), in: Capsule())
             .accessibilityIdentifier(identifier)
+    }
+
+    private func temperatureAnnotations(_ now: ContinuousClock.Instant) -> [String] {
+        guard mode != .rear else { return [] }
+        let current = recentReadings(now)
+        let map = temperatureMap?.data
+        let center = map.map { $0.sample(x: $0.width / 2, y: $0.height / 2) } ?? current?.center.map { Float($0) }
+        let maximum = map?.maximum ?? current?.maximum.map { Float($0.celsius) }
+        return [(showCenterTemperature, "中心温", center), (markHotspot, "最高温", maximum)].compactMap { enabled, title, value in
+            enabled ? "\(title) \(value.map(celsius) ?? "—")" : nil
+        }
     }
 
     private func alignmentTargetView(_ frame: CameraFrame, geometry: FusionViewGeometry) -> some View {
@@ -606,7 +624,12 @@ struct ThermalCamera: View {
     private func captureButton(_ now: ContinuousClock.Instant) -> some View {
         Button {
             guard let frame = currentOutput(.now) else { return }
-            media.takePhoto(frame, originals: captureOriginals ? originalFrames(for: frame) : nil)
+            if temperatureMap != nil {
+                let image = FusionRenderer.annotated(frame.image, with: temperatureAnnotations(.now))
+                media.takePhoto(CameraFrame(image: image, mode: frame.mode, time: frame.time, arrival: frame.arrival, live: false))
+            } else {
+                media.takePhoto(frame, originals: captureOriginals ? originalFrames(for: frame) : nil)
+            }
         } label: { actionLabel("拍照", symbol: "camera") }
             .buttonStyle(ThermalActionStyle(prominent: true)).disabled(currentOutput(now) == nil || media.takingPhoto)
             .accessibilityIdentifier("camera.photo")
@@ -999,15 +1022,16 @@ struct ThermalCamera: View {
         let style = mode == .fused ? appliedColorStyle : .module
         let polarity = mode == .fused ? deviceControls.grayPolarity : 0
         let point = markHotspot && mode != .rear ? recentReadings(now)?.maximum : nil
+        let annotations = temperatureAnnotations(now)
         let work = Work(rear: rear, thermal: mode == .thermal ? source : pair?.thermal, geometry: geometry, mode: mode,
                         orientation: orientation, uprightOSD: uprightOSD, showModuleAnnotations: showModuleAnnotations,
                         hotspot: point, colorStrength: strength,
-                        colorStyle: style, grayPolarity: polarity, look: appliedLook,
+                        colorStyle: style, grayPolarity: polarity, look: appliedLook, annotations: annotations,
                         live: mode != .thermal || thermal != nil)
         return (work, RenderKey(arrival: source.arrival, geometry: geometry, orientation: orientation,
                                 uprightOSD: uprightOSD, showModuleAnnotations: showModuleAnnotations,
                                 colorStrength: strength, colorStyle: style, grayPolarity: polarity,
-                                hotspot: point, look: appliedLook))
+                                hotspot: point, look: appliedLook, annotations: annotations))
     }
 
     private func presentFrames() async {
