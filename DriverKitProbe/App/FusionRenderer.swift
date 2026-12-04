@@ -319,24 +319,27 @@ enum FusionRenderer {
     }
 
     static func thermalImage(_ frame: FusionFrame, orientation: ThermalOrientation, uprightOSD: Bool,
-                             hotspot: ThermalHotspot? = nil) -> CGImage? {
-        guard let image = orientedThermal(frame, orientation: orientation, uprightOSD: uprightOSD) else { return nil }
+                             hotspot: ThermalHotspot? = nil, showModuleAnnotations: Bool = true) -> CGImage? {
+        guard let image = orientedThermal(frame, orientation: orientation, uprightOSD: uprightOSD,
+                                          showModuleAnnotations: showModuleAnnotations) else { return nil }
         guard let hotspot else { return image }
         let point = hotspot.position(in: frame.size)
         let pixel = orientation.displayPixel(FusionPixel(x: Int(point.x), y: Int(point.y)), in: frame.size)
         return marking(image, at: CGPoint(x: Double(pixel.x) + 0.5, y: Double(pixel.y) + 0.5))
     }
 
-    private static func orientedThermal(_ frame: FusionFrame, orientation: ThermalOrientation, uprightOSD: Bool) -> CGImage? {
-        guard orientation != .original else { return frame.image }
+    private static func orientedThermal(_ frame: FusionFrame, orientation: ThermalOrientation, uprightOSD: Bool,
+                                        showModuleAnnotations: Bool) -> CGImage? {
+        let clean = frame.osd?.cleanImage ?? frame.image
+        guard orientation != .original else { return showModuleAnnotations ? frame.image : clean }
         let exif: CGImagePropertyOrientation = switch orientation {
         case .original: .up
         case .clockwise: .right
         case .upsideDown: .down
         case .counterclockwise: .left
         }
-        let label = uprightOSD ? frame.osd?.label : nil
-        let source = label == nil ? frame.image : (frame.osd?.cleanImage ?? frame.image)
+        let label = showModuleAnnotations && uprightOSD ? frame.osd?.label : nil
+        let source = showModuleAnnotations && label == nil ? frame.image : clean
         let rotated = CIImage(cgImage: source).oriented(exif)
         guard let image = context.createCGImage(rotated, from: rotated.extent) else { return nil }
         guard let label, let canvas = FusionBitmap.context(width: image.width, height: image.height) else { return image }

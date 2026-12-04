@@ -26,6 +26,7 @@ struct ThermalCamera: View {
     @AppStorage("tb4117.microphoneEnabled") private var wantsMicrophone = false
     @AppStorage("tb4117.showCenterTemperature") private var showCenterTemperature = false
     @AppStorage("tb4117.showMaximumTemperature") private var markHotspot = false
+    @AppStorage("tb4117.showModuleAnnotations") private var showModuleAnnotations = true
     @AppStorage("tb4117.mountReferenceFlip") private var mountReferenceFlip: Int?
     @AppStorage("tb4117.savedCalibrationFlip") private var savedCalibrationFlip: Int?
     @AppStorage("tb4117.lastHardwareFlip") private var lastHardwareFlip: Int?
@@ -67,6 +68,7 @@ struct ThermalCamera: View {
         let geometry: Geometry?
         let orientation: ThermalOrientation
         let uprightOSD: Bool
+        let showModuleAnnotations: Bool
         let colorStrength: Float
         let colorStyle: FusionColorStyle
         let grayPolarity: Float
@@ -80,6 +82,7 @@ struct ThermalCamera: View {
         let mode: CameraMode
         let orientation: ThermalOrientation
         let uprightOSD: Bool
+        let showModuleAnnotations: Bool
         let hotspot: ThermalHotspot?
         let colorStrength: Float
         let colorStyle: FusionColorStyle
@@ -96,7 +99,8 @@ struct ThermalCamera: View {
                 return CameraFrame(image: image, mode: mode, time: rear.captureTime, arrival: thermal.arrival)
             case .thermal:
                 guard let thermal, let image = FusionRenderer.thermalImage(thermal, orientation: orientation,
-                                                                           uprightOSD: uprightOSD, hotspot: hotspot)
+                                                                           uprightOSD: uprightOSD, hotspot: hotspot,
+                                                                           showModuleAnnotations: showModuleAnnotations)
                 else { return nil }
                 return CameraFrame(image: image, mode: mode, time: thermal.captureTime, arrival: thermal.arrival, live: live)
             case .rear:
@@ -134,7 +138,8 @@ struct ThermalCamera: View {
     private var wantsFusion: Bool { presentingLive && mode == .fused && session.phase == .live }
     private var rearRequest: Int? { active && (mode == .rear || wantsFusion) ? rearRefresh : nil }
     private var temperaturePolling: TemperaturePolling? {
-        guard presentingLive, mode != .rear, session.phase == .live, !session.capturing else { return nil }
+        guard presentingLive, mode != .rear, session.phase == .live, !session.capturing,
+              deviceControls.operation == nil else { return nil }
         let mask = (showCenterTemperature ? UInt32(TB4117MeasureCenter) : 0) |
             (markHotspot ? UInt32(TB4117MeasureMaximum) : 0)
         return mask == 0 ? nil : TemperaturePolling(preview: session.previewRequest, mask: mask)
@@ -591,7 +596,8 @@ struct ThermalCamera: View {
                     ForEach(ThermalOrientation.allCases, id: \.self) { angle in Text(angle.title).tag(angle) }
                 }
                 .disabled(media.locked)
-                Toggle("温度叠字横排", isOn: $uprightOSD)
+                Toggle("显示模组叠字与准星", isOn: $showModuleAnnotations)
+                Toggle("模组温度叠字横排", isOn: $uprightOSD).disabled(!showModuleAnnotations)
             }
             if !media.exportURLs.isEmpty {
                 Menu("存到文件", systemImage: "folder") {
@@ -830,11 +836,13 @@ struct ThermalCamera: View {
         let polarity = mode == .fused ? deviceControls.grayPolarity : 0
         let point = markHotspot && mode != .rear ? recentReadings(now)?.maximum : nil
         let work = Work(rear: rear, thermal: mode == .thermal ? source : thermal, geometry: geometry, mode: mode,
-                        orientation: orientation, uprightOSD: uprightOSD, hotspot: point, colorStrength: strength,
+                        orientation: orientation, uprightOSD: uprightOSD, showModuleAnnotations: showModuleAnnotations,
+                        hotspot: point, colorStrength: strength,
                         colorStyle: style, grayPolarity: polarity,
                         live: mode != .thermal || thermal != nil)
         return (work, RenderKey(arrival: source.arrival, geometry: geometry, orientation: orientation,
-                                uprightOSD: uprightOSD, colorStrength: strength, colorStyle: style, grayPolarity: polarity,
+                                uprightOSD: uprightOSD, showModuleAnnotations: showModuleAnnotations,
+                                colorStrength: strength, colorStyle: style, grayPolarity: polarity,
                                 hotspot: point), residual)
     }
 

@@ -260,6 +260,7 @@ struct ThermalControls: View {
     @State private var more = false
 
     private var canEdit: Bool { deviceReady && !busy && model.operation == nil }
+    private var needsSettings: Bool { canEdit && model.values[.brightness] == nil }
 
     var body: some View {
         ScrollView {
@@ -296,8 +297,8 @@ struct ThermalControls: View {
         }
         .frame(idealWidth: 410, minHeight: 300, idealHeight: 475)
         .background(ThermalTheme.canvas)
-        .task(id: deviceReady) {
-            if canEdit && model.values.isEmpty { model.load() }
+        .task(id: needsSettings) {
+            if needsSettings { model.load() }
         }
         .scrollDismissesKeyboard(.interactively)
     }
