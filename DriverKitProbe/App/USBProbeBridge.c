@@ -146,7 +146,7 @@ TB4117StreamInfo TB4117CopyVideoStatus(uint32_t connection) {
         result.hostStatus = (uint32_t)(status != KERN_SUCCESS ? status : kIOReturnUnderrun);
         return result;
     }
-    if (values[TB4117InfoVersion] != TB4117DriverProtocolVersion) {
+    if (values[TB4117InfoVersion] < TB4117StreamProtocolMinimum || values[TB4117InfoVersion] > TB4117DriverProtocolVersion) {
         result.hostStatus = (uint32_t)kIOReturnUnsupported;
         return result;
     }

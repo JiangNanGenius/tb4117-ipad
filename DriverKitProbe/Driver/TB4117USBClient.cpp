@@ -117,8 +117,8 @@ kern_return_t TB4117USBClient::ExternalMethod(uint64_t selector,
             .checkStructureOutputSize = 0,
         },
     };
-    static_assert(sizeof(methods) / sizeof(methods[0]) == TB4117CameraSettingDetailed + 1);
-    if (arguments == nullptr || selector >= sizeof(methods) / sizeof(methods[0])) {
+    static_assert(sizeof(methods) / sizeof(methods[0]) == TB4117UserClientMethodCount);
+    if (arguments == nullptr || selector >= TB4117UserClientMethodCount) {
         return kIOReturnUnsupported;
     }
     return super::ExternalMethod(selector, arguments, &methods[selector], this, nullptr);

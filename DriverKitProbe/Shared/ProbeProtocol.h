@@ -14,6 +14,8 @@ enum {
     TB4117CaptureThermalDetailed = 6,
     TB4117CameraSettingDetailed = 7,
     TB4117ReadTemperatures = 8,
+    TB4117UserClientMethodCount,
+    TB4117StreamProtocolMinimum = 2,
     TB4117DriverProtocolVersion = 3,
     TB4117PayloadCapacity = 65536,
     TB4117ThermalCapacity = 512 * 1024,
