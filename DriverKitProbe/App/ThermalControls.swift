@@ -204,7 +204,9 @@ final class ThermalControlModel {
         let code = String(format: "0x%08X", result.status)
         let sample = result.sample == 0 ? "" : String(format: " · 回包 0x%08X", result.sample)
         let error = result.deviceError == UInt32.max ? "" : String(format: " · 模组 0x%02X", result.deviceError)
-        return "\(field.title) · \(transport) · \(phase) · \(code) · 详情 \(result.detail)\(sample)\(error)"
+        let hasValue = result.status == 0 && field != .manualCorrection && field != .backgroundCorrection
+        let value = hasValue ? " · 值 \(result.value) · \(result.writable == 0 ? "只读" : "可写")" : ""
+        return "\(field.title) · \(transport) · \(phase) · \(code)\(value) · 详情 \(result.detail)\(sample)\(error)"
     }
 
     fileprivate func statusLabel(_ field: CameraField) -> String {
