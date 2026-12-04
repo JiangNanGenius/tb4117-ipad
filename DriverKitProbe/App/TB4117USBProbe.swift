@@ -11,11 +11,12 @@ struct TB4117USBProbeApp: App {
 }
 
 enum ThermalPage: String, CaseIterable {
-    case preview, controls, measurement, diagnostics
+    case preview, alignment, controls, measurement, diagnostics
 
     var title: String {
         switch self {
         case .preview: "实时预览"
+        case .alignment: "后摄校准"
         case .controls: "设备调参"
         case .measurement: "测温快照"
         case .diagnostics: "USB 诊断"
@@ -25,6 +26,7 @@ enum ThermalPage: String, CaseIterable {
     var shortTitle: String {
         switch self {
         case .preview: "预览"
+        case .alignment: "校准"
         case .controls: "调参"
         case .measurement: "测温"
         case .diagnostics: "诊断"
@@ -34,6 +36,7 @@ enum ThermalPage: String, CaseIterable {
     var symbol: String {
         switch self {
         case .preview: "viewfinder"
+        case .alignment: "scope"
         case .controls: "slider.horizontal.3"
         case .measurement: "thermometer.medium"
         case .diagnostics: "terminal"
@@ -118,6 +121,9 @@ struct ThermalWorkspace: View {
             } onSave: {
                 if let jpeg = session.liveJPEG { save(jpeg, type: .jpeg, title: "TB4117-Preview") }
             }
+        case .alignment:
+            ThermalAlignment(session: session, width: width, height: height, onStartThermal: startThermal,
+                             onSettings: openDriverSettings)
         case .controls:
             ThermalControls(model: controls, enabled: session.deviceReady && !session.capturing,
                             deviceReady: session.deviceReady, wide: width >= 790 && !dynamicType.isAccessibilitySize) {
@@ -243,9 +249,14 @@ struct ThermalWorkspace: View {
         if session.previewRequest != nil {
             session.stopPreview()
         } else {
-            controls.reset()
-            session.startPreview()
+            startThermal()
         }
+    }
+
+    private func startThermal() {
+        guard session.previewRequest == nil, !session.capturing else { return }
+        controls.reset()
+        session.startPreview()
     }
 
     private func openDriverSettings() {
@@ -292,6 +303,7 @@ final class ThermalSession {
     private(set) var previewRequest: UUID?
     private(set) var phase: Phase = .idle
     private(set) var liveFrame: CGImage?
+    private var liveFrameArrival: ContinuousClock.Instant?
     private(set) var liveJPEG: Data?
     private(set) var framesPerSecond: Double?
     private(set) var report = ""
@@ -304,10 +316,16 @@ final class ThermalSession {
 
     var deviceReady: Bool { phase == .live || phase == .snapshot }
 
+    var fusionFrame: FusionFrame? {
+        guard let liveFrame, let liveFrameArrival else { return nil }
+        return FusionFrame(image: liveFrame, arrival: liveFrameArrival)
+    }
+
     func startPreview() {
         guard !capturing else { return }
         phase = .connecting
         liveFrame = nil
+        liveFrameArrival = nil
         liveJPEG = nil
         framesPerSecond = nil
         capture = nil
@@ -321,6 +339,7 @@ final class ThermalSession {
     func stopPreview() {
         previewRequest = nil
         liveFrame = nil
+        liveFrameArrival = nil
         liveJPEG = nil
         framesPerSecond = nil
         phase = .idle
@@ -339,12 +358,14 @@ final class ThermalSession {
                 captureError = nil
             } else if let image = update.image {
                 liveFrame = image
+                liveFrameArrival = update.frameArrival
                 liveJPEG = update.jpeg
                 if phase != .live { phase = .live }
             }
             if update.finished {
                 phase = update.snapshotMode ? .snapshot : .failed
                 liveFrame = nil
+                liveFrameArrival = nil
                 liveJPEG = nil
                 framesPerSecond = nil
                 previewRequest = nil
@@ -353,8 +374,9 @@ final class ThermalSession {
         }
     }
 
-    func captureSnapshot() async {
-        guard deviceReady, !capturing else { return }
+    @discardableResult
+    func captureSnapshot() async -> Capture? {
+        guard deviceReady, !capturing else { return nil }
         capturing = true
         captureError = nil
         let (newCapture, status) = await Task.detached(priority: .userInitiated) {
@@ -376,6 +398,7 @@ final class ThermalSession {
                 String(format: "读取测温快照失败 · 0x%08X", status)
         }
         capturing = false
+        return newCapture
     }
 }
 

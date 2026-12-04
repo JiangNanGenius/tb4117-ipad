@@ -9,6 +9,7 @@ enum USBPreview {
         var report: String?
         var message: String?
         var framesPerSecond: Double?
+        var frameArrival: ContinuousClock.Instant?
         var snapshot: ThermalSnapshot?
         var snapshotMode = false
         var finished = false
@@ -194,7 +195,8 @@ enum USBPreview {
             }
             if let image {
                 // Include the report so the newest frame can replace any queued update.
-                updates.yield(Update(image: image, jpeg: imageJPEG, report: report, framesPerSecond: sampledFPS))
+                updates.yield(Update(image: image, jpeg: imageJPEG, report: report,
+                                     framesPerSecond: sampledFPS, frameArrival: lastFrame))
             } else if refreshReport {
                 updates.yield(Update(report: report, framesPerSecond: sampledFPS))
             }

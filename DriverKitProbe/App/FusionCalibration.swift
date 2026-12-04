@@ -1,0 +1,116 @@
+import Foundation
+
+struct FusionImageSize: Codable, Equatable, Sendable {
+    let width: Int
+    let height: Int
+
+    var label: String { "\(width) × \(height)" }
+
+    fileprivate var isValid: Bool { (1...8192).contains(width) && (1...8192).contains(height) }
+
+    fileprivate func centered(_ pixel: FusionPixel) -> SIMD2<Double>? {
+        guard isValid, (0..<width).contains(pixel.x), (0..<height).contains(pixel.y) else { return nil }
+        let units = Double(width)
+        return SIMD2((Double(pixel.x) + 0.5 - units / 2) / units,
+                     (Double(pixel.y) + 0.5 - Double(height) / 2) / units)
+    }
+}
+
+struct FusionPixel: Equatable, Sendable {
+    let x: Int
+    let y: Int
+
+    var label: String { "(\(x), \(y))" }
+}
+
+struct FusionCalibration: Codable, Equatable, Sendable {
+    private let version = 1
+    let rear: FusionImageSize
+    let thermal: FusionImageSize
+    let scale: Double
+    let rotation: Double
+    let x: Double
+    let y: Double
+    let mirror: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case version, rear, thermal, scale, rotation, x, y, mirror
+    }
+
+    init(rear: FusionImageSize, thermal: FusionImageSize, scale: Double, rotation: Double,
+         x: Double, y: Double, mirror: Bool) {
+        self.rear = rear
+        self.thermal = thermal
+        self.scale = scale
+        self.rotation = rotation
+        self.x = x
+        self.y = y
+        self.mirror = mirror
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        guard try values.decode(Int.self, forKey: .version) == version else {
+            throw DecodingError.dataCorruptedError(forKey: .version, in: values,
+                                                   debugDescription: "Unsupported calibration version")
+        }
+        rear = try values.decode(FusionImageSize.self, forKey: .rear)
+        thermal = try values.decode(FusionImageSize.self, forKey: .thermal)
+        scale = try values.decode(Double.self, forKey: .scale)
+        rotation = try values.decode(Double.self, forKey: .rotation)
+        x = try values.decode(Double.self, forKey: .x)
+        y = try values.decode(Double.self, forKey: .y)
+        mirror = try values.decode(Bool.self, forKey: .mirror)
+        guard isValid else {
+            throw DecodingError.dataCorruptedError(forKey: .scale, in: values,
+                                                   debugDescription: "Invalid calibration parameters")
+        }
+    }
+
+    private var isValid: Bool {
+        rear.isValid && thermal.isValid && (0.05...8).contains(scale) &&
+            (-180...180).contains(rotation) && (-2...2).contains(x) && (-2...2).contains(y)
+    }
+
+    var code: String? {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return (try? encoder.encode(self)).map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    static func parse(_ code: String) -> Self? {
+        guard code.utf8.count <= 4096 else { return nil }
+        return try? JSONDecoder().decode(Self.self, from: Data(code.utf8))
+    }
+
+    static func solve(
+        rear: FusionImageSize, thermal: FusionImageSize,
+        rearPoints: [FusionPixel], thermalPoints: [FusionPixel], mirror: Bool
+    ) -> Self? {
+        guard rearPoints.count == 2, thermalPoints.count == 2,
+              let rearFirst = rear.centered(rearPoints[0]), let rearSecond = rear.centered(rearPoints[1]),
+              var thermalFirst = thermal.centered(thermalPoints[0]), var thermalSecond = thermal.centered(thermalPoints[1])
+        else { return nil }
+
+        if mirror {
+            thermalFirst.x.negate()
+            thermalSecond.x.negate()
+        }
+        let source = thermalSecond - thermalFirst
+        let target = rearSecond - rearFirst
+        let distance = hypot(source.x, source.y)
+        let span = hypot(target.x, target.y)
+        guard distance >= 0.04, span >= 0.04 else { return nil }
+
+        // The axes point right and down, matching SwiftUI's clockwise rotation.
+        let radians = atan2(source.x * target.y - source.y * target.x,
+                            source.x * target.x + source.y * target.y)
+        let scale = span / distance
+        let projectedFirst = SIMD2(cos(radians) * thermalFirst.x - sin(radians) * thermalFirst.y,
+                                   sin(radians) * thermalFirst.x + cos(radians) * thermalFirst.y) * scale
+        let translation = rearFirst - projectedFirst
+        let result = Self(rear: rear, thermal: thermal, scale: scale, rotation: radians * 180 / .pi,
+                          x: translation.x, y: translation.y, mirror: mirror)
+        return result.isValid ? result : nil
+    }
+}

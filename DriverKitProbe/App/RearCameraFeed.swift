@@ -1,0 +1,146 @@
+import AVFoundation
+import CoreImage
+import Foundation
+
+struct FusionFrame: Sendable {
+    let image: CGImage
+    let arrival: ContinuousClock.Instant
+
+    var size: FusionImageSize { FusionImageSize(width: image.width, height: image.height) }
+}
+
+final class RearCameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
+    enum Update: Sendable {
+        case frame(FusionFrame)
+        case waiting(String)
+        case failure(String)
+    }
+
+    // The session, delegate and notification handlers all use this queue.
+    private let queue = DispatchQueue(label: "com.jiangnangenius.tb4117.rear-camera", qos: .userInitiated)
+    private let session = AVCaptureSession()
+    private let context = CIContext(options: [.cacheIntermediates: false])
+    private var continuation: AsyncStream<Update>.Continuation?
+    private var observers: [NSObjectProtocol] = []
+    private var lastFrame: ContinuousClock.Instant?
+
+    private init(_ continuation: AsyncStream<Update>.Continuation) {
+        self.continuation = continuation
+    }
+
+    static func requestAccess() async -> Bool {
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized: return true
+        case .notDetermined: return await AVCaptureDevice.requestAccess(for: .video)
+        default: return false
+        }
+    }
+
+    static func updates() -> AsyncStream<Update> {
+        AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            let feed = RearCameraFeed(continuation)
+            continuation.onTermination = { _ in
+                feed.queue.async { feed.stop() }
+            }
+            feed.queue.async { feed.start() }
+        }
+    }
+
+    private func start() {
+        guard continuation != nil else { return }
+        guard let camera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) else {
+            fail("未找到可用的后置摄像头。")
+            return
+        }
+        do {
+            try configure(for: camera)
+        } catch {
+            fail(error.localizedDescription)
+            return
+        }
+
+        let center = NotificationCenter.default
+        observers.append(center.addObserver(forName: AVCaptureSession.wasInterruptedNotification,
+                                            object: session, queue: nil) { [weak self] _ in
+            guard let self else { return }
+            queue.async { [self] in
+                lastFrame = nil
+                continuation?.yield(.waiting("后置摄像头暂时中断，等待恢复。"))
+            }
+        })
+        observers.append(center.addObserver(forName: AVCaptureSession.runtimeErrorNotification,
+                                            object: session, queue: nil) { [weak self] _ in
+            guard let self else { return }
+            queue.async { [self] in fail("后置摄像头停止，请重试。") }
+        })
+
+        session.startRunning()
+        if !session.isRunning && !session.isInterrupted {
+            fail("无法启动后置摄像头，请重试。")
+        }
+    }
+
+    private func configure(for camera: AVCaptureDevice) throws {
+        let input = try AVCaptureDeviceInput(device: camera)
+        let output = AVCaptureVideoDataOutput()
+        output.alwaysDiscardsLateVideoFrames = true
+        output.setSampleBufferDelegate(self, queue: queue)
+        session.beginConfiguration()
+        defer { session.commitConfiguration() }
+        guard session.canAddInput(input) else { throw SetupError.unavailable }
+        session.addInput(input)
+
+        if session.canSetSessionPreset(.vga640x480) {
+            session.sessionPreset = .vga640x480
+        }
+        if session.isMultitaskingCameraAccessSupported {
+            session.isMultitaskingCameraAccessEnabled = true
+        }
+        guard session.canAddOutput(output) else { throw SetupError.unavailable }
+        session.addOutput(output)
+        if let connection = output.connection(with: .video) {
+            // Keep the sensor orientation fixed when the window rotates.
+            if connection.isVideoRotationAngleSupported(0) { connection.videoRotationAngle = 0 }
+            if connection.isVideoMirroringSupported {
+                connection.automaticallyAdjustsVideoMirroring = false
+                connection.isVideoMirrored = false
+            }
+            if connection.isVideoStabilizationSupported { connection.preferredVideoStabilizationMode = .off }
+        }
+    }
+
+    private func fail(_ message: String) {
+        continuation?.yield(.failure(message))
+        stop()
+    }
+
+    private func stop() {
+        guard let active = continuation else { return }
+        continuation = nil
+        for observer in observers { NotificationCenter.default.removeObserver(observer) }
+        observers.removeAll()
+        if session.isRunning { session.stopRunning() }
+        active.finish()
+    }
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sample: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard continuation != nil, let pixels = CMSampleBufferGetImageBuffer(sample) else { return }
+        let arrival = ContinuousClock.now
+        if let lastFrame, lastFrame.duration(to: arrival) < .milliseconds(80) { return }
+        let source = CIImage(cvPixelBuffer: pixels)
+        // Limit conversion cost if the camera falls back to a larger preset.
+        let maxSide = max(source.extent.width, source.extent.height)
+        guard maxSide > 0 else { return }
+        let shrink = min(1, 800 / maxSide)
+        let resized = source.transformed(by: CGAffineTransform(scaleX: shrink, y: shrink))
+        guard let image = context.createCGImage(resized, from: resized.extent.integral) else { return }
+        lastFrame = arrival
+        continuation?.yield(.frame(FusionFrame(image: image, arrival: arrival)))
+    }
+
+    private enum SetupError: LocalizedError {
+        case unavailable
+
+        var errorDescription: String? { "无法配置后置摄像头。" }
+    }
+}
