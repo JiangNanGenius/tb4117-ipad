@@ -251,6 +251,33 @@ TB4117SettingResult TB4117WriteSetting(uint32_t connection, uint32_t setting, ui
     return cameraSetting(connection, setting, value);
 }
 
+TB4117ControlResult TB4117ProbeControl(uint32_t connection, uint32_t setting, int32_t value, uint32_t transport) {
+    const uint64_t command = transport ? ((uint64_t)transport << 32) | (uint32_t)value : UINT64_MAX;
+    const uint64_t input[] = {setting, command};
+    uint64_t output[TB4117ControlResultCount] = {0};
+    uint32_t count = TB4117ControlResultCount;
+    const kern_return_t status = IOConnectCallScalarMethod(connection, TB4117CameraSettingDetailed, input, 2,
+                                                          output, &count);
+    TB4117ControlResult result = {.status = (uint32_t)status, .deviceError = UINT32_MAX};
+    if (status != KERN_SUCCESS || count != TB4117ControlResultCount) {
+        if (status == kIOReturnUnsupported) result.stage = TB4117ControlOldDriver;
+        if (status == KERN_SUCCESS) result.status = (uint32_t)kIOReturnUnderrun;
+        return result;
+    }
+    result.status = (uint32_t)output[TB4117ControlStatus];
+    result.value = (int32_t)output[TB4117ControlValue];
+    result.minimum = (int32_t)output[TB4117ControlMinimum];
+    result.maximum = (int32_t)output[TB4117ControlMaximum];
+    result.increment = (uint32_t)output[TB4117ControlIncrement];
+    result.writable = (uint32_t)output[TB4117ControlWritable];
+    result.transport = (uint32_t)output[TB4117ControlTransport];
+    result.stage = (uint32_t)output[TB4117ControlStage];
+    result.detail = (uint32_t)output[TB4117ControlDetail];
+    result.sample = (uint32_t)output[TB4117ControlSample];
+    result.deviceError = (uint32_t)output[TB4117ControlDeviceError];
+    return result;
+}
+
 TB4117HotspotResult TB4117QueryHotspot(uint32_t connection) {
     uint32_t count = TB4117HotspotResultCount;
     uint64_t values[TB4117HotspotResultCount] = {0};

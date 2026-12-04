@@ -15,6 +15,7 @@ enum USBPreview {
         var message: String?
         var framesPerSecond: Double?
         var frameArrival: ContinuousClock.Instant?
+        var frameTime: Double?
         var osd: ThermalOSD?
         var snapshot: ThermalSnapshot?
         var snapshotMode = false
@@ -239,6 +240,7 @@ enum USBPreview {
             let result = buffer.withUnsafeMutableBytes {
                 TB4117ReadPayload(connection, $0.baseAddress, $0.count)
             }
+            let payloadTime = CaptureClock.now
             if Task.isCancelled { return nil }
             if result.status != 0 && result.retry == 0 {
                 let error = String(format: "0x%08X", result.status)
@@ -250,6 +252,7 @@ enum USBPreview {
 
             var image: CGImage?
             var imageJPEG: Data?
+            var frameTime: Double?
             if result.length != 0 {
                 payloads += 1
                 lastReadSize = Int(result.length)
@@ -258,13 +261,14 @@ enum USBPreview {
                         String(format: "%02X", $0)
                     }.joined(separator: " ")
                 }
-                let jpeg = buffer.withUnsafeBytes {
-                    assembler.consume(UnsafeRawBufferPointer(rebasing: $0[..<lastReadSize]))
+                let completed = buffer.withUnsafeBytes {
+                    assembler.consume(UnsafeRawBufferPointer(rebasing: $0[..<lastReadSize]), receivedAt: payloadTime)
                 }
-                if let jpeg {
-                    image = decodeJPEG(jpeg)
+                if let completed {
+                    image = decodeJPEG(completed.jpeg)
                     if let image {
-                        imageJPEG = jpeg
+                        imageJPEG = completed.jpeg
+                        frameTime = completed.receivedAt
                         lastDimensions = "\(image.width)×\(image.height)"
                         frames += 1
                         lastFrame = clock.now
@@ -289,7 +293,7 @@ enum USBPreview {
 
                 JPEG 解码 \(frames) 帧 · \(fps)
                 USB 载荷 \(payloads) 个 · 最近 \(lastReadSize) 字节
-                无效头 \(assembler.invalidHeaders) · 设备 ERR \(assembler.deviceErrorFlags)
+                无效头 \(assembler.invalidHeaders) · 设备 ERR \(assembler.deviceErrorFlags) · 含 UVC PTS 载荷 \(assembler.timestampedPayloads)
                 丢弃残帧 \(assembler.discardedFrames) · 解码失败 \(decodeFailures)
                 最近读取状态 \(String(format: "0x%08X", result.status))
                 首个载荷头 \(firstPayload.isEmpty ? "—" : firstPayload)
@@ -308,7 +312,7 @@ enum USBPreview {
             if let image {
                 // Include the report so the newest frame can replace any queued update.
                 updates.yield(Update(image: image, jpeg: imageJPEG, report: report,
-                                     framesPerSecond: sampledFPS, frameArrival: lastFrame,
+                                     framesPerSecond: sampledFPS, frameArrival: lastFrame, frameTime: frameTime,
                                      osd: ThermalOSD.extract(from: image)))
             } else if refreshReport {
                 updates.yield(Update(report: report, framesPerSecond: sampledFPS))

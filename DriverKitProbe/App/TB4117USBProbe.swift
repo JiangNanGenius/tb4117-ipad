@@ -6,19 +6,17 @@ import UniformTypeIdentifiers
 @main
 struct TB4117USBProbeApp: App {
     var body: some Scene {
-        WindowGroup { ThermalWorkspace(page: .fusion) }
+        WindowGroup { ThermalWorkspace() }
     }
 }
 
 enum ThermalPage: String, CaseIterable {
-    case preview, fusion, alignment, controls, measurement, diagnostics
+    case camera, alignment, measurement, diagnostics
 
     var title: String {
         switch self {
-        case .preview: "实时预览"
-        case .fusion: "融合影像"
+        case .camera: "相机"
         case .alignment: "后摄校准"
-        case .controls: "设备调参"
         case .measurement: "测温快照"
         case .diagnostics: "USB 诊断"
         }
@@ -26,10 +24,8 @@ enum ThermalPage: String, CaseIterable {
 
     var shortTitle: String {
         switch self {
-        case .preview: "预览"
-        case .fusion: "融合"
+        case .camera: "相机"
         case .alignment: "校准"
-        case .controls: "调参"
         case .measurement: "测温"
         case .diagnostics: "诊断"
         }
@@ -37,10 +33,8 @@ enum ThermalPage: String, CaseIterable {
 
     var symbol: String {
         switch self {
-        case .preview: "viewfinder"
-        case .fusion: "square.2.layers.3d"
+        case .camera: "camera"
         case .alignment: "scope"
-        case .controls: "slider.horizontal.3"
         case .measurement: "thermometer.medium"
         case .diagnostics: "terminal"
         }
@@ -54,10 +48,12 @@ struct ThermalWorkspace: View {
     @AppStorage("tb4117.thermalOrientation") private var thermalOrientationCode: Int?
     @AppStorage("tb4117.useMountPreset") private var mountPresetPreference: Bool?
     @AppStorage("tb4117.uprightOSD") private var uprightOSD = false
+    @AppStorage("tb4117.lastHardwareFlip") private var lastHardwareFlip: Int?
     @State private var page: ThermalPage
     @State private var thermalEnabled = true
     @State private var session = ThermalSession()
     @State private var controls = ThermalControlModel()
+    @State private var media = CameraMedia()
     @State private var exportFile: ThermalExport?
     @State private var exporting = false
     @State private var exportError: String?
@@ -83,7 +79,7 @@ struct ThermalWorkspace: View {
         Binding(get: { thermalOrientation }, set: { thermalOrientationCode = $0.rawValue })
     }
 
-    init(page: ThermalPage = .preview) {
+    init(page: ThermalPage = .camera) {
         _page = State(initialValue: page)
     }
 
@@ -99,15 +95,26 @@ struct ThermalWorkspace: View {
                 }
                 VStack(spacing: 0) {
                     if !sidebar { compactHeader }
-                    ScrollView {
-                        screen(width: contentWidth, height: geometry.size.height)
-                            .frame(maxWidth: 1320)
-                            .padding(.horizontal, contentWidth >= 720 ? 28 : 16)
-                            .padding(.top, contentWidth >= 720 ? 26 : 19)
-                            .padding(.bottom, 24)
-                            .frame(maxWidth: .infinity)
+                    if page == .camera {
+                        ThermalCamera(session: session, deviceControls: controls, media: media, orientation: orientationBinding,
+                                      uprightOSD: $uprightOSD, useMountPreset: useMountPreset, running: thermalEnabled,
+                                      onStartThermal: startThermal, onStopThermal: pauseThermal,
+                                      onCalibration: { page = .alignment }, onDiagnostics: { page = .diagnostics },
+                                      onSettings: openDriverSettings)
+                            .padding(.horizontal, contentWidth >= 680 ? 22 : 12)
+                            .padding(.vertical, contentWidth >= 680 ? 16 : 10)
+                    } else {
+                        ScrollView {
+                            screen(width: contentWidth, height: geometry.size.height)
+                                .frame(maxWidth: 1320)
+                                .padding(.horizontal, contentWidth >= 720 ? 28 : 16)
+                                .padding(.top, contentWidth >= 720 ? 26 : 19)
+                                .padding(.bottom, 24)
+                                .frame(maxWidth: .infinity)
+                        }
+                        .id(page)
+                        .scrollDismissesKeyboard(.interactively)
                     }
-                    .id(page)
                     if !sidebar { navigation(sidebar: false) }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -123,8 +130,9 @@ struct ThermalWorkspace: View {
             if scenePhase == .active && thermalEnabled { await followUSBDevice() }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background && thermalEnabled {
-                session.stopPreview(waitingForUSB: true)
+            if phase == .background {
+                media.finish(reason: "切到后台，已结束录像。")
+                if thermalEnabled { session.stopPreview(waitingForUSB: true) }
             }
         }
         .fileExporter(isPresented: $exporting, document: exportFile,
@@ -145,47 +153,23 @@ struct ThermalWorkspace: View {
     @ViewBuilder
     private func screen(width: CGFloat, height: CGFloat) -> some View {
         switch page {
-        case .preview:
-            ThermalMonitor(session: session, orientation: orientationBinding, uprightOSD: $uprightOSD,
-                           wide: width >= 790 && !dynamicType.isAccessibilitySize,
-                           height: height, onPreview: togglePreview, onSettings: openDriverSettings,
-                           onDiagnostics: { page = .diagnostics }) {
-                page = .measurement
-                Task { await session.captureSnapshot() }
-            } onSave: {
-                if let jpeg = session.liveJPEG { save(jpeg, type: .jpeg, title: "TB4117-Preview") }
-            }
-        case .fusion:
-            ThermalFusion(session: session, orientation: thermalOrientation, uprightOSD: uprightOSD,
-                          useMountPreset: useMountPreset,
-                          height: height, running: thermalEnabled, onStartThermal: startThermal, onStopThermal: pauseThermal,
-                          onCalibration: { page = .alignment }, onSettings: openDriverSettings,
-                          onSaveFusion: saveFusion) {
-                let jpeg = session.phase == .live ? session.liveJPEG : session.capture?.data.jpeg
-                if let jpeg {
-                    save(jpeg, type: .jpeg, title: "TB4117-Thermal")
-                }
-            }
+        case .camera:
+            EmptyView()
         case .alignment:
             ThermalAlignment(session: session, width: width, height: height, orientation: thermalOrientation,
-                             uprightOSD: uprightOSD, useMountPreset: useMountPreset,
+                             uprightOSD: uprightOSD, useMountPreset: useMountPreset, hardwareFlip: controls.flipValue ?? lastHardwareFlip,
                              onStartThermal: startThermal, onSettings: openDriverSettings,
-                             onFusion: { page = .fusion })
-        case .controls:
-            ThermalControls(model: controls, enabled: session.deviceReady && !session.capturing,
-                            deviceReady: session.deviceReady, wide: width >= 790 && !dynamicType.isAccessibilitySize) {
-                page = .preview
-            }
+                             onFusion: { page = .camera })
         case .measurement:
             ThermalMeasurement(session: session, orientation: thermalOrientation, uprightOSD: uprightOSD,
                                wide: width >= 790 && !dynamicType.isAccessibilitySize,
-                               height: height, onPreview: { page = .preview }) {
+                               height: height, onPreview: { page = .camera }) {
                 Task { await session.captureSnapshot() }
             } onExport: { data, type in
                 save(data, type: type, title: type == .jpeg ? "TB4117-Thermal" : "TB4117-Temperatures")
             }
         case .diagnostics:
-            ThermalDiagnostics(session: session, onSettings: openDriverSettings)
+            ThermalDiagnostics(session: session, controlReport: controls.report, onSettings: openDriverSettings)
         }
     }
 
@@ -194,7 +178,7 @@ struct ThermalWorkspace: View {
             brandMark
             Text("TB‑4117").font(.system(.headline, design: .monospaced).weight(.semibold))
             Spacer()
-            if page == .controls || page == .measurement {
+            if page == .measurement {
                 ConnectionPill(phase: session.phase)
             }
         }
@@ -258,6 +242,7 @@ struct ThermalWorkspace: View {
     private func navButton(for destination: ThermalPage, sidebar: Bool) -> some View {
         let selected = page == destination
         return Button {
+            if page == .camera, destination != .camera { media.finish() }
             page = destination
         } label: {
             if sidebar {
@@ -291,14 +276,6 @@ struct ThermalWorkspace: View {
         .buttonStyle(ThermalNavigationStyle(selected: selected))
         .accessibilityLabel(destination.title)
         .accessibilityAddTraits(selected ? .isSelected : [])
-    }
-
-    private func togglePreview() {
-        if session.previewRequest != nil {
-            pauseThermal()
-        } else {
-            startThermal()
-        }
     }
 
     private func startThermal() {
@@ -357,13 +334,7 @@ struct ThermalWorkspace: View {
         exporting = true
     }
 
-    private func saveFusion(_ image: CGImage) {
-        if let jpeg = FusionRenderer.jpeg(image) {
-            save(jpeg, type: .jpeg, title: "TB4117-Fusion")
-        } else {
-            exportError = "无法编码融合照片。"
-        }
-    }
+
 }
 
 @MainActor
@@ -409,6 +380,7 @@ final class ThermalSession {
     private(set) var phase: Phase = .idle
     private(set) var liveFrame: CGImage?
     private var liveFrameArrival: ContinuousClock.Instant?
+    private var liveFrameTime: Double?
     private(set) var liveOSD: ThermalOSD?
     private(set) var liveJPEG: Data?
     private(set) var framesPerSecond: Double?
@@ -420,14 +392,14 @@ final class ThermalSession {
     private(set) var capturing = false
     private(set) var captureError: String?
     private(set) var snapshotReport = ""
+    var synchronizationReport = ""
     var selectedPoint: ThermalPoint?
-    var zoom = 1
 
     var deviceReady: Bool { phase == .live || phase == .snapshot }
 
     var fusionFrame: FusionFrame? {
         guard let liveFrame, let liveFrameArrival else { return nil }
-        return FusionFrame(image: liveFrame, arrival: liveFrameArrival, osd: liveOSD)
+        return FusionFrame(image: liveFrame, arrival: liveFrameArrival, osd: liveOSD, sourceTime: liveFrameTime)
     }
 
     func startPreview() {
@@ -435,6 +407,7 @@ final class ThermalSession {
         phase = .connecting
         liveFrame = nil
         liveFrameArrival = nil
+        liveFrameTime = nil
         liveOSD = nil
         liveJPEG = nil
         framesPerSecond = nil
@@ -443,6 +416,7 @@ final class ThermalSession {
         selectedPoint = nil
         captureError = nil
         snapshotReport = ""
+        synchronizationReport = ""
         report = ""
         message = "正在连接 USB 视频驱动…"
         previewRequest = UUID()
@@ -452,6 +426,7 @@ final class ThermalSession {
         previewRequest = nil
         liveFrame = nil
         liveFrameArrival = nil
+        liveFrameTime = nil
         liveOSD = nil
         liveJPEG = nil
         framesPerSecond = nil
@@ -472,6 +447,7 @@ final class ThermalSession {
             } else if let image = update.image {
                 liveFrame = image
                 liveFrameArrival = update.frameArrival
+                liveFrameTime = update.frameTime
                 liveOSD = update.osd
                 liveJPEG = update.jpeg
                 if phase != .live { phase = .live }
@@ -480,6 +456,7 @@ final class ThermalSession {
                 phase = update.snapshotMode ? .snapshot : .failed
                 liveFrame = nil
                 liveFrameArrival = nil
+                liveFrameTime = nil
                 liveOSD = nil
                 liveJPEG = nil
                 framesPerSecond = nil
@@ -531,6 +508,6 @@ final class ThermalSession {
     }
 }
 
-#Preview("实时预览") { ThermalWorkspace() }
+#Preview("相机") { ThermalWorkspace() }
 #Preview("测温空态") { ThermalWorkspace(page: .measurement) }
 #Preview("USB 诊断") { ThermalWorkspace(page: .diagnostics) }

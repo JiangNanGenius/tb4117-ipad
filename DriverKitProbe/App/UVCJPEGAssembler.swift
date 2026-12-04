@@ -2,6 +2,11 @@ import Foundation
 
 /// Reassembles JPEG from one TB-4117 bulk video payload at a time.
 struct UVCJPEGAssembler {
+    struct Completed {
+        let jpeg: Data
+        let receivedAt: Double
+    }
+
     private enum State {
         case search, markerPrefix, marker, lengthHigh, lengthLow, segment, scan, scanMarker
     }
@@ -15,12 +20,20 @@ struct UVCJPEGAssembler {
     private var marker: UInt8 = 0
     private var hasScan = false
     private var frameID: UInt8?
+    private var payloadTime = 0.0
+    private var prefixTime = 0.0
+    private var frameTime = 0.0
 
     private(set) var invalidHeaders = 0
     private(set) var discardedFrames = 0
     private(set) var deviceErrorFlags = 0
+    private(set) var timestampedPayloads = 0
 
     mutating func consume(_ payload: UnsafeRawBufferPointer) -> Data? {
+        consume(payload, receivedAt: 0)?.jpeg
+    }
+
+    mutating func consume(_ payload: UnsafeRawBufferPointer, receivedAt: Double) -> Completed? {
         guard payload.count >= 2, Int(payload[0]) >= 2, Int(payload[0]) <= payload.count else {
             invalidHeaders += 1
             abandonFrame(prefix: false)
@@ -29,6 +42,8 @@ struct UVCJPEGAssembler {
 
         let headerSize = Int(payload[0])
         let flags = payload[1]
+        payloadTime = receivedAt
+        if headerSize >= 6 && flags & 0x04 != 0 { timestampedPayloads += 1 }
         if flags & 0x40 != 0 {
             // Some firmware marks useful payloads as erroneous. Validate the JPEG itself.
             deviceErrorFlags += 1
@@ -40,7 +55,7 @@ struct UVCJPEGAssembler {
         }
         frameID = nextFrameID
 
-        var latest: Data?
+        var latest: Completed?
         for index in headerSize..<payload.count {
             if let complete = ingest(payload[index]) {
                 latest = complete
@@ -49,12 +64,13 @@ struct UVCJPEGAssembler {
         return latest
     }
 
-    private mutating func ingest(_ byte: UInt8) -> Data? {
+    private mutating func ingest(_ byte: UInt8) -> Completed? {
         if state == .search {
             if hasPrefix && byte == 0xd8 {
-                beginFrame()
+                beginFrame(at: prefixTime)
             } else {
                 hasPrefix = byte == 0xff
+                if hasPrefix { prefixTime = payloadTime }
             }
             return nil
         }
@@ -109,19 +125,19 @@ struct UVCJPEGAssembler {
         return nil
     }
 
-    private mutating func handleMarker(_ byte: UInt8) -> Data? {
+    private mutating func handleMarker(_ byte: UInt8) -> Completed? {
         switch byte {
         case 0xff: // Fill before the next marker.
             break
         case 0xd8: // New SOI after an incomplete frame.
             abandonFrame(prefix: false)
-            beginFrame()
+            beginFrame(at: payloadTime)
         case 0xd9:
             guard hasScan else {
                 abandonFrame(prefix: false)
                 return nil
             }
-            let complete = frame
+            let complete = Completed(jpeg: frame, receivedAt: frameTime)
             frame = Data()
             state = .search
             hasPrefix = false
@@ -137,8 +153,9 @@ struct UVCJPEGAssembler {
         return nil
     }
 
-    private mutating func beginFrame() {
+    private mutating func beginFrame(at time: Double) {
         frame = Data([0xff, 0xd8])
+        frameTime = time
         state = .markerPrefix
         hasPrefix = false
         hasScan = false
@@ -151,6 +168,7 @@ struct UVCJPEGAssembler {
         frame.removeAll(keepingCapacity: true)
         state = .search
         hasPrefix = prefix
+        if prefix { prefixTime = payloadTime }
     }
 
     private mutating func finishSegment() {

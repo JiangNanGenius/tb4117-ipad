@@ -26,6 +26,8 @@ struct Descriptors {
     uint16_t version;
     uint8_t endpoint;
     uint8_t endpointAlternate;
+    uint8_t processingUnit;
+    uint8_t processingControls;
     bool hasVideoStreamingInterface;
 };
 
@@ -106,8 +108,14 @@ inline Descriptors parseConfiguration(const uint8_t* bytes, size_t length) {
             frameSubtype = 0;
             continue;
         }
-        if (control && descriptor[1] == 0x24 && size >= 5 && descriptor[2] == 1) {
-            result.version = readLE16(descriptor + 3);
+        if (control && descriptor[1] == 0x24) {
+            if (size >= 5 && descriptor[2] == 1) {
+                result.version = readLE16(descriptor + 3);
+            }
+            if (size >= 9 && descriptor[2] == 5 && descriptor[7] > 0 && descriptor[7] <= size - 8) {
+                result.processingUnit = descriptor[3];
+                result.processingControls = descriptor[8];
+            }
         }
         if (!streaming) {
             continue;

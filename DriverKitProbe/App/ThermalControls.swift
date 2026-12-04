@@ -3,6 +3,7 @@ import SwiftUI
 
 fileprivate enum CameraField: UInt32, CaseIterable, Sendable {
     case brightness, contrast, palette, flip, overlayMax, overlayMin, overlayAverage, overlayStream, overlayCenter
+    case manualCorrection, backgroundCorrection
 
     static let overlays: [Self] = [.overlayStream, .overlayCenter, .overlayMax, .overlayMin, .overlayAverage]
 
@@ -17,6 +18,8 @@ fileprivate enum CameraField: UInt32, CaseIterable, Sendable {
         case .overlayAverage: "画面显示平均温"
         case .overlayStream: "模组测温叠字"
         case .overlayCenter: "画面显示中心温度"
+        case .manualCorrection: "手动校正"
+        case .backgroundCorrection: "背景校正"
         }
     }
 
@@ -31,328 +34,9 @@ fileprivate enum CameraField: UInt32, CaseIterable, Sendable {
         case .overlayAverage: UInt32(TB4117OverlayAverage)
         case .overlayStream: UInt32(TB4117OverlayStream)
         case .overlayCenter: UInt32(TB4117OverlayCenter)
+        case .manualCorrection: UInt32(TB4117CalibrateManually)
+        case .backgroundCorrection: UInt32(TB4117CalibrateBackground)
         }
-    }
-}
-
-@MainActor
-@Observable
-final class ThermalControlModel {
-    struct Notice {
-        let text: String
-        let isError: Bool
-    }
-
-    fileprivate var values: [CameraField: UInt32] = [:]
-    var brightness = 50.0
-    var contrast = 50.0
-    private(set) var operation: String?
-    private(set) var notice: Notice?
-    @ObservationIgnored private var generation = UUID()
-
-    func reset() {
-        generation = UUID()
-        values = [:]
-        brightness = 50
-        contrast = 50
-        operation = nil
-        notice = nil
-    }
-
-    func load() {
-        perform("正在读取设备设置…") {
-            var connection: UInt32 = 0
-            let driver = TB4117Connect(&connection)
-            defer { TB4117Close(connection) }
-            return CameraField.allCases.map { field in
-                let value = driver.hostStatus == 0 ? TB4117ReadSetting(connection, field.selector) :
-                    TB4117SettingResult(status: driver.hostStatus, value: 0)
-                return (field, value)
-            }
-        } complete: { results in
-            var issues: [String] = []
-            for (field, result) in results {
-                if result.status == 0 {
-                    self.store(field, value: result.value)
-                } else {
-                    self.values[field] = nil
-                    let optionalOverlay = field == .overlayStream || field == .overlayCenter
-                    if !optionalOverlay || result.status != 0xE00002C7 { // kIOReturnUnsupported
-                        issues.append("\(field.title) \(Self.hex(result.status))")
-                    }
-                }
-            }
-            self.notice = issues.isEmpty ? Notice(text: "已读取设备设置", isError: false) :
-                Notice(text: "读取失败 · " + issues.joined(separator: " · "), isError: true)
-        }
-    }
-
-    fileprivate func write(_ field: CameraField, value: UInt32) {
-        perform("正在写入\(field.title)…") {
-            Self.writeSetting(field.selector, value: value)
-        } complete: { result in
-            if result.status == 0 {
-                self.store(field, value: result.value)
-                let confirmation = result.value == value ? "\(field.title)已写入并读回" : "\(field.title)读回值为 \(result.value)"
-                self.notice = Notice(text: confirmation, isError: false)
-            } else {
-                self.values[field] = nil
-                self.notice = Notice(text: "\(field.title)写入未确认 · \(Self.hex(result.status))，请重新读取设置",
-                                     isError: true)
-            }
-        }
-    }
-
-    func calibrate(background: Bool) {
-        let title = background ? "背景校正" : "手动校正"
-        let selector = UInt32(background ? TB4117CalibrateBackground : TB4117CalibrateManually)
-        perform("正在执行\(title)…") {
-            Self.writeSetting(selector, value: 1)
-        } complete: { result in
-            self.notice = result.status == 0 ? Notice(text: "模组已接受\(title)", isError: false) :
-                Notice(text: "\(title)未确认 · \(Self.hex(result.status))", isError: true)
-        }
-    }
-
-    private func perform<Value: Sendable>(_ description: String, work: @escaping @Sendable () -> Value,
-                                          complete: @escaping (Value) -> Void) {
-        guard operation == nil else { return }
-        notice = nil
-        operation = description
-        let currentGeneration = generation
-        Task {
-            let result = await Task.detached(priority: .userInitiated, operation: work).value
-            guard generation == currentGeneration else { return }
-            complete(result)
-            operation = nil
-        }
-    }
-
-    private func store(_ field: CameraField, value: UInt32) {
-        values[field] = value
-        if field == .brightness { brightness = Double(min(value, 100)) }
-        if field == .contrast { contrast = Double(min(value, 100)) }
-    }
-
-    private nonisolated static func writeSetting(_ selector: UInt32, value: UInt32) -> TB4117SettingResult {
-        var connection: UInt32 = 0
-        let driver = TB4117Connect(&connection)
-        defer { TB4117Close(connection) }
-        guard driver.hostStatus == 0 else { return TB4117SettingResult(status: driver.hostStatus, value: 0) }
-        return TB4117WriteSetting(connection, selector, value)
-    }
-
-    private static func hex(_ status: UInt32) -> String {
-        String(format: "0x%08X", status)
-    }
-}
-
-struct ThermalControls: View {
-    @Bindable var model: ThermalControlModel
-    let enabled: Bool
-    let deviceReady: Bool
-    let wide: Bool
-    let onPreview: () -> Void
-
-    private var canEdit: Bool { enabled && model.operation == nil }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            ThermalHeading(title: "设备调参") {
-                Button("读取设置", systemImage: "arrow.clockwise", action: model.load)
-                    .buttonStyle(ThermalActionStyle(prominent: true))
-                    .disabled(!canEdit)
-            }
-            if !deviceReady {
-                ThermalPlaceholder(symbol: "slider.horizontal.3", title: "等待模组连接",
-                                   detail: "开始预览后便可读取和调整设备参数。") {
-                    Button("前往预览", systemImage: "arrow.right", action: onPreview)
-                        .buttonStyle(ThermalActionStyle())
-                }
-            } else {
-                if let operation = model.operation {
-                    ProgressView(operation)
-                        .font(.subheadline)
-                        .tint(ThermalTheme.accent)
-                        .padding(.vertical, 6)
-                }
-                if let notice = model.notice {
-                    ThermalNotice(message: notice.text, isError: notice.isError)
-                }
-                if model.values.isEmpty && model.operation == nil && model.notice == nil {
-                    ThermalPlaceholder(symbol: "slider.horizontal.3", title: "读取模组设置",
-                                       detail: "可以调整亮度、对比度和调色板，也可以设置画面方向和温度叠字。") {}
-                }
-
-                let layout = wide ? AnyLayout(HStackLayout(alignment: .top, spacing: 15)) :
-                    AnyLayout(VStackLayout(alignment: .leading, spacing: 15))
-                layout {
-                    if let palette = model.values[.palette] { palettePanel(selected: palette) }
-                    VStack(alignment: .leading, spacing: 15) {
-                        if model.values[.brightness] != nil || model.values[.contrast] != nil { exposurePanel }
-                        if model.values[.flip] != nil || CameraField.overlays.contains(where: { model.values[$0] != nil }) {
-                            overlayPanel
-                        }
-                        calibrationPanel
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .disabled(!canEdit)
-            }
-        }
-    }
-
-    private func palettePanel(selected: UInt32) -> some View {
-        VStack(alignment: .leading, spacing: 13) {
-            ThermalPanelTitle(title: "调色板", symbol: "paintpalette")
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 9)], spacing: 9) {
-                ForEach(PaletteOption.all) { palette in
-                    paletteButton(palette, selected: selected == palette.id)
-                }
-            }
-            if !PaletteOption.all.contains(where: { $0.id == selected }) {
-                Text("当前模组返回编号 \(selected)")
-                    .font(.footnote)
-                    .foregroundStyle(ThermalTheme.muted)
-            }
-        }
-        .padding(16)
-        .thermalPanel()
-    }
-
-    private func paletteButton(_ palette: PaletteOption, selected: Bool) -> some View {
-        Button {
-            if !selected { model.write(.palette, value: palette.id) }
-        } label: {
-            VStack(alignment: .leading, spacing: 6) {
-                RoundedRectangle(cornerRadius: 5)
-                    .fill(LinearGradient(colors: palette.colors.map { Color($0) },
-                                         startPoint: .leading, endPoint: .trailing))
-                    .frame(height: 20)
-                    .accessibilityHidden(true)
-                Text(palette.title)
-                    .font(.caption.weight(selected ? .semibold : .medium))
-                    .foregroundStyle(selected ? ThermalTheme.accent : ThermalTheme.text)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(8)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(selected ? ThermalTheme.accent.opacity(0.10) : ThermalTheme.inset, in: .rect(cornerRadius: 9))
-            .overlay {
-                RoundedRectangle(cornerRadius: 9)
-                    .strokeBorder(selected ? ThermalTheme.accent : ThermalTheme.rule)
-            }
-            .contentShape(.rect(cornerRadius: 9))
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-    }
-
-    private var exposurePanel: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            ThermalPanelTitle(title: "画面调整", symbol: "sun.max")
-            if let stored = model.values[.brightness] {
-                adjustment(.brightness, value: $model.brightness, stored: stored)
-            }
-            if let stored = model.values[.contrast] {
-                adjustment(.contrast, value: $model.contrast, stored: stored)
-            }
-        }
-        .padding(16)
-        .thermalPanel()
-    }
-
-    private func adjustment(_ field: CameraField, value: Binding<Double>, stored: UInt32) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack {
-                Text(field.title).font(.subheadline.weight(.medium))
-                Spacer()
-                Text(Int(value.wrappedValue).formatted()).font(.system(.headline, design: .monospaced))
-                    .foregroundStyle(ThermalTheme.accent)
-            }
-            HStack(spacing: 12) {
-                Slider(value: value, in: 0...100, step: 1) { Text(field.title) }
-                Button("应用") { model.write(field, value: UInt32(value.wrappedValue)) }
-                    .buttonStyle(ThermalActionStyle())
-                    .disabled(UInt32(value.wrappedValue) == stored)
-                    .accessibilityLabel("应用\(field.title)")
-            }
-        }
-    }
-
-    private var overlayPanel: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            ThermalPanelTitle(title: "方向与叠字", symbol: "viewfinder")
-            if let flip = model.values[.flip] {
-                ViewThatFits(in: .horizontal) {
-                    HStack {
-                        Text("画面翻转")
-                        Spacer(minLength: 5)
-                        flipMenu(flip)
-                    }
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("画面翻转")
-                        flipMenu(flip)
-                    }
-                }
-            }
-            ForEach(CameraField.overlays, id: \.self) { field in
-                if model.values[field] != nil {
-                    Toggle(field.title, isOn: Binding(
-                        get: { model.values[field] == 1 },
-                        set: { model.write(field, value: $0 ? 1 : 0) }
-                    ))
-                    .tint(Color(0xC78C64))
-                    .frame(minHeight: 40)
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(16)
-        .thermalPanel()
-    }
-
-    private func flipMenu(_ current: UInt32) -> some View {
-        Menu {
-            ForEach(0...3, id: \.self) { mode in
-                Button {
-                    if current != UInt32(mode) { model.write(.flip, value: UInt32(mode)) }
-                } label: {
-                    Label("模式 \(mode)", systemImage: current == UInt32(mode) ? "checkmark" : "square")
-                }
-            }
-        } label: {
-            Label("模式 \(current)", systemImage: "chevron.up.chevron.down")
-                .font(.subheadline.weight(.semibold))
-                .padding(10)
-                .background(ThermalTheme.raised, in: .rect(cornerRadius: 8))
-        }
-    }
-
-    private var calibrationPanel: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            ThermalPanelTitle(title: "模组校正", symbol: "scope")
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 10) {
-                    calibrationButton(background: false)
-                    calibrationButton(background: true)
-                }
-                VStack(alignment: .leading, spacing: 8) {
-                    calibrationButton(background: false)
-                    calibrationButton(background: true)
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(16)
-        .thermalPanel()
-    }
-
-    private func calibrationButton(background: Bool) -> some View {
-        Button(background ? "背景校正" : "手动校正", systemImage: background ? "square.dashed" : "scope") {
-            model.calibrate(background: background)
-        }
-        .buttonStyle(ThermalActionStyle())
     }
 }
 
@@ -384,4 +68,310 @@ private struct PaletteOption: Identifiable {
         .init(21, "绿热", [0x151D22, 0x33654A, 0xAEF494]),
         .init(22, "深蓝", [0x151739, 0x314F94, 0x90D3F0]),
     ]
+}
+
+@MainActor
+@Observable
+final class ThermalControlModel {
+    struct Notice {
+        let text: String
+        let isError: Bool
+    }
+
+    fileprivate var values: [CameraField: TB4117ControlResult] = [:]
+    private(set) var operation: String?
+    private(set) var notice: Notice?
+    private(set) var flipValue: Int?
+    private(set) var geometryUnconfirmed = false
+    @ObservationIgnored private var generation = UUID()
+
+    var report: String {
+        CameraField.allCases.compactMap { field in
+            values[field].map { Self.describe(field, $0) }
+        }.joined(separator: "\n")
+    }
+
+    func reset() {
+        generation = UUID()
+        values = [:]
+        operation = nil
+        notice = nil
+        flipValue = nil
+        geometryUnconfirmed = false
+    }
+
+    func load() {
+        perform("正在读取模组设置…") {
+            var connection: UInt32 = 0
+            let driver = TB4117Connect(&connection)
+            defer { TB4117Close(connection) }
+            var readings: [(CameraField, TB4117ControlResult)] = []
+            for field in CameraField.allCases {
+                let result = if driver.hostStatus == 0 {
+                    await Self.request(connection, field: field)
+                } else {
+                    Self.connectionError(driver.hostStatus)
+                }
+                readings.append((field, result))
+            }
+            return readings
+        } complete: { readings in
+            for (field, result) in readings { self.store(field, result) }
+        }
+    }
+
+    fileprivate func write(_ field: CameraField, value: Int32) {
+        guard operation == nil, let read = values[field], read.status == 0,
+              read.writable != 0, read.transport != 0 else { return }
+        let transport = read.transport
+        if field == .flip { geometryUnconfirmed = true }
+        perform("正在写入\(field.title)…") {
+            var connection: UInt32 = 0
+            let driver = TB4117Connect(&connection)
+            defer { TB4117Close(connection) }
+            guard driver.hostStatus == 0 else { return Self.connectionError(driver.hostStatus) }
+            return await Self.request(connection, field: field, value: value, transport: transport)
+        } complete: { result in
+            self.store(field, result)
+            let success = result.status == 0
+            let correction = field == .manualCorrection || field == .backgroundCorrection
+            self.notice = Notice(text: success
+                ? (correction ? "模组已接受\(field.title)" : "\(field.title)已写入并读回")
+                : Self.describe(field, result), isError: !success)
+        }
+    }
+
+    private func store(_ field: CameraField, _ result: TB4117ControlResult) {
+        values[field] = result
+        if field == .flip, result.status == 0 {
+            flipValue = Int(result.value)
+            geometryUnconfirmed = false
+        }
+    }
+
+    private func perform<Value: Sendable>(_ description: String, work: @escaping @Sendable () async -> Value,
+                                          complete: @escaping (Value) -> Void) {
+        guard operation == nil else { return }
+        notice = nil
+        operation = description
+        let current = generation
+        Task {
+            let result = await Task.detached(priority: .utility, operation: work).value
+            guard generation == current else { return }
+            complete(result)
+            operation = nil
+        }
+    }
+
+    private nonisolated static func connectionError(_ status: UInt32) -> TB4117ControlResult {
+        var result = TB4117ControlResult()
+        result.status = status
+        result.deviceError = UInt32.max
+        return result
+    }
+
+    private nonisolated static func request(_ connection: UInt32, field: CameraField,
+                                            value: Int32 = 0, transport: UInt32 = 0) async -> TB4117ControlResult {
+        let result = TB4117ProbeControl(connection, field.selector, value, transport)
+        guard result.status == 0xE00002D5 else { return result } // No request ran while the control lock was busy.
+        try? await Task.sleep(for: .milliseconds(100))
+        return TB4117ProbeControl(connection, field.selector, value, transport)
+    }
+
+    private static func stage(_ result: TB4117ControlResult) -> String {
+        switch Int(result.stage) {
+        case TB4117ControlVersionLength: "读取协议长度"
+        case TB4117ControlVersion: "读取协议版本"
+        case TB4117ControlSelect: "选择命令"
+        case TB4117ControlLength: "查询参数长度或能力"
+        case TB4117ControlRead: "读取参数"
+        case TB4117ControlLayout: "识别参数格式"
+        case TB4117ControlWrite: "发送写入"
+        case TB4117ControlReadback: "读回参数"
+        case TB4117ControlComplete: "已读取"
+        case TB4117ControlOldDriver: "请拔插模组以加载新版驱动"
+        default: "连接或等待模组"
+        }
+    }
+
+    fileprivate static func describe(_ field: CameraField, _ result: TB4117ControlResult) -> String {
+        let transport = switch Int(result.transport) {
+        case TB4117ControlUVC: "UVC"
+        case TB4117ControlThermalXU: "ThermalV2"
+        default: "USB"
+        }
+        let phase = stage(result)
+        let code = String(format: "0x%08X", result.status)
+        let sample = result.sample == 0 ? "" : String(format: " · 回包 0x%08X", result.sample)
+        let error = result.deviceError == UInt32.max ? "" : String(format: " · 模组 0x%02X", result.deviceError)
+        return "\(field.title) · \(transport) · \(phase) · \(code) · 详情 \(result.detail)\(sample)\(error)"
+    }
+
+    fileprivate func statusLabel(_ field: CameraField) -> String {
+        guard let result = values[field] else { return operation == nil ? "等待读取" : "读取中" }
+        if result.status == 0 { return result.writable == 0 ? "模组只读 · \(result.value)" : "" }
+        return "\(Self.stage(result)) · \(String(format: "0x%08X", result.status))"
+    }
+}
+
+struct ThermalControls: View {
+    let model: ThermalControlModel
+    let deviceReady: Bool
+    let busy: Bool
+    let recording: Bool
+    let onDiagnostics: () -> Void
+    @State private var more = false
+
+    private var canEdit: Bool { deviceReady && !busy && model.operation == nil }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    ThermalPanelTitle(title: "模组调参", symbol: "slider.horizontal.3")
+                    Spacer()
+                    Button("重读", systemImage: "arrow.clockwise", action: model.load)
+                        .buttonStyle(ThermalActionStyle()).disabled(!canEdit)
+                }
+                if !deviceReady {
+                    Text("连接 TB‑4117 后读取模组参数。").foregroundStyle(ThermalTheme.muted)
+                }
+                if let operation = model.operation { ProgressView(operation).font(.footnote) }
+                if let notice = model.notice { ThermalNotice(message: notice.text, isError: notice.isError) }
+                exposure(.brightness)
+                exposure(.contrast)
+                palette
+                DisclosureGroup("更多模组设置", isExpanded: $more) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        flip
+                        ForEach(CameraField.overlays, id: \.self) { field in overlay(field) }
+                        correction(.manualCorrection)
+                        correction(.backgroundCorrection)
+                    }
+                    .padding(.top, 10)
+                }
+                Button("查看 USB 诊断", systemImage: "terminal", action: onDiagnostics)
+                    .buttonStyle(ThermalActionStyle())
+                    .disabled(recording)
+            }
+            .padding(18)
+        }
+        .frame(idealWidth: 410, minHeight: 300, idealHeight: 475)
+        .background(ThermalTheme.canvas)
+        .task(id: deviceReady) {
+            if canEdit && model.values.isEmpty { model.load() }
+        }
+        .scrollDismissesKeyboard(.interactively)
+    }
+
+    @ViewBuilder
+    private func exposure(_ field: CameraField) -> some View {
+        if let read = editable(field), read.maximum > read.minimum, read.increment > 0 {
+            DeviceSlider(title: field.title, value: read.value, minimum: read.minimum, maximum: read.maximum,
+                         step: read.increment, enabled: canEdit) { model.write(field, value: $0) }
+        } else { unavailable(field) }
+    }
+
+    @ViewBuilder
+    private var palette: some View {
+        if let read = editable(.palette) {
+            HStack {
+                Text(CameraField.palette.title)
+                Spacer()
+                Menu {
+                    ForEach(PaletteOption.all) { entry in
+                        Button {
+                            model.write(.palette, value: Int32(entry.id))
+                        } label: {
+                            Label(entry.title, systemImage: read.value == Int32(entry.id) ? "checkmark" : "paintpalette")
+                        }
+                    }
+                } label: {
+                    Label(PaletteOption.all.first { Int32($0.id) == read.value }?.title ?? "编号 \(read.value)",
+                          systemImage: "paintpalette")
+                }
+                .buttonStyle(ThermalActionStyle()).disabled(!canEdit)
+            }
+        } else { unavailable(.palette) }
+    }
+
+    @ViewBuilder
+    private var flip: some View {
+        if let read = editable(.flip) {
+            HStack {
+                Text(CameraField.flip.title)
+                Spacer()
+                Menu {
+                    ForEach(0...3, id: \.self) { value in
+                        Button("模式 \(value)") { model.write(.flip, value: Int32(value)) }
+                    }
+                } label: { Text("模式 \(read.value)").font(.subheadline) }
+                    .disabled(!canEdit || recording)
+            }
+        } else { unavailable(.flip) }
+    }
+
+    @ViewBuilder
+    private func overlay(_ field: CameraField) -> some View {
+        if let read = editable(field) {
+            Toggle(field.title, isOn: Binding(get: { read.value == 1 }, set: { model.write(field, value: $0 ? 1 : 0) }))
+                .disabled(!canEdit)
+        } else { unavailable(field) }
+    }
+
+    @ViewBuilder
+    private func correction(_ field: CameraField) -> some View {
+        if editable(field) != nil {
+            Button(field.title, systemImage: "scope") { model.write(field, value: 1) }
+                .buttonStyle(ThermalActionStyle()).disabled(!canEdit || recording)
+        } else { unavailable(field) }
+    }
+
+    private func editable(_ field: CameraField) -> TB4117ControlResult? {
+        guard let reading = model.values[field], reading.status == 0, reading.writable != 0 else { return nil }
+        return reading
+    }
+
+    private func unavailable(_ field: CameraField) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(field.title)
+            Spacer(minLength: 10)
+            Text(model.statusLabel(field)).font(.caption).foregroundStyle(ThermalTheme.muted)
+                .multilineTextAlignment(.trailing)
+        }
+    }
+}
+
+private struct DeviceSlider: View {
+    let title: String
+    let value: Int32
+    let minimum: Int32
+    let maximum: Int32
+    let step: UInt32
+    let enabled: Bool
+    let onCommit: (Int32) -> Void
+    @State private var staged = 0.0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text(title)
+                Spacer()
+                Text(Int(staged).formatted()).monospacedDigit().foregroundStyle(ThermalTheme.accent)
+            }
+            Slider(value: $staged, in: Double(minimum)...Double(maximum), step: Double(step)) {
+                Text(title)
+            } onEditingChanged: { editing in
+                if !editing, let requested = Int32(exactly: staged.rounded()), requested != value { onCommit(requested) }
+            }
+            .disabled(!enabled)
+            .accessibilityAdjustableAction { direction in
+                let current = Int(value)
+                let change = direction == .increment ? Int(step) : -Int(step)
+                let requested = Int32(clamping: max(Int(minimum), min(Int(maximum), current + change)))
+                if requested != value { onCommit(requested) }
+            }
+        }
+        .onChange(of: value, initial: true) { _, current in staged = Double(current) }
+    }
 }

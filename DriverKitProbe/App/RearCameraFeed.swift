@@ -6,8 +6,23 @@ struct FusionFrame: Sendable {
     let image: CGImage
     let arrival: ContinuousClock.Instant
     var osd: ThermalOSD? = nil
+    var sourceTime: Double? = nil
 
     var size: FusionImageSize { FusionImageSize(width: image.width, height: image.height) }
+    var captureTime: Double {
+        if let sourceTime, sourceTime.isFinite { return sourceTime }
+        let age = arrival.duration(to: .now).components
+        return CaptureClock.now - Double(age.seconds) - Double(age.attoseconds) / 1e18
+    }
+}
+
+enum CaptureClock {
+    static var now: Double { CMClockGetTime(CMClockGetHostTimeClock()).seconds }
+
+    static func time(_ time: CMTime, from clock: CMClock?) -> CMTime {
+        guard time.isNumeric, let clock else { return .invalid }
+        return CMSyncConvertTime(time, from: clock, to: CMClockGetHostTimeClock())
+    }
 }
 
 final class RearCameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
@@ -129,6 +144,9 @@ final class RearCameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     func captureOutput(_ output: AVCaptureOutput, didOutput sample: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard continuation != nil, let pixels = CMSampleBufferGetImageBuffer(sample) else { return }
         let arrival = ContinuousClock.now
+        let captured = CaptureClock.time(sample.presentationTimeStamp, from: session.synchronizationClock)
+        let hostArrival = CaptureClock.now
+        let time = captured.isNumeric && abs(captured.seconds - hostArrival) < 2 ? captured.seconds : hostArrival
         if let lastFrame, lastFrame.duration(to: arrival) < minimumInterval { return }
         let source = CIImage(cvPixelBuffer: pixels)
         // Limit conversion cost if the camera falls back to a larger preset.
@@ -138,7 +156,7 @@ final class RearCameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         let resized = source.transformed(by: CGAffineTransform(scaleX: shrink, y: shrink))
         guard let image = context.createCGImage(resized, from: resized.extent.integral) else { return }
         lastFrame = arrival
-        continuation?.yield(.frame(FusionFrame(image: image, arrival: arrival)))
+        continuation?.yield(.frame(FusionFrame(image: image, arrival: arrival, sourceTime: time)))
     }
 
     private enum SetupError: LocalizedError {

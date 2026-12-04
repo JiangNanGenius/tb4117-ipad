@@ -8,6 +8,7 @@ struct ThermalAlignment: View {
     let orientation: ThermalOrientation
     let uprightOSD: Bool
     @Binding var useMountPreset: Bool
+    let hardwareFlip: Int?
     let onStartThermal: () -> Void
     let onSettings: () -> Void
     var onFusion: () -> Void = {}
@@ -15,8 +16,13 @@ struct ThermalAlignment: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicType
     @AppStorage("tb4117.fusionCalibration") private var saved = ""
+    @AppStorage("tb4117.savedCalibrationFlip") private var savedCalibrationFlip: Int?
+    @AppStorage("tb4117.mountReferenceFlip") private var mountReferenceFlip: Int?
+    @AppStorage("tb4117.automaticThermalLag") private var automaticLag: Int?
+    @AppStorage("tb4117.manualThermalLag") private var manualLag: Int?
     @State private var rearRequested = false
     @State private var latestRear: FusionFrame?
+    @State private var rearHistory: [FusionFrame] = []
     @State private var rearStatus = "等待启动后摄。"
     @State private var needsPermission = false
     @State private var frozen: FrozenPair?
@@ -36,23 +42,28 @@ struct ThermalAlignment: View {
         let rear: FusionFrame
         let thermal: FusionFrame
         let thermalStill: Bool
+        var delayMilliseconds = 0
 
         var timingLabel: String {
             if thermalStill { return "热像来自本次测温快照" }
-            let delta = rear.arrival.duration(to: thermal.arrival).components
-            let milliseconds = abs(Double(delta.seconds) * 1_000 + Double(delta.attoseconds) / 1e15)
-            return "收帧间隔 \(milliseconds.formatted(.number.precision(.fractionLength(0)))) ms"
+            let residual = abs((thermal.captureTime - rear.captureTime) * 1000 - Double(delayMilliseconds))
+            return "配对残差 \(residual.formatted(.number.precision(.fractionLength(0)))) ms"
         }
     }
 
     private var rear: FusionFrame? { frozen?.rear ?? latestRear }
     private var thermal: FusionFrame? { frozen?.thermal ?? session.fusionFrame }
     private var usingRear: Bool { rearRequested && frozen == nil }
-    private var mountPreset: FusionCalibration? { useMountPreset ? .thirteenInchMount : nil }
+    private var mountPreset: FusionCalibration? {
+        useMountPreset && (mountReferenceFlip == nil || hardwareFlip == mountReferenceFlip) ? .thirteenInchMount : nil
+    }
+    private var delay: Int { min(600, max(0, manualLag ?? automaticLag ?? 0)) }
 
     private var activeFit: FusionCalibration? {
         guard let rear, let thermal else { return nil }
-        return [draft, savedFit, mountPreset].compactMap { $0 }.first {
+        let reference = savedCalibrationFlip ?? mountReferenceFlip
+        let savedForFlip = reference == nil || reference == hardwareFlip ? savedFit : nil
+        return [draft, savedForFlip, mountPreset].compactMap { $0 }.first {
             $0.matches(rear: rear.size, thermal: thermal.size)
         }
     }
@@ -86,6 +97,7 @@ struct ThermalAlignment: View {
             }
             if frozen != nil { calibrationActions }
             if let fit = activeFit { parameters(fit) }
+            synchronizationPanel
             if let notice { ThermalNotice(message: notice.message, isError: notice.failed) }
         }
         .task(id: usingRear) {
@@ -101,6 +113,7 @@ struct ThermalAlignment: View {
             if newPhase == .background {
                 rearRequested = false
                 latestRear = nil
+                rearHistory = []
             }
         }
         .sheet(isPresented: $importing) { importSheet }
@@ -272,6 +285,7 @@ struct ThermalAlignment: View {
             if draft == fit {
                 Button("保存校准", systemImage: "checkmark.circle") {
                     guard let code = fit.code else { return }
+                    savedCalibrationFlip = hardwareFlip
                     saved = code
                     savedFit = fit
                     draft = nil
@@ -289,28 +303,52 @@ struct ThermalAlignment: View {
         .thermalPanel()
     }
 
+    private var synchronizationPanel: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ThermalPanelTitle(title: "双路同步", symbol: "timer")
+            Toggle("手动补偿热像延迟", isOn: Binding(
+                get: { manualLag != nil },
+                set: { manualLag = $0 ? (automaticLag ?? 0) : nil }
+            ))
+            if manualLag != nil {
+                Slider(value: Binding(get: { Double(delay) }, set: { manualLag = Int($0) }), in: 0...600, step: 10) {
+                    Text("热像延迟")
+                }
+            }
+            Text(manualLag == nil && automaticLag == nil ? "自动补偿 · 等待两路看到同一物体移动" : "补偿 \(delay) ms")
+                .font(.footnote.monospacedDigit())
+                .foregroundStyle(ThermalTheme.muted)
+        }
+        .padding(14)
+        .thermalPanel()
+    }
+
     private var importSheet: some View {
         NavigationStack {
-            VStack(alignment: .leading, spacing: 14) {
-                Text("粘贴校准参数，导入后可以先看叠加，再决定是否保存。")
-                    .font(.subheadline)
-                    .foregroundStyle(ThermalTheme.muted)
-                TextEditor(text: $importCode)
-                    .font(.system(.body, design: .monospaced))
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .frame(minHeight: 120, maxHeight: 230)
-                    .accessibilityLabel("校准参数")
-                Button("导入并预览", systemImage: "checkmark", action: applyCode)
-                    .buttonStyle(ThermalActionStyle(prominent: true))
-                    .disabled(importCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("粘贴校准参数后可预览对齐。")
+                        .font(.subheadline)
+                        .foregroundStyle(ThermalTheme.muted)
+                    TextEditor(text: $importCode)
+                        .font(.system(.body, design: .monospaced))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .frame(minHeight: 120, maxHeight: 230)
+                        .accessibilityLabel("校准参数")
+                }
+                .padding(18)
             }
-            .padding(18)
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("导入校准参数")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { importing = false }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("导入", action: applyCode)
+                        .disabled(importCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
         }
@@ -321,6 +359,7 @@ struct ThermalAlignment: View {
         rearRequested = true
         needsPermission = false
         latestRear = nil
+        rearHistory = []
         rearStatus = "正在启动后摄…"
         if session.previewRequest == nil && session.phase != .snapshot { onStartThermal() }
     }
@@ -334,16 +373,21 @@ struct ThermalAlignment: View {
             rearRequested = false
             return
         }
-        for await update in RearCameraFeed.updates() {
+        for await update in RearCameraFeed.updates(minimumInterval: .milliseconds(28)) {
             guard !Task.isCancelled else { return }
             switch update {
             case .frame(let frame):
                 latestRear = frame
+                rearHistory.append(frame)
+                rearHistory.removeAll { $0.arrival.duration(to: frame.arrival) > .seconds(1) }
+                if rearHistory.count > 32 { rearHistory.removeFirst(rearHistory.count - 32) }
             case .waiting(let message):
                 latestRear = nil
+                rearHistory = []
                 rearStatus = message
             case .failure(let message):
                 latestRear = nil
+                rearHistory = []
                 rearStatus = message
                 rearRequested = false
             }
@@ -356,13 +400,13 @@ struct ThermalAlignment: View {
             return
         }
         let now = ContinuousClock.now
-        guard let latestRear, let thermal = session.fusionFrame,
-              latestRear.arrival.duration(to: now) <= .seconds(1),
-              thermal.arrival.duration(to: now) <= .seconds(1) else {
+        guard let thermal = session.fusionFrame, thermal.arrival.duration(to: now) <= .milliseconds(400),
+              let matched = FusionLagEstimator.nearest(to: thermal.captureTime, rearTimes: rearHistory.map(\.captureTime),
+                                                      lag: Double(delay) / 1000) else {
             notice = ("等待两路都收到新的画面，再定格。", true)
             return
         }
-        setFrozen(rear: latestRear, thermal: thermal, thermalStill: false)
+        setFrozen(rear: rearHistory[matched], thermal: thermal, thermalStill: false)
     }
 
     private func freezeSnapshot() async {
@@ -378,7 +422,7 @@ struct ThermalAlignment: View {
     }
 
     private func setFrozen(rear: FusionFrame, thermal: FusionFrame, thermalStill: Bool) {
-        frozen = FrozenPair(rear: rear, thermal: thermal, thermalStill: thermalStill)
+        frozen = FrozenPair(rear: rear, thermal: thermal, thermalStill: thermalStill, delayMilliseconds: delay)
         mirror = activeFit?.mirror ?? false
         rearPoints = []
         thermalPoints = []

@@ -41,8 +41,11 @@ constexpr uint8_t ClassInterfaceIn = 0xa1;
 constexpr uint8_t ClassInterfaceOut = 0x21;
 constexpr uint8_t SetCurrent = 0x01;
 constexpr uint8_t GetCurrent = 0x81;
+constexpr uint8_t GetMinimum = 0x82;
 constexpr uint8_t GetMaximum = 0x83;
+constexpr uint8_t GetResolution = 0x84;
 constexpr uint8_t GetLength = 0x85;
+constexpr uint8_t GetInformation = 0x86;
 constexpr uint16_t Probe = 0x0100;
 constexpr uint16_t Commit = 0x0200;
 constexpr uint32_t ControlTimeoutMS = 750;
@@ -528,39 +531,138 @@ kern_return_t selectThermalCommand(TB4117USBDriver_IVars* state, uint8_t group, 
     return xu(state, ClassInterfaceOut, SetCurrent, 5, selection, sizeof(selection));
 }
 
-kern_return_t readCameraField(TB4117USBDriver_IVars* state, CameraField field,
-                              uint8_t* bytes, uint16_t& wireSize) {
-    auto status = selectThermalCommand(state, field.group, field.command);
+kern_return_t readCameraField(TB4117USBDriver_IVars* state, CameraField field, uint8_t* bytes,
+                              uint16_t& wireSize, uint64_t* result) {
+    ThermalTrace trace;
+    auto status = selectThermalCommand(state, field.group, field.command, &trace);
     if (status != kIOReturnSuccess) {
+        static_assert(static_cast<unsigned>(TB4117SnapshotSelectCommand) == static_cast<unsigned>(TB4117ControlSelect));
+        result[TB4117ControlStage] = trace.stage;
+        result[TB4117ControlDetail] = trace.detail;
         return status;
     }
     uint32_t length = 0;
-    status = xuLength(state, field.group, length);
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        status = xuLength(state, field.group, length);
+        if ((status == kIOReturnSuccess && length != 0) ||
+            (status != kIOReturnSuccess && status != kIOReturnUnderrun && status != kIOReturnTimeout)) {
+            break;
+        }
+        if (attempt < 2) {
+            IOSleep(25);
+        }
+    }
+    result[TB4117ControlStage] = TB4117ControlLength;
+    result[TB4117ControlDetail] = length;
     if (status != kIOReturnSuccess) {
         return status;
     }
-    // ThermalV2 reports either the full 47-byte basic-thermometry block or
-    // the 32-byte layout observed on TB-4117-3/S.
-    const bool knownLayout = field.wireSize != 0 ? length == field.wireSize :
-        (length == 32 || length == 47);
-    if (!knownLayout || field.offset >= length) {
+    if (length == 0 || length > 64) {
         return kIOReturnUnsupported;
     }
     wireSize = static_cast<uint16_t>(length);
-    return xu(state, ClassInterfaceIn, GetCurrent, field.group, bytes, wireSize);
+    result[TB4117ControlStage] = TB4117ControlRead;
+    status = xu(state, ClassInterfaceIn, GetCurrent, field.group, bytes, wireSize);
+    if (status == kIOReturnSuccess) {
+        uint32_t sample = 0;
+        for (unsigned i = 0; i < length && i < sizeof(sample); ++i) {
+            sample |= static_cast<uint32_t>(bytes[i]) << (8 * i);
+        }
+        result[TB4117ControlSample] = sample;
+    }
+    return status;
 }
 
-kern_return_t calibrate(TB4117USBDriver_IVars* state, bool background) {
-    // ThermalV2 places background and manual correction in image commands 3 and 4.
-    auto status = selectThermalCommand(state, ImageCommandGroup, background ? 3 : 4);
+bool isExposure(uint64_t setting) { return setting == TB4117Brightness || setting == TB4117Contrast; }
+
+kern_return_t standardExposure(TB4117USBDriver_IVars* state, uint64_t setting, uint64_t request, uint64_t* out) {
+    const bool signedValue = setting == TB4117Brightness;
+    const uint8_t bit = signedValue ? 1 : 2;
+    if (!state->descriptors.processingUnit || !(state->descriptors.processingControls & bit)) {
+        return kIOReturnUnsupported;
+    }
+    const uint16_t index = (static_cast<uint16_t>(state->descriptors.processingUnit) << 8) | uvc::VideoControlInterface;
+    const uint16_t controlSelector = static_cast<uint16_t>(signedValue ? 2 : 3) << 8;
+    out[TB4117ControlTransport] = TB4117ControlUVC;
+    out[TB4117ControlStage] = TB4117ControlLength;
+    uint8_t capabilities = 0;
+    auto status = control(state, ClassInterfaceIn, GetInformation, controlSelector, &capabilities, 1, index);
+    out[TB4117ControlDetail] = capabilities;
+    if (status != kIOReturnSuccess || (capabilities & 1) == 0) {
+        return status != kIOReturnSuccess ? status : kIOReturnUnsupported;
+    }
+
+    const auto get = [&](uint8_t code, int32_t& value) -> kern_return_t {
+        uint8_t bytes[2]{};
+        const auto got = control(state, ClassInterfaceIn, code, controlSelector, bytes, sizeof(bytes), index);
+        const uint16_t word = uvc::readLE16(bytes);
+        value = signedValue && word >= 32768 ? static_cast<int32_t>(word) - 65536 : word;
+        return got;
+    };
+    out[TB4117ControlStage] = TB4117ControlRead;
+    int32_t current = 0, minimum = 0, maximum = 0, step = 1;
+    status = get(GetCurrent, current);
     if (status != kIOReturnSuccess) {
+        return status;
+    }
+    const bool hasRange = get(GetMinimum, minimum) == kIOReturnSuccess &&
+                          get(GetMaximum, maximum) == kIOReturnSuccess &&
+                          maximum > minimum && current >= minimum && current <= maximum;
+    if (hasRange) {
+        // Some UVC processing units stall GET_RES. A missing step allows read-only operation.
+        uint8_t bytes[2]{};
+        status = control(state, ClassInterfaceIn, GetResolution, controlSelector, bytes, sizeof(bytes), index);
+        step = status == kIOReturnSuccess ? uvc::readLE16(bytes) : 0;
+        out[TB4117ControlMinimum] = static_cast<uint32_t>(minimum);
+        out[TB4117ControlMaximum] = static_cast<uint32_t>(maximum);
+        out[TB4117ControlIncrement] = step;
+    }
+    const bool writable = hasRange && step > 0 && (capabilities & 6) == 2;
+    out[TB4117ControlWritable] = writable;
+    out[TB4117ControlValue] = static_cast<uint32_t>(current);
+    if (request != UINT64_MAX) {
+        if (!writable) return kIOReturnUnsupported;
+        if (request > UINT32_MAX) return kIOReturnBadArgument;
+        const int32_t desired = static_cast<int32_t>(static_cast<uint32_t>(request));
+        if (desired < minimum || desired > maximum || (desired - minimum) % step != 0) {
+            return kIOReturnBadArgument;
+        }
+        if (desired != current) {
+            out[TB4117ControlStage] = TB4117ControlWrite;
+            uint8_t bytes[] = {static_cast<uint8_t>(desired), static_cast<uint8_t>(static_cast<uint16_t>(desired) >> 8)};
+            status = control(state, ClassInterfaceOut, SetCurrent, controlSelector, bytes, sizeof(bytes), index);
+            if (status != kIOReturnSuccess) return status;
+            out[TB4117ControlStage] = TB4117ControlReadback;
+            status = get(GetCurrent, current);
+            if (status != kIOReturnSuccess) return status;
+            out[TB4117ControlValue] = static_cast<uint32_t>(current);
+            if (desired != current) return kIOReturnIOError;
+        }
+    }
+    out[TB4117ControlStage] = TB4117ControlComplete;
+    return kIOReturnSuccess;
+}
+
+kern_return_t vendorCorrection(TB4117USBDriver_IVars* state, bool background, uint64_t request, uint64_t* out) {
+    ThermalTrace trace;
+    auto status = selectThermalCommand(state, ImageCommandGroup, background ? 3 : 4, &trace);
+    if (status != kIOReturnSuccess) {
+        out[TB4117ControlStage] = trace.stage;
+        out[TB4117ControlDetail] = trace.detail;
         return status;
     }
     uint32_t length = 0;
     status = xuLength(state, ImageCommandGroup, length);
-    if (status != kIOReturnSuccess || length != 1) {
-        return status != kIOReturnSuccess ? status : kIOReturnUnsupported;
+    out[TB4117ControlStage] = TB4117ControlLength;
+    out[TB4117ControlDetail] = length;
+    if (status != kIOReturnSuccess || length != 1) return status != kIOReturnSuccess ? status : kIOReturnUnsupported;
+    out[TB4117ControlWritable] = 1;
+    if (request == UINT64_MAX) {
+        out[TB4117ControlStage] = TB4117ControlComplete;
+        return kIOReturnSuccess;
     }
+    if (request != 1) return kIOReturnBadArgument;
+    out[TB4117ControlStage] = TB4117ControlWrite;
     uint8_t channel = 1;
     status = xu(state, ClassInterfaceOut, SetCurrent, ImageCommandGroup, &channel, sizeof(channel));
     if (status != kIOReturnSuccess) {
@@ -568,7 +670,12 @@ kern_return_t calibrate(TB4117USBDriver_IVars* state, bool background) {
     }
     uint8_t cameraError = 0;
     status = xu(state, ClassInterfaceIn, GetCurrent, 6, &cameraError, sizeof(cameraError));
-    return status == kIOReturnSuccess && cameraError != 0 ? kIOReturnIOError : status;
+    if (status == kIOReturnSuccess) {
+        out[TB4117ControlDeviceError] = cameraError;
+        if (cameraError != 0) return kIOReturnIOError;
+        out[TB4117ControlStage] = TB4117ControlComplete;
+    }
+    return status;
 }
 
 class ExclusiveAccess {
@@ -751,51 +858,108 @@ kern_return_t TB4117USBDriver::ReadPayload(void* output, uint32_t* length) {
     return status;
 }
 
-kern_return_t TB4117USBDriver::CameraSetting(uint64_t setting, uint64_t request, uint64_t* value) {
-    if (setting >= TB4117SettingCount) {
-        return kIOReturnBadArgument;
-    }
-    ExclusiveAccess access(ivars->controlling);
-    if (!access) {
-        return kIOReturnBusy;
-    }
-    if (!ivars->streamCommitted) {
-        return kIOReturnNotReady;
-    }
-    if (setting == TB4117CalibrateManually || setting == TB4117CalibrateBackground) {
-        if (request != 1) {
-            return kIOReturnBadArgument;
-        }
-        return calibrate(ivars, setting == TB4117CalibrateBackground);
-    }
-
-    const auto field = CameraFields[setting];
-    const bool readOnly = request == UINT64_MAX;
-    if (!readOnly && (request > field.limit || (setting == TB4117Palette && request == 0))) {
-        return kIOReturnBadArgument;
-    }
-    uint8_t bytes[47]{};
-    uint16_t wireSize = 0;
-    auto status = readCameraField(ivars, field, bytes, wireSize);
-    if (status != kIOReturnSuccess) {
-        return status;
-    }
-    if ((setting == TB4117OverlayStream || setting == TB4117OverlayCenter) && bytes[field.offset] > 1) {
+namespace {
+kern_return_t decodeCameraField(uint64_t setting, CameraField field, const uint8_t* bytes,
+                                uint16_t size, uint64_t* out) {
+    out[TB4117ControlStage] = TB4117ControlLayout;
+    const bool known = field.wireSize != 0 ? size == field.wireSize : size == 32 || size == 47;
+    uint32_t value = 0;
+    if (known && field.offset < size) {
+        value = bytes[field.offset];
+        out[TB4117ControlWritable] = 1;
+    } else if (isExposure(setting) && (size == 4 || size == 5)) {
+        // The LE32 field is documented. Only use the existing layouts for SET.
+        value = uvc::readLE32(bytes + (size == 5 ? 1 : 0));
+        out[TB4117ControlWritable] = 0;
+    } else {
         return kIOReturnUnsupported;
     }
-    if (!readOnly && bytes[field.offset] != request) {
-        // The first byte of a GET is not the channel byte expected by SET.
-        bytes[0] = 1;
-        bytes[field.offset] = static_cast<uint8_t>(request);
-        status = xu(ivars, ClassInterfaceOut, SetCurrent, field.group, bytes, wireSize);
-        if (status == kIOReturnSuccess) {
-            status = readCameraField(ivars, field, bytes, wireSize);
+    if (value > field.limit || (setting == TB4117Palette && value == 0)) {
+        out[TB4117ControlWritable] = 0;
+        return kIOReturnUnsupported;
+    }
+    out[TB4117ControlValue] = value;
+    out[TB4117ControlMinimum] = setting == TB4117Palette ? 1 : 0;
+    out[TB4117ControlMaximum] = field.limit;
+    out[TB4117ControlIncrement] = 1;
+    return kIOReturnSuccess;
+}
+
+kern_return_t vendorSetting(TB4117USBDriver_IVars* state, uint64_t setting, uint64_t request, uint64_t* out) {
+    out[TB4117ControlTransport] = TB4117ControlThermalXU;
+    if (setting == TB4117CalibrateManually || setting == TB4117CalibrateBackground) {
+        return vendorCorrection(state, setting == TB4117CalibrateBackground, request, out);
+    }
+    const auto field = CameraFields[setting];
+    uint8_t bytes[64]{};
+    uint16_t size = 0;
+    auto status = readCameraField(state, field, bytes, size, out);
+    if (status != kIOReturnSuccess) return status;
+    status = decodeCameraField(setting, field, bytes, size, out);
+    if (status != kIOReturnSuccess) return status;
+    if (request != UINT64_MAX) {
+        if (!out[TB4117ControlWritable]) return kIOReturnUnsupported;
+        if (request < out[TB4117ControlMinimum] || request > field.limit) return kIOReturnBadArgument;
+        if (out[TB4117ControlValue] != request) {
+            out[TB4117ControlStage] = TB4117ControlWrite;
+            bytes[0] = 1;
+            bytes[field.offset] = static_cast<uint8_t>(request);
+            status = xu(state, ClassInterfaceOut, SetCurrent, field.group, bytes, size);
+            if (status != kIOReturnSuccess) return status;
+            const uint16_t writtenSize = size;
+            status = readCameraField(state, field, bytes, size, out);
+            if (status == kIOReturnSuccess) status = decodeCameraField(setting, field, bytes, size, out);
+            out[TB4117ControlStage] = TB4117ControlReadback;
+            if (status != kIOReturnSuccess) return status;
+            if (size != writtenSize || out[TB4117ControlValue] != request) return kIOReturnIOError;
         }
     }
-    if (status == kIOReturnSuccess) {
-        *value = bytes[field.offset];
+    out[TB4117ControlStage] = TB4117ControlComplete;
+    return kIOReturnSuccess;
+}
+}
+
+void TB4117USBDriver::ReadWriteCameraSetting(uint64_t setting, uint64_t request, uint64_t* out) {
+    memset(out, 0, TB4117ControlResultCount * sizeof(uint64_t));
+    out[TB4117ControlDeviceError] = UINT32_MAX;
+    if (setting >= TB4117SettingCount) {
+        out[TB4117ControlStatus] = static_cast<uint32_t>(kIOReturnBadArgument);
+        return;
     }
-    return status;
+    ExclusiveAccess access(ivars->controlling);
+    if (!access || !ivars->streamCommitted) {
+        out[TB4117ControlStatus] = static_cast<uint32_t>(access ? kIOReturnNotReady : kIOReturnBusy);
+        return;
+    }
+    const bool readOnly = request == UINT64_MAX;
+    const uint32_t transport = readOnly ? 0 : static_cast<uint32_t>(request >> 32);
+    const uint64_t value = readOnly ? UINT64_MAX : static_cast<uint32_t>(request);
+    kern_return_t status = kIOReturnUnsupported;
+    if (isExposure(setting) && (readOnly || transport == TB4117ControlUVC)) {
+        status = standardExposure(ivars, setting, value, out);
+    }
+    // A write must go through the same transport that supplied the editable value.
+    if (transport == TB4117ControlThermalXU || (readOnly && status != kIOReturnSuccess)) {
+        status = vendorSetting(ivars, setting, value, out);
+        if (status != kIOReturnSuccess && out[TB4117ControlStage] >= TB4117ControlSelect &&
+            out[TB4117ControlDeviceError] == UINT32_MAX) {
+            uint8_t cameraError = 0;
+            if (xu(ivars, ClassInterfaceIn, GetCurrent, 6, &cameraError, sizeof(cameraError)) == kIOReturnSuccess) {
+                out[TB4117ControlDeviceError] = cameraError;
+            }
+        }
+    }
+    out[TB4117ControlStatus] = static_cast<uint32_t>(status);
+}
+
+kern_return_t TB4117USBDriver::CameraSetting(uint64_t setting, uint64_t request, uint64_t* value) {
+    if (request != UINT64_MAX && request > UINT32_MAX) return kIOReturnBadArgument;
+    uint64_t result[TB4117ControlResultCount]{};
+    const uint64_t command = request == UINT64_MAX ? request :
+        (static_cast<uint64_t>(TB4117ControlThermalXU) << 32) | request;
+    ReadWriteCameraSetting(setting, command, result);
+    if (result[TB4117ControlStatus] == 0) *value = result[TB4117ControlValue];
+    return static_cast<kern_return_t>(static_cast<uint32_t>(result[TB4117ControlStatus]));
 }
 
 namespace {

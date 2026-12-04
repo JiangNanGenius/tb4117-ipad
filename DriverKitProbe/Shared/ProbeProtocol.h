@@ -12,6 +12,7 @@ enum {
     TB4117ReadVideoStatus = 4,
     TB4117ReadHotspot = 5,
     TB4117CaptureThermalDetailed = 6,
+    TB4117CameraSettingDetailed = 7,
     TB4117DriverProtocolVersion = 2,
     TB4117PayloadCapacity = 65536,
     TB4117ThermalCapacity = 512 * 1024,
@@ -53,6 +54,41 @@ enum {
     TB4117OverlayStream,
     TB4117OverlayCenter,
     TB4117SettingCount
+};
+
+enum {
+    TB4117ControlStatus = 0,
+    TB4117ControlValue,
+    TB4117ControlMinimum,
+    TB4117ControlMaximum,
+    TB4117ControlIncrement,
+    TB4117ControlWritable,
+    TB4117ControlTransport,
+    TB4117ControlStage,
+    TB4117ControlDetail,
+    TB4117ControlSample,
+    TB4117ControlDeviceError,
+    TB4117ControlResultCount
+};
+
+enum {
+    TB4117ControlClient = 0,
+    TB4117ControlVersionLength,
+    TB4117ControlVersion,
+    TB4117ControlSelect,
+    TB4117ControlLength,
+    TB4117ControlRead,
+    TB4117ControlLayout,
+    TB4117ControlWrite,
+    TB4117ControlReadback,
+    TB4117ControlComplete,
+    TB4117ControlOldDriver
+};
+
+enum {
+    TB4117ControlUnknown = 0,
+    TB4117ControlThermalXU,
+    TB4117ControlUVC
 };
 
 enum {
