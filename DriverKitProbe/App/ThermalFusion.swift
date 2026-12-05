@@ -914,10 +914,25 @@ struct ThermalCamera: View {
 
     private func captureTemperatureMap(_ request: UUID) async {
         defer { if temperatureRequest == request { temperatureRequest = nil } }
-        guard wantsFusion, !media.locked else { return }
-        guard let pair = presentedPair, let geometry = pair.geometry,
-              FusionTiming.isRecent(pair.thermal.arrival, now: .now) else {
-            temperatureNotice = "正在等待同步画面，请再次抓取温度图。"
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(1250))
+        var reference: FusionViewPair?
+        while !Task.isCancelled, wantsFusion, !media.locked, temperatureRequest == request {
+            let now = ContinuousClock.now
+            if let displayed = presentedPair, displayed.geometry != nil,
+               FusionTiming.isRecent(displayed.thermal.arrival, now: now) {
+                reference = displayed
+                break
+            }
+            if let current = livePair(at: now), current.geometry != nil {
+                reference = current
+                break
+            }
+            if now >= deadline { break }
+            try? await Task.sleep(for: .milliseconds(35))
+        }
+        guard !Task.isCancelled, wantsFusion, !media.locked, temperatureRequest == request else { return }
+        guard let pair = reference, let geometry = pair.geometry else {
+            temperatureNotice = "未收到同步画面，可以重试温度图。"
             return
         }
         let rear = pair.rear
