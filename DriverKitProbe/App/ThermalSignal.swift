@@ -144,7 +144,8 @@ struct ThermalSignal: Sendable {
         let start = min(255 - span, max(0, (lo + hi - span) / 2))
         displayLow = source == .radiometric ? 0 : UInt8(start)
         displayHigh = source == .radiometric ? 255 : UInt8(start + span)
-        neutral = UInt8(min(234, max(source == .radiometric ? 45 : 61, percentile(53) + 6)))
+        let background = hi - lo < 12 ? 234 : min(185, percentile(40) + 6)
+        neutral = UInt8(max(source == .radiometric ? 45 : 61, background))
         hot = UInt8(min(255, max(Int(neutral) + 36, hi)))
     }
 

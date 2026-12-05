@@ -35,8 +35,9 @@ struct ThermalSnapshot: Sendable {
         var valid = 0
         for offset in stride(from: 27 + jpegSize, to: 27 + jpegSize + dataSize, by: 4) {
             let value = Float(bitPattern: Self.word(payload, at: offset))
-            values.append(value)
-            if value.isFinite {
+            let usable = value.isFinite && (-80...1500).contains(value)
+            values.append(usable ? value : .nan)
+            if usable {
                 low = min(low, value)
                 if value > high {
                     high = value
@@ -46,7 +47,7 @@ struct ThermalSnapshot: Sendable {
                 valid += 1
             }
         }
-        guard valid != 0 else { return nil }
+        guard valid * 10 >= width * height * 9 else { return nil }
 
         self.jpeg = Data(payload[jpegStart..<thermalStart])
         self.width = width

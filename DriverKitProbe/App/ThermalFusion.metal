@@ -11,7 +11,7 @@ struct Geometry {
 };
 
 constexpr sampler linearPixels(coord::pixel, address::clamp_to_edge, filter::linear);
-constexpr float3 luminance(0.2126f, 0.7152f, 0.0722f);
+constant float3 luminance = float3(0.2126f, 0.7152f, 0.0722f);
 
 static float4 guidedField(texture2d<float, access::sample> visible, texture2d<float, access::sample> thermal,
                           float2 v, float2 t, float light, constant Geometry& g) {
