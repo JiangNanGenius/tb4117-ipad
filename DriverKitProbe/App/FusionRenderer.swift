@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(CoreGraphics)
+import CoreGraphics
+#endif
 
 struct FusionTransform {
     let rear: FusionImageSize
@@ -214,7 +217,6 @@ struct ThermalHotspot: Equatable, Sendable {
 }
 
 #if canImport(CoreGraphics) && !TB4117_HOST_TESTS
-import CoreGraphics
 import CoreImage
 import CoreText
 import ImageIO

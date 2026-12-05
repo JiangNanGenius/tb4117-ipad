@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(CoreGraphics)
+import CoreGraphics
+#endif
 
 /// Interpolate inverse projections so every candidate samples inside the shared field of view.
 struct FusionRegistrationRange: Equatable, Sendable {

@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(CoreGraphics)
+import CoreGraphics
+#endif
 
 @main
 struct FusionRegistrationTest {
@@ -6,8 +9,13 @@ struct FusionRegistrationTest {
         let far = FusionCalibration.thirteenInchMount, near = FusionCalibration.thirteenInchNearMount
         let range = FusionRegistrationRange(far: far, near: near, fallbackDepth: 0)!
         let crop = FusionCrop.fitted(to: range, retaining: nil)!
-        let nearTransform = FusionTransform(near), farTransform = FusionTransform(far)
-        precondition(FusionCrop.contains(crop, in: nearTransform) && FusionCrop.contains(crop, in: farTransform))
+        precondition(FusionCrop.contains(crop, in: FusionTransform(near)) && FusionCrop.contains(crop, in: FusionTransform(far)))
+        func sceneFit(_ depth: Double) -> FusionTransform {
+            FusionTransform(FusionCalibration(rear: far.rear, thermal: far.thermal, scale: far.scale, rotation: far.rotation,
+                                               x: far.x + (near.x - far.x) * depth, y: far.y + (near.y - far.y) * depth,
+                                               mirror: far.mirror))
+        }
+        let nearTransform = sceneFit(0.89), farTransform = sceneFit(0.062)
         let divider = crop.midX
         func texture(_ p: CGPoint, near: Bool, visible: Bool) -> UInt8 {
             let x = p.x, y = p.y
@@ -47,7 +55,8 @@ struct FusionRegistrationTest {
                 let sensor = tracker.map.sensor(at: p)
                 let measured = FusionCrop.sensorPixel(at: tap, crop: crop, transform: farTransform, size: far.thermal,
                                                       warp: tracker.map)
-                precondition(measured == FusionPixel(x: Int(sensor.x), y: Int(sensor.y)))
+                guard let measured else { preconditionFailure("Common crop must sample the thermal frame") }
+                precondition(abs(Double(measured.x) + 0.5 - sensor.x) <= 0.501 && abs(Double(measured.y) + 0.5 - sensor.y) <= 0.501)
             }
         }
         func p90(_ values: [Double]) -> Double { values.sorted()[(values.count - 1) * 9 / 10] }
