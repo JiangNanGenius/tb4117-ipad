@@ -159,7 +159,7 @@ final class ThermalControlModel {
     fileprivate func loadOnAppear() { load(retryChannel: false) }
 
     private func load(retryChannel: Bool) {
-        perform("正在读取模组设置…") {
+        perform("正在读取模组设置…", clearNotice: retryChannel) {
             var connection: UInt32 = 0
             let driver = TB4117Connect(&connection)
             defer { TB4117Close(connection) }
@@ -211,10 +211,11 @@ final class ThermalControlModel {
         }
     }
 
-    private func perform<Value: Sendable>(_ description: String, work: @escaping @Sendable () async -> Value,
+    private func perform<Value: Sendable>(_ description: String, clearNotice: Bool = true,
+                                          work: @escaping @Sendable () async -> Value,
                                           complete: @escaping (Value) -> Void) {
         guard operation == nil else { return }
-        notice = nil
+        if clearNotice { notice = nil }
         operation = description
         let current = generation
         Task {
