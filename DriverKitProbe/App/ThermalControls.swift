@@ -120,6 +120,15 @@ final class ThermalControlModel {
             lines.insert(String(format: "ThermalV2 · %@ · %@%@ · wIndex 0x%04X · %@ sel4 · 请求 %u 回包 %u 声明 %u · 版本 0x%08X · 首次 0x%08X 最终 0x%08X",
                                 declared, route, attempted, channel.index, stage, channel.requested, channel.received,
                                 channel.length, channel.version, channel.firstStatus, channel.status), at: 0)
+            if channel.flags & UInt32(TB4117ChannelWireDetails) != 0 {
+                var phases: [String] = []
+                if channel.flags & UInt32(TB4117ChannelTriedAfterCommit) != 0 { phases.append("COMMIT 后") }
+                if channel.flags & UInt32(TB4117ChannelTriedWhileStreaming) != 0 { phases.append("出帧后") }
+                let versionRead = channel.versionRequested == 0 ? "GET_CUR 未发送" :
+                    String(format: "GET_CUR %u/%u 字节 · USB 0x%08X", channel.versionReceived, channel.versionRequested, channel.versionStatus)
+                lines.insert(String(format: "握手时机 %@ · VC 打开 0x%08X · GET_LEN USB 0x%08X · %@",
+                                    phases.joined(separator: "、"), channel.interfaceStatus, channel.lengthStatus, versionRead), at: 1)
+            }
         }
         return lines.joined(separator: "\n")
     }

@@ -399,6 +399,7 @@ final class ThermalSession {
     private(set) var snapshotReport = ""
     var synchronizationReport = ""
     var spatialReport = ""
+    var thermalSourceReport = ""
     var lagProgress = FusionLagProgress.waitingForFrames
     var manualFusionLag: Int?
     var cachedFusionLag: Int?
@@ -450,6 +451,7 @@ final class ThermalSession {
         snapshotReport = ""
         synchronizationReport = ""
         spatialReport = ""
+        thermalSourceReport = ""
         lagProgress = .waitingForFrames
         report = ""
         message = "正在连接 USB 视频驱动…"

@@ -334,5 +334,10 @@ TB4117ChannelDiagnostics TB4117CheckThermalChannel(uint32_t connection, uint32_t
         .stage = (uint32_t)values[TB4117ChannelStage], .index = (uint32_t)values[TB4117ChannelIndex],
         .requested = (uint32_t)values[TB4117ChannelRequestSize], .received = (uint32_t)values[TB4117ChannelTransferSize],
         .length = (uint32_t)values[TB4117ChannelAdvertisedSize], .version = (uint32_t)values[TB4117ChannelVersionWord],
-        .firstStatus = (uint32_t)values[TB4117ChannelFirstStatus], .flags = (uint32_t)values[TB4117ChannelFlags]};
+        .firstStatus = (uint32_t)values[TB4117ChannelFirstStatus], .flags = (uint32_t)values[TB4117ChannelFlags],
+        .interfaceStatus = (uint32_t)(values[TB4117ChannelIndex] >> 32),
+        .lengthStatus = (uint32_t)(values[TB4117ChannelTransferSize] >> 32),
+        .versionStatus = (uint32_t)(values[TB4117ChannelVersionWord] >> 32),
+        .versionRequested = (uint16_t)(values[TB4117ChannelRequestSize] >> 32),
+        .versionReceived = (uint16_t)(values[TB4117ChannelRequestSize] >> 48)};
 }

@@ -319,6 +319,7 @@ enum USBPreview {
                 """
                 if !lastDimensions.isEmpty {
                     report += "\nJPEG 尺寸 \(lastDimensions)"
+                    report += " · 同包 JPEG 结束后非零尾部 \(assembler.framesWithPayloadTail) 帧 / 最长 \(assembler.largestPayloadTail) 字节"
                 }
                 lastStats = now
                 lastReportFrames = frames

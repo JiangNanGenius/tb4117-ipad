@@ -103,6 +103,11 @@ typedef struct {
     uint32_t version;
     uint32_t firstStatus;
     uint32_t flags;
+    uint32_t interfaceStatus;
+    uint32_t lengthStatus;
+    uint32_t versionStatus;
+    uint32_t versionRequested;
+    uint32_t versionReceived;
 } TB4117ChannelDiagnostics;
 
 TB4117StreamInfo TB4117Connect(uint32_t* connection);

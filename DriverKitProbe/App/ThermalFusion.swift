@@ -44,7 +44,9 @@ struct ThermalCamera: View {
     @AppStorage("tb4117.automaticThermalLag") private var automaticLag: Int?
     @AppStorage("tb4117.manualThermalLag") private var manualLag: Int?
     @AppStorage("tb4117.fusionColorStrength") private var colorStrength = 0.65
-    @AppStorage("tb4117.fusionColorStyle") private var colorStyle = FusionColorStyle.amber
+    @AppStorage("tb4117.fusionColorStyle") private var colorStyle = FusionColorStyle.iron
+    @AppStorage("tb4117.thermalInputPalette") private var thermalInput = ThermalInputPalette.automatic
+    @AppStorage("tb4117.showOriginalThermal") private var showOriginalThermal = false
     @AppStorage("tb4117.microphoneEnabled") private var wantsMicrophone = false
     @AppStorage("tb4117.showCenterTemperature") private var showCenterTemperature = false
     @AppStorage("tb4117.showMaximumTemperature") private var markHotspot = false
@@ -83,7 +85,7 @@ struct ThermalCamera: View {
     @State private var readingsTime: ContinuousClock.Instant?
     @State private var lagAttempt = 0
     @State private var appliedColorStrength: Float = 0.65
-    @State private var appliedColorStyle = FusionColorStyle.amber
+    @State private var appliedColorStyle = FusionColorStyle.iron
     @State private var appliedLook = Look(brightness: 0, contrast: 1, zoom: 1)
     @State private var temperatureRequest: UUID?
     @State private var temperatureMap: FusionTemperatureMap?
@@ -112,6 +114,8 @@ struct ThermalCamera: View {
         let colorStrength: Float
         let colorStyle: FusionColorStyle
         let grayPolarity: Float
+        let thermalInput: ThermalInputPalette
+        let showOriginalThermal: Bool
         let hotspot: ThermalHotspot?
         let look: Look
         let annotations: [String]
@@ -129,6 +133,9 @@ struct ThermalCamera: View {
         let colorStrength: Float
         let colorStyle: FusionColorStyle
         let grayPolarity: Float
+        let thermalInput: ThermalInputPalette
+        let showOriginalThermal: Bool
+        let measurement: ThermalSnapshot?
         let look: Look
         let annotations: [String]
         let live: Bool
@@ -136,20 +143,29 @@ struct ThermalCamera: View {
         func render() -> CameraFrame? {
             switch mode {
             case .fused:
-                guard let geometry, let rear, let thermal,
-                      let image = FusionRenderer.render(rear: rear, thermal: thermal, calibration: geometry.fit,
-                                                        crop: geometry.crop, strength: colorStrength, hotspot: hotspot,
-                                                        style: colorStyle, grayPolarity: grayPolarity,
-                                                        suppressGhosts: true) else { return nil }
+                guard let geometry, let rear, let thermal else { return nil }
+                let signal = FusionRenderer.liveSignal(thermal, input: thermalInput, grayPolarity: grayPolarity)
+                guard let image = FusionRenderer.fuse(rear: rear, thermal: thermal, signal: signal, calibration: geometry.fit,
+                                                       crop: geometry.crop, strength: colorStrength, hotspot: hotspot,
+                                                       style: colorStyle, guided: true) else { return nil }
                 return CameraFrame(image: tune(image, zoom: 1), mode: mode, time: rear.captureTime, arrival: thermal.arrival,
-                                   annotations: annotations)
+                                   annotations: annotations, thermalSource: signal?.source ?? .unrecognized)
             case .thermal:
-                guard let thermal, let image = FusionRenderer.thermalImage(thermal, orientation: orientation,
+                guard let thermal else { return nil }
+                let signal: ThermalSignal?
+                if showOriginalThermal { signal = nil }
+                else if let measurement, measurement.width == thermal.size.width, measurement.height == thermal.size.height {
+                    signal = ThermalSignal.temperatures(measurement.temperatures, minimum: measurement.minimum, maximum: measurement.maximum)
+                } else { signal = FusionRenderer.liveSignal(thermal, input: thermalInput, grayPolarity: grayPolarity) }
+                let recolored = signal.flatMap { FusionRenderer.colorized($0, size: thermal.size, style: colorStyle) }
+                guard let image = FusionRenderer.thermalImage(thermal, orientation: orientation,
                                                                            uprightOSD: uprightOSD, hotspot: hotspot,
-                                                                           showModuleAnnotations: showModuleAnnotations)
+                                                                           showModuleAnnotations: showModuleAnnotations,
+                                                                           recolored: recolored)
                 else { return nil }
                 return CameraFrame(image: tune(image, zoom: look.zoom), mode: mode, time: thermal.captureTime, arrival: thermal.arrival,
-                                   live: live, annotations: annotations)
+                                   live: live, annotations: annotations,
+                                   thermalSource: showOriginalThermal ? nil : signal?.source ?? .unrecognized)
             case .rear:
                 guard let rear else { return nil }
                 return CameraFrame(image: tune(rear.image, zoom: look.zoom), mode: mode, time: rear.captureTime, arrival: rear.arrival)
@@ -168,6 +184,7 @@ struct ThermalCamera: View {
         let orientation: ThermalOrientation
         let focus: CGPoint?
         let grayPolarity: Float
+        let thermalInput: ThermalInputPalette
         let calibratedRange: FusionDistanceProfile?
     }
 
@@ -226,7 +243,7 @@ struct ThermalCamera: View {
         guard wantsFusion, temperatureRequest == nil, automaticAlignment,
               !deviceControls.geometryUnconfirmed else { return nil }
         return AlignmentRequest(preview: session.previewRequest, seeds: preferredFits, orientation: orientation,
-                                focus: alignmentTarget, grayPolarity: deviceControls.grayPolarity,
+                                focus: alignmentTarget, grayPolarity: deviceControls.grayPolarity, thermalInput: thermalInput,
                                 calibratedRange: applicableProfile)
     }
 
@@ -236,6 +253,7 @@ struct ThermalCamera: View {
                 ScrollView {
                     ThermalAlignment(session: session, width: width, height: height, orientation: orientation,
                                      uprightOSD: uprightOSD, hardwareFlip: currentFlip, running: running,
+                                     thermalInput: thermalInput, grayPolarity: deviceControls.grayPolarity,
                                      pair: presentedPair, processed: output, latestRear: rearFrames.last,
                                      rearProblem: rearProblem, needsPermission: rearNeedsPermission,
                                      onStartThermal: onStartThermal, onSettings: onSettings,
@@ -574,6 +592,14 @@ struct ThermalCamera: View {
                 Text(notice).font(.footnote).foregroundStyle(ThermalTheme.muted)
                     .lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityIdentifier("camera.capture-notice")
+            } else if currentOutput(now, maxAge: Self.viewfinderHold)?.thermalSource == .unrecognized {
+                HStack {
+                    Text("请在相机设置中选择与模组一致的热像输入。")
+                        .font(.footnote).foregroundStyle(ThermalTheme.muted)
+                    Spacer(minLength: 8)
+                    Button("热像输入") { settingsPage = .display; showControls = true }
+                        .font(.footnote)
+                }
             } else if wantsFusion && currentOutput(now) == nil {
                 HStack {
                     let message = deviceControls.geometryUnconfirmed ? "重新读取模组翻转状态后恢复融合。" :
@@ -728,12 +754,23 @@ struct ThermalCamera: View {
 
     private var displaySettings: some View {
         VStack(alignment: .leading, spacing: 14) {
-            if mode == .fused {
-                Picker("融合配色", selection: $colorStyle) {
+            if mode != .rear && (mode == .fused || !showOriginalThermal) {
+                Picker("伪彩模式", selection: $colorStyle) {
                     ForEach(FusionColorStyle.allCases, id: \.self) { Text($0.title).tag($0) }
                 }
                 .disabled(temperatureMap != nil || temperatureRequest != nil)
-                settingSlider("热色强度", value: $colorStrength, range: 0...1, neutral: 0.65)
+                .accessibilityIdentifier("camera.palette")
+                if mode == .fused {
+                    settingSlider(appliedColorStyle == .highlight ? "高亮强度" : "融合强度", value: $colorStrength,
+                                  range: 0...1, neutral: 0.65)
+                }
+                Picker("热像输入", selection: $thermalInput) {
+                    ForEach(ThermalInputPalette.allCases, id: \.self) { Text($0.title).tag($0) }
+                }
+                .disabled(temperatureMap != nil || temperatureRequest != nil)
+                if let source = output?.thermalSource {
+                    Text(source.rawValue).font(.footnote).foregroundStyle(ThermalTheme.muted)
+                }
             }
             settingSlider("本地亮度", value: $previewBrightness, range: -0.35...0.35, neutral: 0)
             settingSlider("本地对比度", value: $previewContrast, range: 0.60...1.55, neutral: 1)
@@ -757,6 +794,7 @@ struct ThermalCamera: View {
                 }
                 .disabled(media.locked || mode == .fused)
                 if mode == .thermal {
+                    Toggle("查看模组原始画面", isOn: $showOriginalThermal)
                     Toggle("显示模组叠字与准星", isOn: $showModuleAnnotations)
                     Toggle("模组温度叠字横排", isOn: $uprightOSD).disabled(!showModuleAnnotations)
                 }
@@ -1000,8 +1038,9 @@ struct ThermalCamera: View {
                      else if base == mount { "13 英寸预置 · \(mountDistance.shortLabel)" }
                      else if base == savedFit { "已保存校准" }
                      else { "自动估计" }
+        let description = registrationUncertain ? "\(source) · 共同轮廓不足" : source
         return FusionViewGeometry(base: adjusted, fit: adjusted, coverage: crop,
-                                  crop: FusionCrop.zoomed(crop, by: appliedLook.zoom), source: source)
+                                  crop: FusionCrop.zoomed(crop, by: appliedLook.zoom), source: description)
     }
 
     private func livePair(at now: ContinuousClock.Instant) -> FusionViewPair? {
@@ -1035,19 +1074,22 @@ struct ThermalCamera: View {
             rear = nil
             geometry = nil
         }
-        let strength = mode == .fused ? appliedColorStrength * (registrationUncertain ? 0.86 : 1) : 0
-        let style = mode == .fused ? appliedColorStyle : .module
-        let polarity = mode == .fused ? deviceControls.grayPolarity : 0
+        let strength = mode == .fused ? appliedColorStrength : 0
+        let style = mode == .thermal && appliedColorStyle == .highlight ? .amber : appliedColorStyle
+        let polarity = deviceControls.grayPolarity
         let point = markHotspot && mode != .rear ? recentReadings(now)?.maximum : nil
         let annotations = temperatureAnnotations(now)
         let work = Work(rear: rear, thermal: mode == .thermal ? source : pair?.thermal, geometry: geometry, mode: mode,
                         orientation: orientation, uprightOSD: uprightOSD, showModuleAnnotations: showModuleAnnotations,
                         hotspot: point, colorStrength: strength,
-                        colorStyle: style, grayPolarity: polarity, look: appliedLook, annotations: annotations,
+                        colorStyle: style, grayPolarity: polarity, thermalInput: thermalInput,
+                        showOriginalThermal: showOriginalThermal, measurement: mode == .thermal && thermal == nil ? session.capture?.data : nil,
+                        look: appliedLook, annotations: annotations,
                         live: mode != .thermal || thermal != nil)
         return (work, RenderKey(arrival: source.arrival, geometry: geometry, orientation: orientation,
                                 uprightOSD: uprightOSD, showModuleAnnotations: showModuleAnnotations,
-                                colorStrength: strength, colorStyle: style, grayPolarity: polarity,
+                                colorStrength: strength, colorStyle: style, grayPolarity: polarity, thermalInput: thermalInput,
+                                showOriginalThermal: showOriginalThermal,
                                 hotspot: point, look: appliedLook, annotations: annotations))
     }
 
@@ -1086,6 +1128,9 @@ struct ThermalCamera: View {
                     presentedPair = pair
                     lastGeometry = item.geometry ?? lastGeometry
                     if let result {
+                        if let source = result.thermalSource, session.thermalSourceReport != source.rawValue {
+                            session.thermalSourceReport = source.rawValue
+                        }
                         media.offer(result, originals: media.recordingOriginals ? originalFrames(for: result) : nil)
                         if let pair {
                             residuals.append(pair.residualMilliseconds)
@@ -1151,7 +1196,8 @@ struct ThermalCamera: View {
                 let fit = await Task.detached(priority: .utility) {
                     FusionAutoRegistration.estimate(rear: rear, thermal: thermal, seed: seed,
                                                     displayAngle: request.orientation, focus: request.focus,
-                                                    grayPolarity: request.grayPolarity, calibratedRange: request.calibratedRange)
+                                                    grayPolarity: request.grayPolarity, input: request.thermalInput,
+                                                    calibratedRange: request.calibratedRange)
                 }.value?.fit
                 guard !Task.isCancelled, alignmentRequest == request else { return }
                 if let fit {
@@ -1171,7 +1217,10 @@ struct ThermalCamera: View {
                     pending = fit
                 } else {
                     pending = nil
-                    if lastAccepted.duration(to: now) >= .seconds(3), automaticFit != nil { registrationUncertain = true }
+                    let missing = lastAccepted.duration(to: now)
+                    if missing >= .seconds(3) { registrationUncertain = true }
+                    if missing >= .seconds(5), request.focus == nil, let seed, let current = automaticFit,
+                       hypot(seed.x - current.x, seed.y - current.y) > 0.025 { automaticFit = nil }
                 }
             }
             try? await Task.sleep(for: .milliseconds(520))

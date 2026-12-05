@@ -9,6 +9,8 @@ struct ThermalAlignment: View {
     let uprightOSD: Bool
     let hardwareFlip: Int?
     let running: Bool
+    let thermalInput: ThermalInputPalette
+    let grayPolarity: Float
     let pair: FusionViewPair?
     let processed: CameraFrame?
     let latestRear: FusionFrame?
@@ -24,7 +26,7 @@ struct ThermalAlignment: View {
     @AppStorage("tb4117.mountAlignmentDistance") private var mountDistance = FusionMountDistance.room
     @AppStorage("tb4117.fusionDistanceProfile") private var profileCode = ""
     @AppStorage("tb4117.fusionColorStrength") private var strength = 0.65
-    @AppStorage("tb4117.fusionColorStyle") private var style = FusionColorStyle.amber
+    @AppStorage("tb4117.fusionColorStyle") private var style = FusionColorStyle.iron
     @AppStorage("tb4117.manualThermalLag") private var manualLag: Int?
     @State private var frozen: FrozenPair?
     @State private var takingSnapshot = false
@@ -58,6 +60,7 @@ struct ThermalAlignment: View {
         let geometry: FusionViewGeometry?
         let image: CGImage?
         let residual: Double?
+        var measurement: ThermalSnapshot?
     }
 
     private var delay: Int { session.appliedFusionLag }
@@ -303,7 +306,7 @@ struct ThermalAlignment: View {
         }
         clearDraft()
         let thermal = FusionFrame(image: capture.image, arrival: .now, osd: capture.osd)
-        frozen = FrozenPair(rear: latestRear, thermal: thermal, geometry: nil, image: nil, residual: nil)
+        frozen = FrozenPair(rear: latestRear, thermal: thermal, geometry: nil, image: nil, residual: nil, measurement: capture.data)
         mirror = false
     }
 
@@ -352,10 +355,15 @@ struct ThermalAlignment: View {
             draftImage = nil
             return
         }
-        let color = style, amount = Float(strength)
+        let color = style, amount = Float(strength), input = thermalInput, polarity = grayPolarity
         let image = await Task.detached(priority: .userInitiated) {
-            FusionRenderer.render(rear: frozen.rear, thermal: frozen.thermal, calibration: draft,
-                                  crop: crop, strength: amount, style: color)
+            if let data = frozen.measurement {
+                return FusionRenderer.temperatureMap(rear: frozen.rear, data: data, fit: draft, crop: crop,
+                                                      strength: amount, style: color)?.frame.image
+            }
+            return FusionRenderer.render(rear: frozen.rear, thermal: frozen.thermal, calibration: draft,
+                                         crop: crop, strength: amount, style: color, grayPolarity: polarity,
+                                         input: input, suppressGhosts: true)
         }.value
         guard !Task.isCancelled, self.draft == draft else { return }
         draftImage = image

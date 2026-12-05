@@ -17,6 +17,7 @@ struct CameraFrame: Sendable {
     let arrival: ContinuousClock.Instant
     var live = true
     var annotations: [String] = []
+    var thermalSource: ThermalSignal.Source?
 
     var size: FusionImageSize { FusionImageSize(width: image.width, height: image.height) }
 }

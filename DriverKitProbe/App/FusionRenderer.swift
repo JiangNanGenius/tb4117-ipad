@@ -142,22 +142,36 @@ extension FusionCalibration {
 }
 
 enum FusionColorStyle: Int, CaseIterable, Sendable {
-    case module, amber, coolWarm
+    case iron, amber, coolWarm, whiteHot, blackHot, highlight
 
     var title: String {
         switch self {
-        case .module: "模组原色"
-        case .amber: "暖色"
-        case .coolWarm: "冷暖"
+        case .iron: "铁红"
+        case .amber: "暖金"
+        case .coolWarm: "蓝橙"
+        case .whiteHot: "白热"
+        case .blackHot: "黑热"
+        case .highlight: "局部高亮"
         }
     }
 
     var temperatureStops: [SIMD3<Float>] {
         switch self {
-        case .amber:
-            [SIMD3(0.28, 0.27, 0.26), SIMD3(0.58, 0.39, 0.31), SIMD3(0.92, 0.47, 0.19), SIMD3(1, 0.78, 0.33)]
-        case .module, .coolWarm:
-            [SIMD3(0.20, 0.43, 0.61), SIMD3(0.39, 0.61, 0.64), SIMD3(0.94, 0.63, 0.32), SIMD3(0.98, 0.37, 0.20)]
+        case .iron:
+            [SIMD3(0.06, 0.05, 0.13), SIMD3(0.25, 0.12, 0.36), SIMD3(0.66, 0.22, 0.35),
+             SIMD3(0.92, 0.46, 0.19), SIMD3(1, 0.94, 0.69)]
+        case .amber, .highlight:
+            [SIMD3(0.11, 0.08, 0.07), SIMD3(0.34, 0.19, 0.12), SIMD3(0.67, 0.37, 0.16),
+             SIMD3(0.91, 0.63, 0.25), SIMD3(1, 0.94, 0.69)]
+        case .coolWarm:
+            [SIMD3(0.07, 0.13, 0.28), SIMD3(0.19, 0.38, 0.57), SIMD3(0.57, 0.65, 0.67),
+             SIMD3(0.92, 0.55, 0.31), SIMD3(1, 0.92, 0.66)]
+        case .whiteHot:
+            [SIMD3(repeating: 0.08), SIMD3(repeating: 0.29), SIMD3(repeating: 0.50),
+             SIMD3(repeating: 0.71), SIMD3(repeating: 0.92)]
+        case .blackHot:
+            [SIMD3(repeating: 0.92), SIMD3(repeating: 0.71), SIMD3(repeating: 0.50),
+             SIMD3(repeating: 0.29), SIMD3(repeating: 0.08)]
         }
     }
 
@@ -237,51 +251,49 @@ enum FusionRenderer {
     private static let gpu = MetalFusion()
     private static let context = CIContext(options: [.cacheIntermediates: false, .workingColorSpace: FusionBitmap.colorSpace,
                                                      .outputColorSpace: FusionBitmap.colorSpace])
-    private static let ghostFilter = CIColorKernel(source: """
-        kernel vec4 edgeGate(__sample a, __sample ax, __sample ay, __sample b, __sample bx, __sample by) {
-            vec3 weights = vec3(0.2126, 0.7152, 0.0722);
-            vec2 u = vec2(dot(ax.rgb - a.rgb, weights), dot(ay.rgb - a.rgb, weights));
-            vec2 v = vec2(dot(bx.rgb - b.rgb, weights), dot(by.rgb - b.rgb, weights));
-            float support = smoothstep(0.045, 0.14, min(length(u), length(v)));
-            float parallel = abs(dot(u, v)) / max(0.00001, length(u) * length(v));
-            return b * (1.0 - 0.48 * support * (1.0 - smoothstep(0.35, 0.8, parallel)));
-        }
-        """)
     private static let colorFilter = CIColorKernel(source: """
-        kernel vec4 thermalColor(__sample visible, __sample heat, float strength, float style, float polarity) {
+        kernel vec4 thermalColor(__sample camera, __sample left, __sample right, __sample top, __sample bottom,
+                                 __sample fieldValue, float strength, float local, vec3 c0, vec3 c1, vec3 c2, vec3 c3, vec3 c4) {
             vec3 weights = vec3(0.2126, 0.7152, 0.0722);
-            float light = dot(visible.rgb, weights);
-            vec3 temperature = unpremultiply(heat).rgb;
-            float opacity = strength * heat.a;
-            if (style > 0.5) {
-                float luma = dot(temperature, weights);
-                float level = polarity > 0.5 ? luma : (polarity < -0.5 ? 1.0 - luma : clamp(luma + 0.30 * (temperature.r - temperature.b), 0.0, 1.0));
-                if (style < 1.5) {
-                    opacity *= smoothstep(0.32, 0.78, level);
-                    temperature = mix(vec3(0.91, 0.40, 0.13), vec3(1.0, 0.71, 0.25), smoothstep(0.52, 1.0, level));
-                } else {
-                    opacity *= 0.68;
-                    temperature = mix(vec3(0.25, 0.52, 0.68), vec3(0.99, 0.48, 0.17), smoothstep(0.15, 0.89, level));
-                }
+            vec3 signal = unpremultiply(fieldValue).rgb;
+            float band = clamp(signal.r, 0.0, 1.0) * 4.0;
+            vec3 color = band < 1.0 ? mix(c0, c1, band) : (band < 2.0 ? mix(c1, c2, band - 1.0) :
+                         (band < 3.0 ? mix(c2, c3, band - 2.0) : mix(c3, c4, band - 3.0)));
+            float detail = clamp(dot(camera.rgb - (left.rgb + right.rgb + top.rgb + bottom.rgb) * 0.25, weights), -0.18, 0.18);
+            float amount = fieldValue.a * smoothstep(0.0, 0.24, strength);
+            if (local > 0.5) {
+                color += vec3(dot(camera.rgb - color, weights));
+                amount = fieldValue.a * strength * smoothstep(0.12, 0.88, signal.g);
+            } else {
+                color += vec3(detail * (0.62 + strength * 0.85));
             }
-            vec3 color = mix(visible.rgb - vec3(light), temperature - vec3(dot(temperature, weights)), opacity);
-            float upper = max(0.00001, max(color.r, max(color.g, color.b)));
-            float lower = max(0.00001, -min(color.r, min(color.g, color.b)));
-            float limit = min(1.0, min(light / lower, (1.0 - light) / upper));
-            return vec4(vec3(light) + color * limit, 1.0);
+            return vec4(mix(camera.rgb, clamp(color, 0.0, 1.0), amount), 1.0);
         }
         """)
+
+    static func liveSignal(_ thermal: FusionFrame, input: ThermalInputPalette, grayPolarity: Float) -> ThermalSignal? {
+        let image = thermal.osd?.cleanImage ?? thermal.image
+        guard let rgba = FusionBitmap.rgba(image) else { return nil }
+        return ThermalSignal.decode(rgba, width: image.width, height: image.height, input: input, grayPolarity: grayPolarity)
+    }
 
     static func render(rear: FusionFrame, thermal: FusionFrame, calibration: FusionCalibration,
                        crop: CGRect, strength: Float, hotspot: ThermalHotspot? = nil,
-                       style: FusionColorStyle = .module, grayPolarity: Float = 0, suppressGhosts: Bool = false) -> CGImage? {
+                       style: FusionColorStyle = .iron, grayPolarity: Float = 0, input: ThermalInputPalette = .automatic,
+                       suppressGhosts: Bool = false) -> CGImage? {
+        let signal = liveSignal(thermal, input: input, grayPolarity: grayPolarity)
+        return fuse(rear: rear, thermal: thermal, signal: signal, calibration: calibration, crop: crop,
+                    strength: strength, hotspot: hotspot, style: style, guided: suppressGhosts)
+    }
+
+    static func fuse(rear: FusionFrame, thermal: FusionFrame, signal: ThermalSignal?, calibration: FusionCalibration,
+                     crop: CGRect, strength: Float, hotspot: ThermalHotspot?, style: FusionColorStyle,
+                     guided: Bool) -> CGImage? {
         guard calibration.matches(rear: rear.size, thermal: thermal.size) else { return nil }
         let transform = FusionTransform(calibration)
-        let heat = thermal.osd?.cleanImage ?? thermal.image
+        let heat = signal.flatMap { FusionBitmap.image($0.fieldBytes(), width: thermal.size.width, height: thermal.size.height) }
         guard let image = renderColor(rear.image, heat: heat, transform: transform, crop: crop,
-                                      strength: strength, style: style, grayPolarity: grayPolarity,
-                                      suppressGhosts: suppressGhosts) else { return nil }
-
+                                      strength: strength, style: style, guided: guided) else { return nil }
         guard let hotspot else { return image }
         let p = transform.project(hotspot.position(in: thermal.size))
         guard crop.contains(p) else { return image }
@@ -305,36 +317,43 @@ enum FusionRenderer {
     static func temperatureMap(rear: FusionFrame, data: ThermalSnapshot, fit: FusionCalibration,
                                crop: CGRect, strength: Float, style: FusionColorStyle = .coolWarm) -> FusionTemperatureMap? {
         guard rear.size == fit.rear, data.width * fit.thermal.height == data.height * fit.thermal.width else { return nil }
-        var pixels = [UInt8](repeating: 0, count: data.temperatures.count * 4)
-        let range = Double(data.maximum) - Double(data.minimum)
+        let signal = ThermalSignal.temperatures(data.temperatures, minimum: data.minimum, maximum: data.maximum)
+        let transform = FusionTransform(fit)
+        guard let layer = FusionBitmap.image(signal.fieldBytes(), width: data.width, height: data.height),
+              let image = renderColor(rear.image, heat: layer, transform: transform, crop: crop,
+                                      strength: strength, style: style, guided: true) else { return nil }
+        let frame = CameraFrame(image: image, mode: .fused, time: rear.captureTime, arrival: rear.arrival, live: false,
+                                thermalSource: .radiometric)
+        return FusionTemperatureMap(frame: frame, data: data, fit: fit, crop: crop, stops: style.temperatureStops)
+    }
+
+    private static func renderColor(_ rear: CGImage, heat: CGImage?, transform: FusionTransform,
+                                    crop: CGRect, strength: Float, style: FusionColorStyle, guided: Bool) -> CGImage? {
+        guard FusionCrop.contains(crop, in: transform) else { return nil }
+        let amount = min(1, max(0, strength))
+        if let heat, amount > 0 {
+            if let rendered = gpu?.render(rear: rear, thermal: heat, transform: transform, crop: crop,
+                                          strength: amount, style: style, guided: guided) { return rendered }
+        }
+        return renderWithCoreImage(rear: rear, thermal: heat, transform: transform, crop: crop,
+                                   strength: amount, style: style)
+    }
+
+    static func colorized(_ signal: ThermalSignal, size: FusionImageSize, style: FusionColorStyle) -> CGImage? {
         let stops = style.temperatureStops
-        for (index, temperature) in data.temperatures.enumerated() where temperature.isFinite {
-            let level = range > 0.1 ? Float((Double(temperature) - Double(data.minimum)) / range) : 0.5
-            let color = FusionColorStyle.color(level: level, stops: stops) * 255
+        let palette = (0...255).map {
+            FusionColorStyle.color(level: signal.displayLevel(UInt8($0)), stops: stops) * 255
+        }
+        var pixels = [UInt8](repeating: 0, count: size.width * size.height * 4)
+        for (index, value) in signal.levels.enumerated() {
+            let color = palette[Int(value)] * (Float(signal.valid[index]) / 255)
             let offset = index * 4
             pixels[offset] = UInt8(color.x.rounded())
             pixels[offset + 1] = UInt8(color.y.rounded())
             pixels[offset + 2] = UInt8(color.z.rounded())
             pixels[offset + 3] = 255
         }
-        let transform = FusionTransform(fit)
-        guard let layer = FusionBitmap.image(pixels, width: data.width, height: data.height),
-              let image = renderColor(rear.image, heat: layer, transform: transform, crop: crop,
-                                      strength: strength, style: .module, grayPolarity: 0)
-        else { return nil }
-        let frame = CameraFrame(image: image, mode: .fused, time: rear.captureTime, arrival: rear.arrival, live: false)
-        return FusionTemperatureMap(frame: frame, data: data, fit: fit, crop: crop, stops: stops)
-    }
-
-    private static func renderColor(_ rear: CGImage, heat: CGImage, transform: FusionTransform,
-                                    crop: CGRect, strength: Float, style: FusionColorStyle, grayPolarity: Float,
-                                    suppressGhosts: Bool = false) -> CGImage? {
-        guard FusionCrop.contains(crop, in: transform) else { return nil }
-        let mix = min(1, max(0, strength))
-        return gpu?.render(rear: rear, thermal: heat, transform: transform, crop: crop,
-                           strength: mix, style: style, grayPolarity: grayPolarity, suppressGhosts: suppressGhosts) ??
-            renderWithCoreImage(rear: rear, thermal: heat, transform: transform, crop: crop,
-                                strength: mix, style: style, grayPolarity: grayPolarity, suppressGhosts: suppressGhosts)
+        return FusionBitmap.image(pixels, width: size.width, height: size.height)
     }
 
     static func adjusted(_ image: CGImage, brightness: Double, contrast: Double, zoom: Double) -> CGImage {
@@ -377,9 +396,10 @@ enum FusionRenderer {
     }
 
     static func thermalImage(_ frame: FusionFrame, orientation: ThermalOrientation, uprightOSD: Bool,
-                             hotspot: ThermalHotspot? = nil, showModuleAnnotations: Bool = true) -> CGImage? {
+                             hotspot: ThermalHotspot? = nil, showModuleAnnotations: Bool = true,
+                             recolored: CGImage? = nil) -> CGImage? {
         guard let image = orientedThermal(frame, orientation: orientation, uprightOSD: uprightOSD,
-                                          showModuleAnnotations: showModuleAnnotations) else { return nil }
+                                          showModuleAnnotations: showModuleAnnotations, recolored: recolored) else { return nil }
         guard let hotspot else { return image }
         let point = hotspot.position(in: frame.size)
         let pixel = orientation.displayPixel(FusionPixel(x: Int(point.x), y: Int(point.y)), in: frame.size)
@@ -387,17 +407,19 @@ enum FusionRenderer {
     }
 
     private static func orientedThermal(_ frame: FusionFrame, orientation: ThermalOrientation, uprightOSD: Bool,
-                                        showModuleAnnotations: Bool) -> CGImage? {
-        let clean = frame.osd?.cleanImage ?? frame.image
-        guard orientation != .original else { return showModuleAnnotations ? frame.image : clean }
+                                        showModuleAnnotations: Bool, recolored: CGImage?) -> CGImage? {
+        let clean = recolored ?? frame.osd?.cleanImage ?? frame.image
+        if orientation == .original && (recolored == nil || !showModuleAnnotations) {
+            return showModuleAnnotations ? frame.image : clean
+        }
         let exif: CGImagePropertyOrientation = switch orientation {
         case .original: .up
         case .clockwise: .right
         case .upsideDown: .down
         case .counterclockwise: .left
         }
-        let label = showModuleAnnotations && uprightOSD ? frame.osd?.label : nil
-        let source = showModuleAnnotations && label == nil ? frame.image : clean
+        let label = showModuleAnnotations && (uprightOSD || recolored != nil) ? frame.osd?.label : nil
+        let source = showModuleAnnotations && label == nil && recolored == nil ? frame.image : clean
         let rotated = CIImage(cgImage: source).oriented(exif)
         guard let image = context.createCGImage(rotated, from: rotated.extent) else { return nil }
         guard let label, let canvas = FusionBitmap.context(width: image.width, height: image.height) else { return image }
@@ -417,9 +439,14 @@ enum FusionRenderer {
         return CGImageDestinationFinalize(target) ? data as Data : nil
     }
 
-    private static func renderWithCoreImage(rear: CGImage, thermal: CGImage, transform: FusionTransform,
-                                            crop: CGRect, strength: Float, style: FusionColorStyle, grayPolarity: Float,
-                                            suppressGhosts: Bool) -> CGImage? {
+    private static func renderWithCoreImage(rear: CGImage, thermal: CGImage?, transform: FusionTransform,
+                                            crop: CGRect, strength: Float, style: FusionColorStyle) -> CGImage? {
+        let bounds = CGRect(x: crop.minX, y: Double(rear.height) - crop.maxY, width: crop.width, height: crop.height)
+        let scale = CGAffineTransform(scaleX: Double(FusionCrop.width) / crop.width, y: Double(FusionCrop.height) / crop.height)
+        let placement = CGAffineTransform(translationX: -bounds.minX, y: -bounds.minY).concatenating(scale)
+        let output = CGRect(x: 0, y: 0, width: FusionCrop.width, height: FusionCrop.height)
+        let visible = CIImage(cgImage: rear).clampedToExtent().transformed(by: placement)
+        guard let thermal, strength > 0 else { return context.createCGImage(visible, from: output) }
         func visiblePosition(_ x: Double, _ y: Double) -> CGPoint {
             let p = transform.project(CGPoint(x: x * Double(transform.thermal.width) / Double(thermal.width),
                                                y: Double(transform.thermal.height) * (1 - y / Double(thermal.height))))
@@ -428,21 +455,17 @@ enum FusionRenderer {
         let start = visiblePosition(0, 0), right = visiblePosition(1, 0), up = visiblePosition(0, 1)
         let registration = CGAffineTransform(a: right.x - start.x, b: right.y - start.y,
                                              c: up.x - start.x, d: up.y - start.y, tx: start.x, ty: start.y)
-        let bounds = CGRect(x: crop.minX, y: Double(rear.height) - crop.maxY, width: crop.width, height: crop.height)
-        let scale = CGAffineTransform(scaleX: Double(FusionCrop.width) / crop.width, y: Double(FusionCrop.height) / crop.height)
-        let placement = CGAffineTransform(translationX: -bounds.minX, y: -bounds.minY).concatenating(scale)
-        let output = CGRect(x: 0, y: 0, width: FusionCrop.width, height: FusionCrop.height)
-        let visible = CIImage(cgImage: rear).transformed(by: placement)
-        let originalHeat = CIImage(cgImage: thermal).transformed(by: registration).transformed(by: placement)
-        var heat = originalHeat
-        if suppressGhosts {
-            let x = CGAffineTransform(translationX: -3, y: 0), y = CGAffineTransform(translationX: 0, y: 3)
-            heat = ghostFilter?.apply(extent: output, arguments: [visible, visible.transformed(by: x), visible.transformed(by: y),
-                originalHeat, originalHeat.transformed(by: x), originalHeat.transformed(by: y)]) ?? originalHeat
+        let data = CIImage(cgImage: thermal, options: [.colorSpace: NSNull()])
+            .clampedToExtent().transformed(by: registration).transformed(by: placement)
+        let distance = 3.0 * scale.a
+        let nearby = [CGPoint(x: -distance, y: 0), CGPoint(x: distance, y: 0),
+                      CGPoint(x: 0, y: -distance), CGPoint(x: 0, y: distance)].map {
+            visible.transformed(by: CGAffineTransform(translationX: $0.x, y: $0.y))
         }
-        guard let fused = colorFilter?.apply(extent: output, arguments: [visible, heat, NSNumber(value: strength),
-                                                                        NSNumber(value: style.rawValue), NSNumber(value: grayPolarity)])
-        else { return nil }
+        var arguments: [Any] = [visible] + nearby.map { $0 as Any }
+        arguments += [data, NSNumber(value: strength), NSNumber(value: style == .highlight ? 1 : 0)]
+        arguments += style.temperatureStops.map { CIVector(x: CGFloat($0.x), y: CGFloat($0.y), z: CGFloat($0.z)) }
+        guard let fused = colorFilter?.apply(extent: output, arguments: arguments) else { return nil }
         return context.createCGImage(fused, from: output)
     }
 }
@@ -464,19 +487,26 @@ private final class MetalFusion: @unchecked Sendable {
     }
 
     func render(rear: CGImage, thermal: CGImage, transform: FusionTransform, crop: CGRect,
-                strength: Float, style: FusionColorStyle, grayPolarity: Float, suppressGhosts: Bool) -> CGImage? {
+                strength: Float, style: FusionColorStyle, guided: Bool) -> CGImage? {
         let width = FusionCrop.width, height = FusionCrop.height
         let stepX = crop.width / Double(width), stepY = crop.height / Double(height)
         let start = transform.unproject(crop.origin)
         let right = transform.unproject(CGPoint(x: crop.minX + stepX, y: crop.minY))
         let below = transform.unproject(CGPoint(x: crop.minX, y: crop.minY + stepY))
+        let scaleX = Double(thermal.width) / Double(transform.thermal.width)
+        let scaleY = Double(thermal.height) / Double(transform.thermal.height)
+        let a = (right.x - start.x) * scaleX, b = (below.x - start.x) * scaleX
+        let c = (right.y - start.y) * scaleY, d = (below.y - start.y) * scaleY
+        let determinant = a * d - b * c
+        guard abs(determinant) > 1e-8 else { return nil }
         let geometry: [SIMD4<Float>] = [
             SIMD4(Float(crop.minX), Float(crop.minY), Float(stepX), Float(stepY)),
-            SIMD4(Float(start.x), Float(start.y), Float(right.x - start.x), Float(right.y - start.y)),
-            SIMD4(Float(below.x - start.x), Float(below.y - start.y), strength, suppressGhosts ? 1 : 0),
-            SIMD4(Float(thermal.width) / Float(transform.thermal.width), Float(thermal.height) / Float(transform.thermal.height),
-                  Float(style.rawValue), grayPolarity)
-        ]
+            SIMD4(Float(start.x * scaleX), Float(start.y * scaleY), Float(a), Float(c)),
+            SIMD4(Float(b), Float(d), strength, style == .highlight ? 1 : 0),
+            SIMD4(Float(stepX * d / determinant), Float(-stepX * b / determinant),
+                  Float(-stepY * c / determinant), Float(stepY * a / determinant)),
+            SIMD4(guided ? 1 : 0, 0, 0, 0)
+        ] + style.temperatureStops.map { SIMD4($0.x, $0.y, $0.z, 0) }
         let destination = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: width,
                                                                    height: height, mipmapped: false)
         destination.storageMode = .shared
