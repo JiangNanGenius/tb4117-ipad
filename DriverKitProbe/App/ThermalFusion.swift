@@ -755,8 +755,11 @@ struct ThermalCamera: View {
     private var displaySettings: some View {
         VStack(alignment: .leading, spacing: 14) {
             if mode != .rear && (mode == .fused || !showOriginalThermal) {
-                Picker("伪彩模式", selection: $colorStyle) {
-                    ForEach(FusionColorStyle.allCases, id: \.self) { Text($0.title).tag($0) }
+                let palette = Binding(get: { mode == .thermal && colorStyle == .highlight ? .amber : colorStyle },
+                                      set: { colorStyle = $0 })
+                let choices = FusionColorStyle.allCases.filter { mode == .fused || $0 != .highlight }
+                Picker("伪彩模式", selection: palette) {
+                    ForEach(choices, id: \.self) { Text($0.title).tag($0) }
                 }
                 .disabled(temperatureMap != nil || temperatureRequest != nil)
                 .accessibilityIdentifier("camera.palette")
