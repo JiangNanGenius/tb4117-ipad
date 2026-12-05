@@ -84,13 +84,18 @@ struct ThermalSignal: Sendable {
         }
         // A grayscale JPEG alone cannot tell us which end is hot. Require the input setting or device readback.
         if nearlyGray, polarity != 0 {
-            let levels = (0..<count).map { index -> UInt8 in
+            var levels = [UInt8](repeating: 0, count: count)
+            var valid = levels
+            for index in 0..<count {
                 let p = index * 4
-                let value = UInt8((Int(rgba[p]) * 54 + Int(rgba[p + 1]) * 183 + Int(rgba[p + 2]) * 19) / 256)
-                return polarity < 0 ? 255 - value : value
+                let red = Int(rgba[p]) * 54
+                let green = Int(rgba[p + 1]) * 183
+                let blue = Int(rgba[p + 2]) * 19
+                let value = UInt8((red + green + blue) >> 8)
+                levels[index] = polarity < 0 ? 255 - value : value
+                valid[index] = rgba[p + 3]
             }
-            return ThermalSignal(source: polarity < 0 ? .blackHot : .whiteHot, levels: levels,
-                                 valid: stride(from: 3, to: rgba.count, by: 4).map { rgba[$0] })
+            return ThermalSignal(source: polarity < 0 ? .blackHot : .whiteHot, levels: levels, valid: valid)
         }
         guard !nearlyGray, input != .whiteHot, input != .blackHot else { return nil }
         let selected = distances[0] <= distances[1] ? 0 : 1
