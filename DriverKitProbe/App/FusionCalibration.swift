@@ -164,7 +164,7 @@ struct FusionCalibration: Codable, Equatable, Sendable {
         }
     }
 
-    private var isValid: Bool {
+    var isValid: Bool {
         rear.isValid && thermal.isValid && (0.05...8).contains(scale) &&
             (-180...180).contains(rotation) && (-2...2).contains(x) && (-2...2).contains(y)
     }
@@ -250,6 +250,11 @@ struct FusionDistanceProfile: Equatable, Codable, Sendable {
 
     let near: Anchor
     let far: Anchor
+    var rearCameraID: String? = nil
+
+    func matches(rear: FusionImageSize, thermal: FusionImageSize, cameraID: String?) -> Bool {
+        usable && far.fit.matches(rear: rear, thermal: thermal) && (rearCameraID == nil || rearCameraID == cameraID)
+    }
 
     var usable: Bool {
         near.usable && far.usable && near.fit.matches(rear: far.fit.rear, thermal: far.fit.thermal) && near.fit.mirror == far.fit.mirror

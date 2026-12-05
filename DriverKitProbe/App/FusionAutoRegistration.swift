@@ -411,7 +411,7 @@ enum FusionAutoRegistration {
     }
 }
 
-#if canImport(CoreGraphics)
+#if canImport(CoreGraphics) && !TB4117_HOST_TESTS
 import CoreGraphics
 
 extension FusionAutoRegistration {
@@ -425,7 +425,7 @@ extension FusionAutoRegistration {
                     calibratedRange: calibratedRange)
     }
 
-    private static func plane(_ image: CGImage, includeColor: Bool = false) -> FusionRegistrationPlane? {
+    static func plane(_ image: CGImage, includeColor: Bool = false) -> FusionRegistrationPlane? {
         let width = min(120, image.width)
         let height = max(1, width * image.height / image.width)
         guard width >= 24, (24...224).contains(height) else { return nil }

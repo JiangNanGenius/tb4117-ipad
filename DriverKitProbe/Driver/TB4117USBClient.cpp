@@ -124,6 +124,14 @@ kern_return_t TB4117USBClient::ExternalMethod(uint64_t selector,
             .checkScalarOutputCount = TB4117ChannelResultCount,
             .checkStructureOutputSize = 0,
         },
+        {
+            .function = &TB4117USBClient::SendThermalAttempt,
+            .checkCompletionExists = false,
+            .checkScalarInputCount = 1,
+            .checkStructureInputSize = 0,
+            .checkScalarOutputCount = TB4117AttemptResultCount,
+            .checkStructureOutputSize = 0,
+        },
     };
     static_assert(sizeof(methods) / sizeof(methods[0]) == TB4117UserClientMethodCount);
     if (arguments == nullptr || selector >= TB4117UserClientMethodCount) {
@@ -198,6 +206,13 @@ kern_return_t TB4117USBClient::SendThermalChannel(OSObject* target, void*, IOUse
         arguments->scalarInput[0] > 1 || arguments->scalarOutput == nullptr) return kIOReturnBadArgument;
     client->ivars->driver->ProbeThermalChannel(arguments->scalarInput[0] == 1, arguments->scalarOutput);
     return kIOReturnSuccess;
+}
+
+kern_return_t TB4117USBClient::SendThermalAttempt(OSObject* target, void*, IOUserClientMethodArguments* arguments) {
+    auto* client = OSDynamicCast(TB4117USBClient, target);
+    if (client == nullptr || client->ivars->driver == nullptr || arguments->scalarInput == nullptr ||
+        arguments->scalarOutput == nullptr) return kIOReturnBadArgument;
+    return client->ivars->driver->CopyThermalAttempt(arguments->scalarInput[0], arguments->scalarOutput);
 }
 
 kern_return_t TB4117USBClient::SendPayload(OSObject* target, void*,

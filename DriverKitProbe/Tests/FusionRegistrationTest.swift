@@ -1,0 +1,82 @@
+import Foundation
+
+@main
+struct FusionRegistrationTest {
+    static func main() {
+        let far = FusionCalibration.thirteenInchMount, near = FusionCalibration.thirteenInchNearMount
+        let range = FusionRegistrationRange(far: far, near: near, fallbackDepth: 0)!
+        let crop = FusionCrop.fitted(to: range, retaining: nil)!
+        let nearTransform = FusionTransform(near), farTransform = FusionTransform(far)
+        precondition(FusionCrop.contains(crop, in: nearTransform) && FusionCrop.contains(crop, in: farTransform))
+        let divider = crop.midX
+        func texture(_ p: CGPoint, near: Bool, visible: Bool) -> UInt8 {
+            let x = p.x, y = p.y
+            let structure = sin(0.084 * x + 0.36 * sin(y * 0.15)) * 20 + cos(0.073 * y + 0.029 * x) * 33 +
+                sin(0.157 * x + 0.061 * y) * 20 + cos(0.043 * y - 0.126 * x) * 22
+            let brightness = near ? 152.0 : 103.0
+            let extraneous = visible ? 6 * sin(0.073 * x - y * 0.116) : 0
+            return UInt8(clamping: Int(brightness + (visible ? structure : -0.75 * structure) + extraneous))
+        }
+        func plane(width: Int, height: Int, sensor: FusionImageSize, sample: (CGPoint) -> UInt8) -> FusionRegistrationPlane {
+            let luma = (0..<(width * height)).map { i in
+                sample(CGPoint(x: (Double(i % width) + 0.5) * Double(sensor.width) / Double(width),
+                               y: (Double(i / width) + 0.5) * Double(sensor.height) / Double(height)))
+            }
+            return FusionRegistrationPlane(width: width, height: height, luma: luma)
+        }
+        let visible = plane(width: 120, height: 90, sensor: far.rear) { p in texture(p, near: p.x < divider, visible: true) }
+        let thermal = plane(width: 120, height: 160, sensor: far.thermal) { raw in
+            let close = nearTransform.project(raw)
+            return close.x < divider ? texture(close, near: true, visible: false) :
+                texture(farTransform.project(raw), near: false, visible: false)
+        }
+        let matches = FusionLocalRegistration.estimate(rear: visible, thermal: thermal, range: range)
+        var tracker = FusionLocalTracker(range: range)
+        tracker.observe(matches)
+        precondition(tracker.map.confidentRegions == 0, "One frame must not move the alignment")
+        tracker.observe(matches)
+        var nearErrors = [Double](), farErrors = [Double]()
+        for y in stride(from: crop.minY + 24, to: crop.maxY - 24, by: 23) {
+            for x in stride(from: crop.minX + 36, to: crop.maxX - 30, by: 14) where abs(x - divider) >= 43 {
+                let p = CGPoint(x: x, y: y)
+                let transform = x < divider ? nearTransform : farTransform
+                let found = transform.project(tracker.map.sensor(at: p))
+                let error = hypot(found.x - x, found.y - y)
+                if x < divider { nearErrors.append(error) } else { farErrors.append(error) }
+                let tap = CGPoint(x: (x - crop.minX) / crop.width, y: (y - crop.minY) / crop.height)
+                let sensor = tracker.map.sensor(at: p)
+                let measured = FusionCrop.sensorPixel(at: tap, crop: crop, transform: farTransform, size: far.thermal,
+                                                      warp: tracker.map)
+                precondition(measured == FusionPixel(x: Int(sensor.x), y: Int(sensor.y)))
+            }
+        }
+        func p90(_ values: [Double]) -> Double { values.sorted()[(values.count - 1) * 9 / 10] }
+        precondition(nearErrors.count > 10 && farErrors.count > 10)
+        let nearP90 = p90(nearErrors), farP90 = p90(farErrors)
+        print(String(format: "Synthetic 640×480 near P90 %.2f px, far P90 %.2f px (%d regions)",
+                     nearP90, farP90, tracker.map.confidentRegions))
+        precondition(nearP90 <= 10 && farP90 <= 10, "Both planes must align in the same frame")
+
+        let flat = FusionRegistrationPlane(width: 120, height: 90, luma: [UInt8](repeating: 128, count: 10_800))
+        let missing = FusionLocalRegistration.estimate(rear: flat, thermal: thermal, range: range)
+        precondition(missing.allSatisfy { $0 == nil })
+        let center = CGPoint(x: divider - 51, y: crop.midY)
+        let trusted = tracker.map.sensor(at: center)
+        for _ in 0..<6 { tracker.observe(missing) }
+        precondition(tracker.map.confidentRegions == 0 && tracker.map.sensor(at: center) == trusted)
+        // Only independently agreeing measurements across consecutive frames may move a region.
+        let alternate = matches.map { present in present.map { FusionLocalRegistration.Match(depth: 1 - $0.depth, confidence: $0.confidence) } }
+        tracker.observe(alternate)
+        tracker.observe(matches)
+        precondition(tracker.map.sensor(at: center) == trusted)
+        precondition(FusionCrop.fitted(to: range, retaining: crop) == crop)
+
+        let stored = FusionDistanceProfile(near: .init(fit: near, errorPixels: 3), far: .init(fit: far, errorPixels: 2), rearCameraID: "wide")
+        precondition(FusionDistanceProfile.parse(stored.code!) == stored)
+        precondition(stored.matches(rear: far.rear, thermal: far.thermal, cameraID: "wide"))
+        precondition(!stored.matches(rear: far.rear, thermal: far.thermal, cameraID: "different"))
+        let existing = FusionDistanceProfile(near: stored.near, far: stored.far)
+        precondition(FusionDistanceProfile.parse(existing.code!)?.matches(rear: far.rear, thermal: far.thermal, cameraID: "wide") == true)
+        print("Stable crop, low texture, temporal confirmation, sensor coordinates and saved calibration passed")
+    }
+}

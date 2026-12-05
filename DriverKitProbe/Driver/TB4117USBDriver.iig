@@ -20,6 +20,7 @@ public:
     kern_return_t ReadHotspot(uint64_t* output) LOCALONLY;
     kern_return_t ReadTemperatures(uint64_t mask, uint64_t* output) LOCALONLY;
     void ProbeThermalChannel(bool retry, uint64_t* output) LOCALONLY;
+    kern_return_t CopyThermalAttempt(uint64_t index, uint64_t* output) LOCALONLY;
 
 private:
     void RunVideoSetup(unsigned startingIndex) LOCALONLY;

@@ -86,10 +86,12 @@ final class ThermalControlModel {
     private(set) var flipValue: Int?
     private(set) var geometryUnconfirmed = false
     private(set) var channel: TB4117ChannelDiagnostics?
+    private var channelAttempts: [String] = []
     @ObservationIgnored private var generation = UUID()
 
     var grayPolarity: Float {
-        guard let palette = values[.palette], palette.status == 0 else { return 0 }
+        guard let palette = values[.palette], palette.status == 0,
+              palette.writable != UInt32(TB4117WriteOnly), palette.stage != UInt32(TB4117ControlSent) else { return 0 }
         return palette.value == 1 ? 1 : (palette.value == 2 ? -1 : 0)
     }
 
@@ -99,11 +101,15 @@ final class ThermalControlModel {
             var connection: UInt32 = 0
             let driver = TB4117Connect(&connection)
             defer { TB4117Close(connection) }
-            guard driver.hostStatus == 0 else { return (Self.channelError(driver.hostStatus), Self.connectionError(driver.hostStatus)) }
+            guard driver.hostStatus == 0 else {
+                return (Self.channelError(driver.hostStatus), Self.connectionError(driver.hostStatus), [String]())
+            }
             let probe = await Self.probeChannel(connection, retry: false)
-            return (probe, await Self.request(connection, field: .palette))
-        } complete: { probe, palette in
+            let palette = await Self.request(connection, field: .palette)
+            return (probe, palette, Self.controlAttempts(connection))
+        } complete: { probe, palette, attempts in
             self.channel = probe
+            self.channelAttempts = attempts
             self.store(.palette, palette)
         }
     }
@@ -117,11 +123,13 @@ final class ThermalControlModel {
             let route = channel.flags & UInt32(TB4117ChannelInterfaceTransport) != 0 ? "控制接口" : "设备端点"
             let attempted = channel.flags & UInt32(TB4117ChannelTriedInterface) != 0 ? " · 已尝试控制接口" : ""
             let stage = channel.stage == UInt32(TB4117SnapshotCheckVersion) ? "GET_CUR" : "GET_LEN"
-            lines.insert(String(format: "ThermalV2 · %@ · %@%@ · wIndex 0x%04X · %@ sel4 · 请求 %u 回包 %u 声明 %u · 版本 0x%08X · 首次 0x%08X 最终 0x%08X",
-                                declared, route, attempted, channel.index, stage, channel.requested, channel.received,
+            let strategy = channel.flags & UInt32(TB4117ChannelLegacy) != 0 ? "Uvc10" : (channel.status == 0 ? "Uvc20" : "待识别")
+            lines.insert(String(format: "模组控制 %@ · %@ · %@%@ · wIndex 0x%04X · %@ sel4 · 请求 %u 回包 %u 声明 %u · 版本 0x%08X · 首次 0x%08X 最终 0x%08X",
+                                strategy, declared, route, attempted, channel.index, stage, channel.requested, channel.received,
                                 channel.length, channel.version, channel.firstStatus, channel.status), at: 0)
             if channel.flags & UInt32(TB4117ChannelWireDetails) != 0 {
                 var phases: [String] = []
+                if channel.flags & UInt32(TB4117ChannelTriedBeforeCommit) != 0 { phases.append("COMMIT 前") }
                 if channel.flags & UInt32(TB4117ChannelTriedAfterCommit) != 0 { phases.append("COMMIT 后") }
                 if channel.flags & UInt32(TB4117ChannelTriedWhileStreaming) != 0 { phases.append("出帧后") }
                 let versionRead = channel.versionRequested == 0 ? "GET_CUR 未发送" :
@@ -129,6 +137,8 @@ final class ThermalControlModel {
                 lines.insert(String(format: "握手时机 %@ · VC 打开 0x%08X · GET_LEN USB 0x%08X · %@",
                                     phases.joined(separator: "、"), channel.interfaceStatus, channel.lengthStatus, versionRead), at: 1)
             }
+            if channel.flags & UInt32(TB4117ChannelVerifiedVideoReply) != 0 { lines.insert("视频 PROBE 回包已验证", at: 2) }
+            lines.insert(contentsOf: channelAttempts, at: min(3, lines.count))
         }
         return lines.joined(separator: "\n")
     }
@@ -141,6 +151,7 @@ final class ThermalControlModel {
         flipValue = nil
         geometryUnconfirmed = false
         channel = nil
+        channelAttempts = []
     }
 
     func load() { load(retryChannel: true) }
@@ -163,9 +174,10 @@ final class ThermalControlModel {
                 }
                 readings.append((field, result))
             }
-            return (probe, readings)
-        } complete: { probe, readings in
+            return (probe, readings, driver.hostStatus == 0 ? Self.controlAttempts(connection) : [])
+        } complete: { probe, readings, attempts in
             self.channel = probe
+            self.channelAttempts = attempts
             for (field, result) in readings { self.store(field, result) }
         }
     }
@@ -185,7 +197,7 @@ final class ThermalControlModel {
             self.store(field, result)
             let success = result.status == 0
             let correction = field == .manualCorrection || field == .backgroundCorrection
-            self.notice = Notice(text: success
+            self.notice = Notice(text: success && result.stage == UInt32(TB4117ControlSent) ? "\(field.title)命令已发送" : success
                 ? (correction ? "模组已接受\(field.title)" : "\(field.title)已写入并读回")
                 : Self.describe(field, result), isError: !success)
         }
@@ -234,6 +246,28 @@ final class ThermalControlModel {
         return TB4117CheckThermalChannel(connection, request)
     }
 
+    private nonisolated static func controlAttempts(_ connection: UInt32) -> [String] {
+        var lines: [String] = []
+        for index in 0..<UInt32(TB4117AttemptCapacity) {
+            let wire = TB4117ReadControlAttempt(connection, index)
+            guard wire.status == 0 else { break }
+            let phase = switch Int(wire.phase) {
+            case TB4117AttemptBeforeCommit: "COMMIT 前"
+            case TB4117AttemptAfterCommit: "COMMIT 后"
+            default: "出帧后"
+            }
+            let input = wire.type & 0x80 != 0
+            let size = min(8, Int(input ? min(wire.received, wire.requested) : wire.requested))
+            let data = (0..<size).map { String(format: "%02X", UInt8(truncatingIfNeeded: wire.bytes >> ($0 * 8))) }.joined(separator: " ")
+            let reply = input && wire.received > 0 && wire.updated == 0 ? " · 缓冲未更新" : ""
+            lines.append(String(format: "%@ · %@ · %02X/%02X %@ %u/%u · %@%@ · USB 0x%08X",
+                                phase, wire.viaInterface != 0 ? "VC" : "EP0", wire.type, wire.request,
+                                String(format: "0x%04X", wire.selector), wire.received, wire.requested,
+                                data.isEmpty ? "—" : data, reply, wire.usbStatus))
+        }
+        return lines
+    }
+
     private nonisolated static func request(_ connection: UInt32, field: CameraField,
                                             value: Int32 = 0, transport: UInt32 = 0) async -> TB4117ControlResult {
         let result = TB4117ProbeControl(connection, field.selector, value, transport)
@@ -254,6 +288,7 @@ final class ThermalControlModel {
         case TB4117ControlReadback: "读回参数"
         case TB4117ControlComplete: "已读取"
         case TB4117ControlOldDriver: "请拔插模组以加载新版驱动"
+        case TB4117ControlSent: "命令已发送"
         default: "连接或等待模组"
         }
     }
@@ -261,20 +296,23 @@ final class ThermalControlModel {
     fileprivate static func describe(_ field: CameraField, _ result: TB4117ControlResult) -> String {
         let transport = switch Int(result.transport) {
         case TB4117ControlUVC: "UVC"
-        case TB4117ControlThermalXU: "ThermalV2"
+        case TB4117ControlThermalXU: "Uvc20"
+        case TB4117ControlThermalLegacy: "Uvc10"
         default: "USB"
         }
         let phase = stage(result)
         let code = String(format: "0x%08X", result.status)
         let sample = result.sample == 0 ? "" : String(format: " · 回包 0x%08X", result.sample)
         let error = result.deviceError == UInt32.max ? "" : String(format: " · 模组 0x%02X", result.deviceError)
-        let hasValue = result.status == 0 && field != .manualCorrection && field != .backgroundCorrection
+        let hasValue = result.status == 0 && field != .manualCorrection && field != .backgroundCorrection &&
+            result.writable != UInt32(TB4117WriteOnly)
         let value = hasValue ? " · 值 \(result.value) · \(result.writable == 0 ? "只读" : "可写")" : ""
         return "\(field.title) · \(transport) · \(phase) · \(code)\(value) · 详情 \(result.detail)\(sample)\(error)"
     }
 
     fileprivate func statusLabel(_ field: CameraField) -> String {
         guard let result = values[field] else { return operation == nil ? "等待读取" : "读取中" }
+        if result.status == 0, result.writable == UInt32(TB4117WriteOnly) { return "当前值待核实" }
         if result.status == 0 { return result.writable == 0 ? "模组只读 · \(result.value)" : "" }
         return "\(Self.stage(result)) · \(String(format: "0x%08X", result.status))"
     }
@@ -285,6 +323,7 @@ struct ThermalControls: View {
     let deviceReady: Bool
     let busy: Bool
     let recording: Bool
+    let onOriginalThermal: () -> Void
     let onDiagnostics: () -> Void
     @State private var more = false
 
@@ -303,7 +342,7 @@ struct ThermalControls: View {
                 if !deviceReady {
                     Text("连接 TB‑4117 后读取模组参数。").foregroundStyle(ThermalTheme.muted)
                 } else if let channel = model.channel, channel.status != 0 {
-                    Text("模组控制通道暂不可用。取景页的本地亮度、对比度和配色仍可调节。")
+                    Text("模组控制通道暂不可用。成像风格页仍可调整取景亮度、对比度和配色。")
                         .font(.footnote).foregroundStyle(ThermalTheme.muted)
                 }
                 if let operation = model.operation { ProgressView(operation).font(.footnote) }
@@ -311,6 +350,8 @@ struct ThermalControls: View {
                 exposure(.brightness)
                 exposure(.contrast)
                 palette
+                Button("查看模组原始热像", systemImage: "viewfinder", action: onOriginalThermal)
+                    .buttonStyle(ThermalActionStyle()).disabled(!deviceReady || recording || busy)
                 DisclosureGroup("更多模组设置", isExpanded: $more) {
                     VStack(alignment: .leading, spacing: 12) {
                         flip
@@ -346,11 +387,13 @@ struct ThermalControls: View {
     @ViewBuilder
     private var palette: some View {
         if let read = editable(.palette) {
+            let writeOnly = read.writable == UInt32(TB4117WriteOnly)
+            let choices = writeOnly ? PaletteOption.all.filter { $0.id <= 2 } : PaletteOption.all
             HStack {
                 Text(CameraField.palette.title)
                 Spacer()
                 Menu {
-                    ForEach(PaletteOption.all) { entry in
+                    ForEach(choices) { entry in
                         Button {
                             model.write(.palette, value: Int32(entry.id))
                         } label: {
@@ -358,7 +401,7 @@ struct ThermalControls: View {
                         }
                     }
                 } label: {
-                    Label(PaletteOption.all.first { Int32($0.id) == read.value }?.title ?? "编号 \(read.value)",
+                    Label(writeOnly ? "切换白热／黑热" : (choices.first { Int32($0.id) == read.value }?.title ?? "编号 \(read.value)"),
                           systemImage: "paintpalette")
                 }
                 .buttonStyle(ThermalActionStyle()).disabled(!canEdit)

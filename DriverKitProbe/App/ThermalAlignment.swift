@@ -37,6 +37,7 @@ struct ThermalAlignment: View {
     @State private var draftImage: CGImage?
     @State private var stage: DistanceStage?
     @State private var nearAnchor: FusionDistanceProfile.Anchor?
+    @State private var calibrationCameraID: String?
     @State private var mirror = false
     @State private var showOverlay = false
     @State private var notice: (message: String, failed: Bool)?
@@ -328,6 +329,7 @@ struct ThermalAlignment: View {
     private func cancelProfile() {
         stage = nil
         nearAnchor = nil
+        calibrationCameraID = nil
         resumeLive()
     }
 
@@ -372,17 +374,22 @@ struct ThermalAlignment: View {
     private func saveDraft() {
         guard let draft else { return }
         if let stage {
-            guard let anchor = draftAnchor, anchor.usable else { return }
+            guard let anchor = draftAnchor, anchor.usable, let frozen else { return }
             if stage == .near {
                 nearAnchor = anchor
+                calibrationCameraID = frozen.rear.cameraID
                 resumeLive()
                 self.stage = .far
                 return
             }
-            guard let nearAnchor else { return }
-            let profile = FusionDistanceProfile(near: nearAnchor, far: anchor)
-            guard let code = profile.code else {
-                notice = ("两次校准的方向或分辨率不同，请重新定格两组画面。", true)
+            guard let nearAnchor, calibrationCameraID == frozen.rear.cameraID else {
+                notice = ("两次校准使用了不同的后摄，请重新校准。", true)
+                return
+            }
+            let profile = FusionDistanceProfile(near: nearAnchor, far: anchor, rearCameraID: calibrationCameraID)
+            guard let range = FusionRegistrationRange(far: anchor.fit, near: nearAnchor.fit, fallbackDepth: 0),
+                  FusionCrop.fitted(to: range, retaining: nil) != nil, let code = profile.code else {
+                notice = ("两组画面的方向、比例或共同视野不匹配，请用相同安装位置重新校准。", true)
                 return
             }
             profileCode = code

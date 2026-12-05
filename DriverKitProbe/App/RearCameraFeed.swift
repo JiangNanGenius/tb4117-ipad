@@ -7,6 +7,7 @@ struct FusionFrame: Sendable {
     let arrival: ContinuousClock.Instant
     var osd: ThermalOSD? = nil
     var sourceTime: Double? = nil
+    var cameraID: String? = nil
 
     var size: FusionImageSize { FusionImageSize(width: image.width, height: image.height) }
     var captureTime: Double {
@@ -192,7 +193,7 @@ final class RearCameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         let resized = source.transformed(by: CGAffineTransform(scaleX: shrink, y: shrink))
         guard let image = context.createCGImage(resized, from: resized.extent.integral) else { return }
         lastFrame = arrival
-        continuation?.yield(.frame(FusionFrame(image: image, arrival: arrival, sourceTime: time), capabilities))
+        continuation?.yield(.frame(FusionFrame(image: image, arrival: arrival, sourceTime: time, cameraID: camera?.uniqueID), capabilities))
     }
 
     private enum SetupError: LocalizedError {

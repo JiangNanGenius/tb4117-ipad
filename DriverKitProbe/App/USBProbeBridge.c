@@ -341,3 +341,18 @@ TB4117ChannelDiagnostics TB4117CheckThermalChannel(uint32_t connection, uint32_t
         .versionRequested = (uint16_t)(values[TB4117ChannelRequestSize] >> 32),
         .versionReceived = (uint16_t)(values[TB4117ChannelRequestSize] >> 48)};
 }
+
+TB4117ControlAttempt TB4117ReadControlAttempt(uint32_t connection, uint32_t index) {
+    const uint64_t argument = index;
+    uint32_t count = TB4117AttemptResultCount;
+    uint64_t values[TB4117AttemptResultCount] = {0};
+    const kern_return_t status = IOConnectCallScalarMethod(connection, TB4117ProbeThermalAttempt, &argument, 1, values, &count);
+    if (status != KERN_SUCCESS || count != TB4117AttemptResultCount) {
+        return (TB4117ControlAttempt){.status = (uint32_t)(status != KERN_SUCCESS ? status : kIOReturnUnderrun)};
+    }
+    const uint64_t request = values[TB4117AttemptRequest], wire = values[TB4117AttemptWire];
+    return (TB4117ControlAttempt){.usbStatus = (uint32_t)(wire >> 32), .bytes = values[TB4117AttemptBytes],
+        .selector = (uint16_t)(request >> 32), .requested = (uint16_t)(request >> 48), .received = (uint16_t)wire,
+        .request = (uint8_t)request, .type = (uint8_t)(request >> 8), .phase = (uint8_t)(request >> 16),
+        .viaInterface = (uint8_t)(request >> 24), .updated = (uint8_t)(wire >> 16)};
+}

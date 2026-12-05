@@ -37,6 +37,17 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Verify fusion geometry and USB command layouts
+        run: |
+          set -euo pipefail
+          xcrun swiftc -O -D TB4117_HOST_TESTS \
+            DriverKitProbe/App/Fusion{Calibration,Renderer,AutoRegistration,LocalRegistration}.swift \
+            DriverKitProbe/App/ThermalSignal.swift DriverKitProbe/Tests/FusionRegistrationTest.swift \
+            -o "$RUNNER_TEMP/tb4117-fusion-test"
+          "$RUNNER_TEMP/tb4117-fusion-test"
+          xcrun clang++ -std=c++17 -Wall -Wextra -Werror DriverKitProbe/Tests/ThermalXUTest.cpp \
+            -o "$RUNNER_TEMP/tb4117-xu-test"
+          "$RUNNER_TEMP/tb4117-xu-test"
       - name: Compile the iPad DriverKit probe
         run: |
           set -euo pipefail

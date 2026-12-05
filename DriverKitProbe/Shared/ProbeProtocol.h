@@ -15,9 +15,10 @@ enum {
     TB4117CameraSettingDetailed = 7,
     TB4117ReadTemperatures = 8,
     TB4117ProbeThermalChannel = 9,
+    TB4117ProbeThermalAttempt = 10,
     TB4117UserClientMethodCount,
     TB4117StreamProtocolMinimum = 2,
-    TB4117DriverProtocolVersion = 5,
+    TB4117DriverProtocolVersion = 6,
     TB4117PayloadCapacity = 65536,
     TB4117ThermalCapacity = 512 * 1024,
     TB4117VideoProfileCount = 6
@@ -44,7 +45,25 @@ enum {
     TB4117ChannelTriedAfterCommit = 16,
     TB4117ChannelTriedWhileStreaming = 32,
     TB4117ChannelZeroLength = 64,
-    TB4117ChannelWireDetails = 128
+    TB4117ChannelWireDetails = 128,
+    TB4117ChannelLegacy = 256,
+    TB4117ChannelVerifiedVideoReply = 512,
+    TB4117ChannelTriedBeforeCommit = 1024,
+    TB4117ChannelLegacyInitTried = 2048
+};
+
+enum {
+    TB4117AttemptRequest = 0,
+    TB4117AttemptWire,
+    TB4117AttemptBytes,
+    TB4117AttemptResultCount,
+    TB4117AttemptCapacity = 24
+};
+
+enum {
+    TB4117AttemptBeforeCommit = 1,
+    TB4117AttemptAfterCommit,
+    TB4117AttemptStreaming
 };
 
 enum {
@@ -111,13 +130,20 @@ enum {
     TB4117ControlWrite,
     TB4117ControlReadback,
     TB4117ControlComplete,
-    TB4117ControlOldDriver
+    TB4117ControlOldDriver,
+    TB4117ControlSent
+};
+
+enum {
+    TB4117Writable = 1,
+    TB4117WriteOnly = 2
 };
 
 enum {
     TB4117ControlUnknown = 0,
     TB4117ControlThermalXU,
-    TB4117ControlUVC
+    TB4117ControlUVC,
+    TB4117ControlThermalLegacy
 };
 
 enum {

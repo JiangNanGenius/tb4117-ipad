@@ -29,6 +29,8 @@ private:
                                            IOUserClientMethodArguments* arguments) LOCALONLY;
     static kern_return_t SendThermalChannel(OSObject* target, void* reference,
                                              IOUserClientMethodArguments* arguments) LOCALONLY;
+    static kern_return_t SendThermalAttempt(OSObject* target, void* reference,
+                                             IOUserClientMethodArguments* arguments) LOCALONLY;
 };
 
 #endif
