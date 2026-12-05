@@ -480,7 +480,7 @@ enum FusionRenderer {
         let data: CIImage
         if let warp {
             guard let field = mappedField(thermal, crop: crop, warp: warp) else { return nil }
-            let upscale = CGAffineTransform(scaleX: output.width / Double(field.width), scaleY: output.height / Double(field.height))
+            let upscale = CGAffineTransform(scaleX: output.width / Double(field.width), y: output.height / Double(field.height))
             data = CIImage(cgImage: field, options: [.colorSpace: NSNull()]).clampedToExtent().transformed(by: upscale)
         } else {
             func visiblePosition(_ x: Double, _ y: Double) -> CGPoint {
