@@ -4,6 +4,56 @@
 #include <assert.h>
 #include <stdio.h>
 
+static void verifyLegacyWrites() {
+    using namespace thermalxu;
+    bool initialized = false;
+    unsigned packets = 0;
+    uint8_t latest[27]{};
+    uint16_t length = 0;
+    auto capture = [&](uint16_t selector, const uint8_t* bytes, uint16_t count) -> int32_t {
+        if (packets++ == 0) {
+            const uint8_t setup[] = {0, 5};
+            assert(selector == 0x0300 && count == sizeof(setup) && memcmp(bytes, setup, count) == 0);
+        } else {
+            assert(selector == 0x0200 && count <= sizeof(latest));
+            memcpy(latest, bytes, count);
+            length = count;
+        }
+        return 0;
+    };
+    assert(sendLegacySetting(initialized, TB4117OverlayMax, 1, -1, capture) == -1);
+    assert(sendLegacySetting(initialized, TB4117OverlayCenter, 0, -1, capture) == -1);
+    assert(sendLegacySetting(initialized, TB4117Flip, 2, -1, capture) == -1);
+    assert(sendLegacySetting(initialized, TB4117Palette, 9, -1, capture) == -1);
+    assert(sendLegacySetting(initialized, TB4117Brightness, 101, -1, capture) == -1);
+    assert(packets == 0 && !initialized);
+
+    const uint8_t palettes[] = {1, 2, 1, 22};
+    for (uint8_t palette : palettes) {
+        const uint8_t expected[27] = {3, 0x88, 5, 1, 0, 0, 0, 0, palette};
+        assert(sendLegacySetting(initialized, TB4117Palette, palette, -1, capture) == 0);
+        assert(initialized && length == sizeof(expected) && memcmp(latest, expected, length) == 0);
+    }
+    const uint8_t brightness[] = {3, 0x88, 1, 1, 50};
+    assert(sendLegacySetting(initialized, TB4117Brightness, 50, -1, capture) == 0);
+    assert(length == sizeof(brightness) && memcmp(latest, brightness, length) == 0);
+    const uint8_t contrast[] = {3, 0x88, 2, 1, 64};
+    assert(sendLegacySetting(initialized, TB4117Contrast, 64, -1, capture) == 0);
+    assert(length == sizeof(contrast) && memcmp(latest, contrast, length) == 0);
+    const uint8_t background[] = {3, 1, 3, 1};
+    assert(sendLegacySetting(initialized, TB4117CalibrateBackground, 1, -1, capture) == 0);
+    assert(length == sizeof(background) && memcmp(latest, background, length) == 0);
+    const uint8_t manual[] = {3, 1, 4, 1};
+    assert(sendLegacySetting(initialized, TB4117CalibrateManually, 1, -1, capture) == 0);
+    assert(length == sizeof(manual) && memcmp(latest, manual, length) == 0 && packets == 9);
+
+    initialized = false;
+    assert(sendLegacySetting(initialized, TB4117Palette, 1, -1,
+        [](uint16_t selector, const uint8_t*, uint16_t) { assert(selector == 0x0300); return -2; }) == -2);
+    assert(!initialized);
+    printf("Legacy initialization, white/black/white, exposure and shutter packets passed\n");
+}
+
 int main() {
     using namespace thermalxu;
     uint8_t bytes[4]{};
@@ -14,10 +64,17 @@ int main() {
     memset(bytes, 0, sizeof(bytes));
     assert(received(bytes, sizeof(bytes)));
     assert(version(bytes, sizeof(bytes), received(bytes, sizeof(bytes))) == Version::unrecognized);
+    assert(legacyWriteCandidate(bytes, 4, true, true));
+    assert(!legacyWriteCandidate(bytes, 4, false, true));
+    assert(!legacyWriteCandidate(bytes, 4, true, false));
 
     memcpy(bytes, "1.0", sizeof(bytes));
     assert(version(bytes, 4, true) == Version::unrecognized);
     assert(version(bytes, 3, true) == Version::unrecognized);
+    assert(legacyWriteCandidate(bytes, 4, true, true));
+    assert(!legacyWriteCandidate(bytes, 3, true, true));
+    memcpy(bytes, "3.0", sizeof(bytes));
+    assert(!legacyWriteCandidate(bytes, 4, true, true));
     memcpy(bytes, "2.0", sizeof(bytes));
     assert(version(bytes, 0, true) == Version::incomplete);
     assert(version(bytes, 2, true) == Version::incomplete);
@@ -27,6 +84,7 @@ int main() {
     assert(version(bytes, 4, true) == Version::unrecognized);
 
     assert(knownPalette(1) && knownPalette(2) && knownPalette(22) && !knownPalette(3) && !knownPalette(23));
+    verifyLegacyWrites();
     // Two valid extension units, followed by a truncated control bitmap and a video interface.
     const uint8_t descriptors[] = {
         9, 4, 0, 0, 0, 14, 1, 0, 0,

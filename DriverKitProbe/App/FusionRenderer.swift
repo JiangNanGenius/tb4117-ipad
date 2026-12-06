@@ -424,23 +424,9 @@ enum FusionRenderer {
         return canvas.makeImage() ?? image
     }
 
-    static func thermalImage(_ frame: FusionFrame, orientation: ThermalOrientation, uprightOSD: Bool,
-                             hotspot: ThermalHotspot? = nil, showModuleAnnotations: Bool = true,
-                             recolored: CGImage? = nil) -> CGImage? {
-        guard let image = orientedThermal(frame, orientation: orientation, uprightOSD: uprightOSD,
-                                          showModuleAnnotations: showModuleAnnotations, recolored: recolored) else { return nil }
-        guard let hotspot else { return image }
-        let point = hotspot.position(in: frame.size)
-        let pixel = orientation.displayPixel(FusionPixel(x: Int(point.x), y: Int(point.y)), in: frame.size)
-        return marking(image, at: CGPoint(x: Double(pixel.x) + 0.5, y: Double(pixel.y) + 0.5))
-    }
-
-    private static func orientedThermal(_ frame: FusionFrame, orientation: ThermalOrientation, uprightOSD: Bool,
-                                        showModuleAnnotations: Bool, recolored: CGImage?) -> CGImage? {
-        let clean = recolored ?? frame.osd?.cleanImage ?? frame.image
-        if orientation == .original && (recolored == nil || !showModuleAnnotations) {
-            return showModuleAnnotations ? frame.image : clean
-        }
+    static func thermalImage(_ frame: FusionFrame, orientation: ThermalOrientation, flip: ThermalPreviewFlip,
+                             uprightOSD: Bool, hotspot: ThermalHotspot?, showModuleAnnotations: Bool,
+                             recolored: CGImage?, brightness: Double, contrast: Double, zoom: Double) -> CGImage? {
         let exif: CGImagePropertyOrientation = switch orientation {
         case .original: .up
         case .clockwise: .right
@@ -448,9 +434,24 @@ enum FusionRenderer {
         case .counterclockwise: .left
         }
         let label = showModuleAnnotations && (uprightOSD || recolored != nil) ? frame.osd?.label : nil
+        let clean = recolored ?? frame.osd?.cleanImage ?? frame.image
         let source = showModuleAnnotations && label == nil && recolored == nil ? frame.image : clean
-        let rotated = CIImage(cgImage: source).oriented(exif)
-        guard let image = context.createCGImage(rotated, from: rotated.extent) else { return nil }
+        let reflection: CGImagePropertyOrientation = switch flip {
+        case .none: .up
+        case .horizontal: .upMirrored
+        case .vertical: .downMirrored
+        case .both: .down
+        }
+        let oriented = CIImage(cgImage: source).oriented(exif).oriented(reflection)
+        guard var image = (flip == .none && orientation == .original ? source :
+            context.createCGImage(oriented, from: oriented.extent)) else { return nil }
+        if let hotspot {
+            let point = hotspot.position(in: frame.size)
+            let rotated = orientation.displayPixel(FusionPixel(x: Int(point.x), y: Int(point.y)), in: frame.size)
+            let pixel = flip.displayPixel(rotated, in: orientation.displaySize(frame.size))
+            image = marking(image, at: CGPoint(x: Double(pixel.x) + 0.5, y: Double(pixel.y) + 0.5))
+        }
+        image = adjusted(image, brightness: brightness, contrast: contrast, zoom: zoom)
         guard let label, let canvas = FusionBitmap.context(width: image.width, height: image.height) else { return image }
         canvas.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
         let scale = min(1, Double(image.width - 12) / Double(label.width))

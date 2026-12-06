@@ -56,7 +56,14 @@ struct ThermalMeasurement: View {
                     .disabled(!session.deviceReady || session.capturing)
             }
             if let error = session.captureError {
-                ThermalNotice(message: error, isError: true)
+                if session.capture == nil, session.previewStill != nil {
+                    ThermalNotice(message: "已保留原始热像。模组这次未返回温度矩阵。", isError: false)
+                    DisclosureGroup("USB 测温详情") {
+                        Text(error).font(.footnote.monospaced()).foregroundStyle(ThermalTheme.muted)
+                    }
+                } else {
+                    ThermalNotice(message: error, isError: true)
+                }
             }
             if session.capturing {
                 ProgressView("正在从模组读取温度矩阵…")
@@ -155,6 +162,9 @@ struct ThermalMeasurement: View {
         VStack(alignment: .leading, spacing: 13) {
             ThermalPanelTitle(title: "温度读数", symbol: "thermometer.medium")
             VStack(spacing: 8) {
+                if let center = snapshot.sample(x: snapshot.width / 2, y: snapshot.height / 2) {
+                    TemperatureReading(title: "中心", value: center, tint: ThermalTheme.text)
+                }
                 TemperatureReading(title: "最低", value: snapshot.minimum, tint: ThermalTheme.green)
                 TemperatureReading(title: "平均", value: snapshot.average, tint: ThermalTheme.text)
                 TemperatureReading(title: "最高", value: snapshot.maximum, tint: ThermalTheme.accent)

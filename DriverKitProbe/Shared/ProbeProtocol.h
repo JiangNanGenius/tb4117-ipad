@@ -23,7 +23,7 @@ enum {
     TB4117ControlsProtocolMinimum = 7,
     TB4117LinkRecoveryProtocolMinimum = 8,
     TB4117DescriptorProtocolMinimum = 9,
-    TB4117DriverProtocolVersion = 9,
+    TB4117DriverProtocolVersion = 10,
     TB4117PayloadCapacity = 65536,
     TB4117ThermalCapacity = 512 * 1024,
     TB4117VideoProfileCount = 6
@@ -63,7 +63,8 @@ enum {
     TB4117ChannelLegacy = 256,
     TB4117ChannelVerifiedVideoReply = 512,
     TB4117ChannelTriedBeforeCommit = 1024,
-    TB4117ChannelLegacyInitTried = 2048
+    TB4117ChannelLegacyInitTried = 2048,
+    TB4117ChannelLegacyWriteCandidate = 4096
 };
 
 enum {
@@ -145,7 +146,9 @@ enum {
     TB4117ControlReadback,
     TB4117ControlComplete,
     TB4117ControlOldDriver,
-    TB4117ControlSent
+    TB4117ControlSent,
+    TB4117ControlWriteOnlyAvailable,
+    TB4117ControlLegacyInitialize
 };
 
 enum {

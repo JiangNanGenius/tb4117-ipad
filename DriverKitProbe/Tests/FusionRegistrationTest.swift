@@ -6,6 +6,12 @@ import CoreGraphics
 @main
 struct FusionRegistrationTest {
     static func main() {
+        let thermal = FusionImageSize(width: 240, height: 320)
+        let turn = ThermalOrientation.counterclockwise
+        let display = turn.displaySize(thermal)
+        let pixel = turn.displayPixel(FusionPixel(x: 0, y: 0), in: thermal)
+        precondition(ThermalPreviewFlip.horizontal.displayPixel(pixel, in: display) == FusionPixel(x: 319, y: 239))
+        precondition(ThermalPreviewFlip.vertical.displayPixel(pixel, in: display) == FusionPixel(x: 0, y: 0))
         let far = FusionCalibration.thirteenInchMount, near = FusionCalibration.thirteenInchNearMount
         let range = FusionRegistrationRange(far: far, near: near, fallbackDepth: 0)!
         let crop = FusionCrop.fitted(to: range, retaining: nil)!

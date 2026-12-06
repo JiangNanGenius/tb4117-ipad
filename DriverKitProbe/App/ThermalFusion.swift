@@ -36,18 +36,20 @@ struct ThermalCamera: View {
     let onDiagnostics: () -> Void
     let onFusion: () -> Void
     let onSettings: () -> Void
+    let onThermalSnapshot: () -> Void
 
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("tb4117.fusionCalibration") private var savedCode = ""
     @AppStorage("tb4117.automaticAlignment") private var automaticAlignment = true
     @AppStorage("tb4117.mountAlignmentDistance") private var mountDistance = FusionMountDistance.room
-    @AppStorage("tb4117.fusionViewMode") private var preferredMode: CameraMode = .fused
+    @AppStorage("tb4117.fusionViewMode") private var preferredMode: CameraMode = .thermal
     @AppStorage("tb4117.automaticThermalLag") private var automaticLag: Int?
     @AppStorage("tb4117.manualThermalLag") private var manualLag: Int?
     @AppStorage("tb4117.fusionColorStrength") private var colorStrength = 0.65
     @AppStorage("tb4117.fusionColorStyle") private var colorStyle = FusionColorStyle.iron
     @AppStorage("tb4117.thermalInputPalette") private var thermalInput = ThermalInputPalette.automatic
-    @AppStorage("tb4117.showOriginalThermal") private var showOriginalThermal = false
+    @AppStorage("tb4117.thermalModuleFeed") private var showOriginalThermal = true
+    @AppStorage("tb4117.thermalPreviewFlip") private var thermalPreviewFlip = ThermalPreviewFlip.none
     @AppStorage("tb4117.microphoneEnabled") private var wantsMicrophone = false
     @AppStorage("tb4117.showCenterTemperature") private var showCenterTemperature = false
     @AppStorage("tb4117.showMaximumTemperature") private var markHotspot = false
@@ -111,6 +113,7 @@ struct ThermalCamera: View {
         let arrival: ContinuousClock.Instant
         let geometry: FusionViewGeometry?
         let orientation: ThermalOrientation
+        let flip: ThermalPreviewFlip
         let uprightOSD: Bool
         let showModuleAnnotations: Bool
         let colorStrength: Float
@@ -129,6 +132,7 @@ struct ThermalCamera: View {
         let geometry: FusionViewGeometry?
         let mode: CameraMode
         let orientation: ThermalOrientation
+        let flip: ThermalPreviewFlip
         let uprightOSD: Bool
         let showModuleAnnotations: Bool
         let hotspot: ThermalHotspot?
@@ -160,12 +164,13 @@ struct ThermalCamera: View {
                     signal = ThermalSignal.temperatures(measurement.temperatures, minimum: measurement.minimum, maximum: measurement.maximum)
                 } else { signal = FusionRenderer.liveSignal(thermal, input: thermalInput, grayPolarity: grayPolarity) }
                 let recolored = signal.flatMap { FusionRenderer.colorized($0, size: thermal.size, style: colorStyle) }
-                guard let image = FusionRenderer.thermalImage(thermal, orientation: orientation,
-                                                                           uprightOSD: uprightOSD, hotspot: hotspot,
-                                                                           showModuleAnnotations: showModuleAnnotations,
-                                                                           recolored: recolored)
+                guard let image = FusionRenderer.thermalImage(thermal, orientation: orientation, flip: flip,
+                                                               uprightOSD: uprightOSD, hotspot: hotspot,
+                                                               showModuleAnnotations: showModuleAnnotations, recolored: recolored,
+                                                               brightness: look.brightness, contrast: look.contrast, zoom: look.zoom)
                 else { return nil }
-                return CameraFrame(image: tune(image, zoom: look.zoom), mode: mode, time: thermal.captureTime, arrival: thermal.arrival,
+                return CameraFrame(image: FusionRenderer.annotated(image, with: annotations),
+                                   mode: mode, time: thermal.captureTime, arrival: thermal.arrival,
                                    live: live, annotations: annotations,
                                    thermalSource: showOriginalThermal ? nil : signal?.source ?? .unrecognized)
             case .rear:
@@ -358,7 +363,13 @@ struct ThermalCamera: View {
     }
 
     private var header: some View {
-        ThermalHeading(title: "相机") {
+        ThermalHeading(title: mode == .thermal ? "热像相机" : "相机") {
+            if mode == .thermal {
+                Button("测温快照", systemImage: "thermometer.medium", action: onThermalSnapshot)
+                    .buttonStyle(ThermalActionStyle())
+                    .disabled(!session.deviceReady || media.locked || session.capturing || deviceControls.operation != nil)
+                    .accessibilityIdentifier("camera.thermal-snapshot")
+            }
             if temperatureMap != nil {
                 Button("恢复实时", systemImage: "play.fill", action: clearTemperatureMap)
                     .buttonStyle(ThermalActionStyle(prominent: true))
@@ -459,7 +470,7 @@ struct ThermalCamera: View {
 
     @ViewBuilder
     private func temperatureBadges(_ now: ContinuousClock.Instant) -> some View {
-        if active, mode != .rear, showCenterTemperature || markHotspot,
+        if active, mode != .rear, mode != .thermal || deviceControls.channel?.status == 0, showCenterTemperature || markHotspot,
            currentOutput(now)?.annotations.isEmpty != false {
             let current = recentReadings(now)
             let map = temperatureMap?.data
@@ -488,7 +499,7 @@ struct ThermalCamera: View {
     }
 
     private func temperatureAnnotations(_ now: ContinuousClock.Instant) -> [String] {
-        guard mode != .rear else { return [] }
+        guard mode != .rear, mode != .thermal || deviceControls.channel?.status == 0 else { return [] }
         let current = recentReadings(now)
         let map = temperatureMap?.data
         let center = map.map { $0.sample(x: $0.width / 2, y: $0.height / 2) } ?? current?.center.map { Float($0) }
@@ -595,6 +606,10 @@ struct ThermalCamera: View {
                 Text(notice).font(.footnote).foregroundStyle(ThermalTheme.muted)
                     .lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityIdentifier("camera.capture-notice")
+            } else if mode == .thermal, session.deviceReady, let notice = deviceControls.notice {
+                Text(notice.text).font(.footnote)
+                    .foregroundStyle(notice.isError ? ThermalTheme.red : ThermalTheme.muted)
+                    .lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
             } else if currentOutput(now, maxAge: Self.viewfinderHold)?.thermalSource == .unrecognized {
                 HStack {
                     Text("请在相机设置中选择与模组一致的热像输入。")
@@ -688,8 +703,18 @@ struct ThermalCamera: View {
     }
 
     private var settingsButton: some View {
-        Button { showControls.toggle() } label: { actionLabel("相机设置", symbol: "slider.horizontal.3") }
-            .buttonStyle(ThermalActionStyle()).accessibilityIdentifier("camera.options")
+        Button {
+            if !showControls, mode == .thermal {
+                settingsPage = .module
+                if session.phase == .live, !session.capturing, !media.locked, deviceControls.channel == nil {
+                    deviceControls.load()
+                }
+            }
+            showControls.toggle()
+        } label: {
+            actionLabel(mode == .thermal ? "热像设置" : "相机设置", symbol: "slider.horizontal.3")
+        }
+        .buttonStyle(ThermalActionStyle()).accessibilityIdentifier("camera.options")
     }
 
     private var galleryButton: some View {
@@ -726,15 +751,19 @@ struct ThermalCamera: View {
             }
             .padding(.horizontal, 15).padding(.top, 13)
             Picker("设置分类", selection: $settingsPage) {
-                ForEach(SettingsPage.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                let pages: [SettingsPage] = mode == .thermal ? [.module, .display, .capture] : SettingsPage.allCases
+                ForEach(pages, id: \.self) { Text($0.rawValue).tag($0) }
             }
             .pickerStyle(.segmented).padding(.horizontal, 15)
             .accessibilityIdentifier("camera.settings-section")
             if settingsPage == .module {
-                ThermalControls(model: deviceControls, deviceReady: session.deviceReady, busy: session.capturing,
-                                recording: media.locked, onOriginalThermal: {
+                ThermalControls(model: deviceControls, deviceReady: session.phase == .live, busy: session.capturing,
+                                recording: media.locked, thermalPreview: session.fusionFrame, orientation: orientation,
+                                onOriginalThermal: {
                     showControls = false
                     showOriginalThermal = true
+                    showModuleAnnotations = true
+                    uprightOSD = false
                     preferredMode = .thermal
                 }) {
                     showControls = false
@@ -797,18 +826,24 @@ struct ThermalCamera: View {
             }
             if mode != .rear {
                 Divider()
-                Toggle("中心温", isOn: $showCenterTemperature).accessibilityIdentifier("camera.center-toggle")
-                Toggle("最高温", isOn: $markHotspot).accessibilityIdentifier("camera.maximum-toggle")
-                if showCenterTemperature || markHotspot, deviceControls.channel?.status != 0 {
-                    Text("在「模组」读取控制通道后显示实测温度。").font(.footnote).foregroundStyle(ThermalTheme.muted)
+                if mode == .fused || deviceControls.channel?.status == 0 {
+                    Toggle("实测中心温", isOn: $showCenterTemperature).accessibilityIdentifier("camera.center-toggle")
+                    Toggle("实测最高温", isOn: $markHotspot).accessibilityIdentifier("camera.maximum-toggle")
+                    if deviceControls.channel?.status != 0, showCenterTemperature || markHotspot {
+                        Text("模组返回温度数据后可显示数值。").font(.footnote).foregroundStyle(ThermalTheme.muted)
+                    }
                 }
                 Picker("热像方向", selection: $orientation) {
                     ForEach(ThermalOrientation.allCases, id: \.self) { Text($0.title).tag($0) }
                 }
                 .disabled(media.locked || mode == .fused)
                 if mode == .thermal {
+                    Picker("本机翻转", selection: $thermalPreviewFlip) {
+                        ForEach(ThermalPreviewFlip.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                    .disabled(media.locked)
                     Toggle("查看模组原始画面", isOn: $showOriginalThermal)
-                    Toggle("显示模组叠字与准星", isOn: $showModuleAnnotations)
+                    Toggle("显示模组原始叠字", isOn: $showModuleAnnotations)
                     Toggle("模组温度叠字横排", isOn: $uprightOSD).disabled(!showModuleAnnotations)
                 }
                 if mode == .fused {
@@ -1130,13 +1165,13 @@ struct ThermalCamera: View {
         let point = markHotspot && mode != .rear ? recentReadings(now)?.maximum : nil
         let annotations = temperatureAnnotations(now)
         let work = Work(rear: rear, thermal: mode == .thermal ? source : pair?.thermal, geometry: geometry, mode: mode,
-                        orientation: orientation, uprightOSD: uprightOSD, showModuleAnnotations: showModuleAnnotations,
+                        orientation: orientation, flip: thermalPreviewFlip, uprightOSD: uprightOSD, showModuleAnnotations: showModuleAnnotations,
                         hotspot: point, colorStrength: strength,
                         colorStyle: style, grayPolarity: polarity, thermalInput: thermalInput,
                         showOriginalThermal: showOriginalThermal, measurement: mode == .thermal && thermal == nil ? session.capture?.data : nil,
                         look: appliedLook, annotations: annotations,
                         live: mode != .thermal || thermal != nil)
-        return (work, RenderKey(arrival: source.arrival, geometry: geometry, orientation: orientation,
+        return (work, RenderKey(arrival: source.arrival, geometry: geometry, orientation: orientation, flip: thermalPreviewFlip,
                                 uprightOSD: uprightOSD, showModuleAnnotations: showModuleAnnotations,
                                 colorStrength: strength, colorStyle: style, grayPolarity: polarity, thermalInput: thermalInput,
                                 showOriginalThermal: showOriginalThermal,

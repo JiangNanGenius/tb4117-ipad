@@ -94,6 +94,18 @@ enum ThermalOrientation: Int, CaseIterable {
     }
 }
 
+enum ThermalPreviewFlip: String, CaseIterable, Sendable {
+    case none = "关闭"
+    case horizontal = "水平"
+    case vertical = "垂直"
+    case both = "水平与垂直"
+
+    func displayPixel(_ pixel: FusionPixel, in size: FusionImageSize) -> FusionPixel {
+        FusionPixel(x: self == .horizontal || self == .both ? size.width - 1 - pixel.x : pixel.x,
+                    y: self == .vertical || self == .both ? size.height - 1 - pixel.y : pixel.y)
+    }
+}
+
 enum FusionMountDistance: String, CaseIterable {
     case room = "室内／已保存"
     case near = "近处参考"

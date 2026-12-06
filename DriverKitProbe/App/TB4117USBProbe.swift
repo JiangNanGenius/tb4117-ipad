@@ -104,7 +104,11 @@ struct ThermalWorkspace: View {
                                       onStartThermal: startThermal, onStopThermal: pauseThermal,
                                       onCalibration: { page = .alignment }, onDiagnostics: { page = .diagnostics },
                                       onFusion: { page = .camera },
-                                      onSettings: openDriverSettings)
+                                      onSettings: openDriverSettings,
+                                      onThermalSnapshot: {
+                                          page = .measurement
+                                          requestMeasurement()
+                                      })
                             .padding(.horizontal, contentWidth >= 680 ? 22 : 12)
                             .padding(.vertical, contentWidth >= 680 ? 16 : 10)
                     } else {
@@ -164,9 +168,7 @@ struct ThermalWorkspace: View {
         case .measurement:
             ThermalMeasurement(session: session, orientation: thermalOrientation, uprightOSD: uprightOSD,
                                wide: width >= 790 && !dynamicType.isAccessibilitySize,
-                               height: height, onPreview: { page = .camera }) {
-                Task { await session.captureSnapshot() }
-            } onExport: { data, type in
+                               height: height, onPreview: { page = .camera }, onCapture: requestMeasurement) { data, type in
                 save(data, type: type, title: type == .jpeg ? "TB4117-Thermal" : "TB4117-Temperatures")
             }
         case .diagnostics:
@@ -333,6 +335,11 @@ struct ThermalWorkspace: View {
 
     private func openDriverSettings() {
         if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+    }
+
+    private func requestMeasurement() {
+        guard controls.operation == nil, !media.locked else { return }
+        Task { await session.captureSnapshot() }
     }
 
     private func save(_ data: Data, type: UTType, title: String) {

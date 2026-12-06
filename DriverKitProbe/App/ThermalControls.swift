@@ -65,7 +65,7 @@ private struct PaletteOption: Identifiable {
         .init(16, "彩色 1", [0x252468, 0x148AB1, 0x63CF9C, 0xFCEA73]),
         .init(17, "彩色 2", [0x292742, 0x5D67B0, 0x79D8BB, 0xFFF0D0]),
         .init(18, "冰火", [0x264EF0, 0x5FD7EF, 0xEFE7E5, 0xF9563A]),
-        .init(19, "模式 19", [0x31313E, 0x858391, 0xCECADD]),
+        .init(19, "雨", [0x31313E, 0x858391, 0xCECADD]),
         .init(20, "红热", [0x201923, 0x77343E, 0xF85D59]),
         .init(21, "绿热", [0x151D22, 0x33654A, 0xAEF494]),
         .init(22, "深蓝", [0x151739, 0x314F94, 0x90D3F0]),
@@ -80,14 +80,22 @@ final class ThermalControlModel {
         let isError: Bool
     }
 
-    fileprivate var values: [CameraField: TB4117ControlResult] = [:]
+    fileprivate private(set) var values: [CameraField: TB4117ControlResult] = [:]
+    fileprivate private(set) var sentValues: [CameraField: Int32] = [:]
     private(set) var operation: String?
     private(set) var notice: Notice?
     private(set) var flipValue: Int?
     private(set) var geometryUnconfirmed = false
     private(set) var channel: TB4117ChannelDiagnostics?
     private var channelAttempts: [String] = []
+    private var lastWriteReport: String?
     @ObservationIgnored private var generation = UUID()
+
+    var offersWriteOnlyControls: Bool { Self.offersWriteOnlyControls(channel) }
+
+    private nonisolated static func offersWriteOnlyControls(_ channel: TB4117ChannelDiagnostics?) -> Bool {
+        (channel?.flags ?? 0) & UInt32(TB4117ChannelLegacyWriteCandidate) != 0
+    }
 
     var grayPolarity: Float {
         guard let palette = values[.palette], palette.status == 0,
@@ -106,7 +114,7 @@ final class ThermalControlModel {
             let route = channel.flags & UInt32(TB4117ChannelInterfaceTransport) != 0 ? "控制接口" : "设备端点"
             let attempted = channel.flags & UInt32(TB4117ChannelTriedInterface) != 0 ? " · 已尝试控制接口" : ""
             let stage = channel.stage == UInt32(TB4117SnapshotCheckVersion) ? "GET_CUR" : "GET_LEN"
-            let strategy = channel.flags & UInt32(TB4117ChannelLegacy) != 0 ? "Uvc10" : (channel.status == 0 ? "Uvc20" : "待识别")
+            let strategy = offersWriteOnlyControls ? "Uvc10 兼容写入待实测" : (channel.status == 0 ? "Uvc20" : "待识别")
             lines.append(String(format: "模组控制 %@ · %@ · %@%@ · wIndex 0x%04X · %@ sel4 · 请求 %u 回包 %u 声明 %u · 版本 0x%08X · 首次 0x%08X 最终 0x%08X",
                                 strategy, declared, route, attempted, channel.index, stage, channel.requested, channel.received,
                                 channel.length, channel.version, channel.firstStatus, channel.status))
@@ -128,18 +136,21 @@ final class ThermalControlModel {
         lines.append(contentsOf: CameraField.allCases.compactMap { field in
             values[field].map { Self.describe(field, $0) }
         })
+        if let lastWriteReport { lines.append(lastWriteReport) }
         return lines.joined(separator: "\n")
     }
 
     func reset() {
         generation = UUID()
         values = [:]
+        sentValues = [:]
         operation = nil
         notice = nil
         flipValue = nil
         geometryUnconfirmed = false
         channel = nil
         channelAttempts = []
+        lastWriteReport = nil
     }
 
     func load() {
@@ -150,7 +161,7 @@ final class ThermalControlModel {
             let probe = driver.hostStatus == 0 ? await Self.probeChannel(connection) :
                 Self.channelError(driver.hostStatus)
             var readings: [(CameraField, TB4117ControlResult)] = []
-            if probe.status == 0 {
+            if probe.status == 0 || Self.offersWriteOnlyControls(probe) {
                 for field in CameraField.allCases {
                     let result = await Self.request(connection, field: field)
                     readings.append((field, result))
@@ -170,26 +181,37 @@ final class ThermalControlModel {
         guard operation == nil, let read = values[field], read.status == 0,
               read.writable != 0, read.transport != 0 else { return }
         let transport = read.transport
+        let previousGeometryUncertainty = geometryUnconfirmed
         if field == .flip { geometryUnconfirmed = true }
         perform("正在写入\(field.title)…") {
             var connection: UInt32 = 0
             let driver = TB4117Connect(&connection)
             defer { TB4117Close(connection) }
-            guard driver.hostStatus == 0 else { return Self.connectionError(driver.hostStatus) }
-            return await Self.request(connection, field: field, value: value, transport: transport)
-        } complete: { result in
-            self.store(field, result)
+            guard driver.hostStatus == 0 else { return (Self.connectionError(driver.hostStatus), nil as [String]?) }
+            let result = await Self.request(connection, field: field, value: value, transport: transport)
+            let attempts = transport == UInt32(TB4117ControlThermalLegacy) ? Self.controlAttempts(connection) : nil
+            return (result, attempts)
+        } complete: { result, attempts in
+            if let attempts { self.channelAttempts = attempts }
             let success = result.status == 0
-            let correction = field == .manualCorrection || field == .backgroundCorrection
-            self.notice = Notice(text: success && result.stage == UInt32(TB4117ControlSent) ? "\(field.title)命令已发送" : success
-                ? (correction ? "模组已接受\(field.title)" : "\(field.title)已写入并读回")
-                : Self.describe(field, result), isError: !success)
+            let sent = success && result.stage == UInt32(TB4117ControlSent)
+            if success {
+                self.store(field, result)
+                if sent { self.sentValues[field] = value }
+                else { self.sentValues.removeValue(forKey: field) }
+            } else if field == .flip, result.stage < UInt32(TB4117ControlWrite) {
+                self.geometryUnconfirmed = previousGeometryUncertainty
+            }
+            self.lastWriteReport = "最近操作 · 请求值 \(value) · \(Self.describe(field, result))"
+            self.notice = Notice(text: sent ? "\(field.title)命令已发送，请观察原始热像。" : success
+                ? "\(field.title)已写入并读回" : Self.describe(field, result), isError: !success)
         }
     }
 
     private func store(_ field: CameraField, _ result: TB4117ControlResult) {
         values[field] = result
-        if field == .flip, result.status == 0 {
+        if field == .flip, result.status == 0, result.stage == UInt32(TB4117ControlComplete),
+           result.writable != UInt32(TB4117WriteOnly) {
             flipValue = Int(result.value)
             geometryUnconfirmed = false
         }
@@ -273,6 +295,8 @@ final class ThermalControlModel {
         case TB4117ControlComplete: "已读取"
         case TB4117ControlOldDriver: "请拔插模组以加载新版驱动"
         case TB4117ControlSent: "命令已发送"
+        case TB4117ControlWriteOnlyAvailable: "可尝试发送"
+        case TB4117ControlLegacyInitialize: "初始化兼容控制"
         default: "连接或等待模组"
         }
     }
@@ -299,7 +323,8 @@ final class ThermalControlModel {
             if operation != nil { return "读取中" }
             return channel == nil ? "等待读取" : "暂不可用"
         }
-        if result.status == 0, result.writable == UInt32(TB4117WriteOnly) { return "当前值待核实" }
+        if result.status == 0, result.writable == UInt32(TB4117WriteOnly) { return "未读到当前值" }
+        if offersWriteOnlyControls && result.stage == UInt32(TB4117ControlLayout) { return "需要读回模组参数" }
         if result.status == 0 { return result.writable == 0 ? "模组只读 · \(result.value)" : "" }
         return "\(Self.stage(result)) · \(String(format: "0x%08X", result.status))"
     }
@@ -310,9 +335,10 @@ struct ThermalControls: View {
     let deviceReady: Bool
     let busy: Bool
     let recording: Bool
+    let thermalPreview: FusionFrame?
+    let orientation: ThermalOrientation
     let onOriginalThermal: () -> Void
     let onDiagnostics: () -> Void
-    @State private var more = false
 
     private var canEdit: Bool { deviceReady && !busy && !recording && model.operation == nil }
 
@@ -322,39 +348,36 @@ struct ThermalControls: View {
                 HStack {
                     ThermalPanelTitle(title: "模组调参", symbol: "slider.horizontal.3")
                     Spacer()
-                    Button(model.channel == nil ? "读取模组" : "重读", systemImage: "arrow.clockwise", action: model.load)
+                    Button(model.channel == nil ? "检测控制" : "重新检测", systemImage: "arrow.clockwise", action: model.load)
                         .buttonStyle(ThermalActionStyle()).disabled(!canEdit)
                 }
-                if !deviceReady {
-                    Text("连接 TB‑4117 后读取模组参数。").foregroundStyle(ThermalTheme.muted)
-                } else if model.channel?.stage == UInt32(TB4117SnapshotLegacy) {
-                    Text("请拔插 TB‑4117 以加载新版驱动。").font(.footnote).foregroundStyle(ThermalTheme.muted)
-                } else if let channel = model.channel, channel.status != 0 {
-                    Text("模组控制通道暂不可用。成像风格页仍可调整取景亮度、对比度和配色。")
-                        .font(.footnote).foregroundStyle(ThermalTheme.muted)
-                } else if model.channel == nil {
-                    Text("画面出现后，点「读取模组」检查可调参数。").font(.footnote).foregroundStyle(ThermalTheme.muted)
-                }
-                if let operation = model.operation { ProgressView(operation).font(.footnote) }
-                if let notice = model.notice { ThermalNotice(message: notice.text, isError: notice.isError) }
+                if let frame = thermalPreview { originalPreview(frame.image) }
+                controlStatus
+                palette
                 exposure(.brightness)
                 exposure(.contrast)
-                palette
-                Button("查看模组原始热像", systemImage: "viewfinder", action: onOriginalThermal)
-                    .buttonStyle(ThermalActionStyle()).disabled(!deviceReady || recording || busy)
-                DisclosureGroup("更多模组设置", isExpanded: $more) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        flip
+                if editable(.flip) != nil { flip }
+                DisclosureGroup("模组测温叠字") {
+                    VStack(alignment: .leading, spacing: 8) {
                         ForEach(CameraField.overlays, id: \.self) { field in overlay(field) }
+                    }
+                    .padding(.top, 8)
+                }
+                DisclosureGroup("模组校正") {
+                    VStack(alignment: .leading, spacing: 8) {
                         correction(.manualCorrection)
                         correction(.backgroundCorrection)
-                        unavailable(.streamCoding)
                     }
-                    .padding(.top, 10)
+                    .padding(.top, 8)
                 }
-                Button("查看 USB 诊断", systemImage: "terminal", action: onDiagnostics)
-                    .buttonStyle(ThermalActionStyle())
-                    .disabled(recording)
+                DisclosureGroup("连接信息") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        unavailable(.streamCoding)
+                        Button("查看 USB 诊断", systemImage: "terminal", action: onDiagnostics)
+                            .buttonStyle(ThermalActionStyle()).disabled(recording)
+                    }
+                    .padding(.top, 8)
+                }
             }
             .padding(18)
         }
@@ -363,11 +386,45 @@ struct ThermalControls: View {
         .scrollDismissesKeyboard(.interactively)
     }
 
+    private func originalPreview(_ image: CGImage) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            ThermalImageSurface(image: image, orientation: orientation)
+                .frame(height: 132)
+                .frame(maxWidth: .infinity)
+                .background(ThermalTheme.inset)
+                .clipShape(.rect(cornerRadius: 10))
+                .accessibilityLabel("实时模组原始热像，保留模组叠字")
+            Button("全屏查看原始热像", systemImage: "viewfinder", action: onOriginalThermal)
+                .buttonStyle(ThermalActionStyle()).disabled(recording || busy)
+        }
+    }
+
+    @ViewBuilder
+    private var controlStatus: some View {
+        if let operation = model.operation {
+            ProgressView(operation).font(.footnote)
+        } else if let notice = model.notice {
+            ThermalNotice(message: notice.text, isError: notice.isError)
+        } else if !deviceReady {
+            Text("等待模组出图。").font(.footnote).foregroundStyle(ThermalTheme.muted)
+        } else if model.offersWriteOnlyControls {
+            Text("可尝试发送兼容命令。以原始热像和模组叠字的变化核对结果。")
+                .font(.footnote).foregroundStyle(ThermalTheme.muted)
+        } else if model.channel?.stage == UInt32(TB4117SnapshotLegacy) {
+            Text("请拔插 TB‑4117 以加载新版驱动。").font(.footnote).foregroundStyle(ThermalTheme.muted)
+        } else if model.channel?.status != 0 {
+            Text(model.channel == nil ? "画面出现后可检测模组控制。" : "这次未识别模组控制通道。")
+                .font(.footnote).foregroundStyle(ThermalTheme.muted)
+        }
+    }
+
     @ViewBuilder
     private func exposure(_ field: CameraField) -> some View {
         if let read = editable(field), read.maximum > read.minimum, read.increment > 0 {
-            DeviceSlider(title: field.title, value: read.value, minimum: read.minimum, maximum: read.maximum,
-                         step: read.increment, enabled: canEdit) { model.write(field, value: $0) }
+            let value = read.writable == UInt32(TB4117WriteOnly) ? nil : read.value
+            DeviceSlider(title: field.title, value: value, lastSent: model.sentValues[field],
+                         minimum: read.minimum, maximum: read.maximum, step: read.increment,
+                         enabled: canEdit) { model.write(field, value: $0) }
         } else { unavailable(field) }
     }
 
@@ -375,23 +432,36 @@ struct ThermalControls: View {
     private var palette: some View {
         if let read = editable(.palette) {
             let writeOnly = read.writable == UInt32(TB4117WriteOnly)
-            let choices = writeOnly ? PaletteOption.all.filter { $0.id <= 2 } : PaletteOption.all
-            HStack {
-                Text(CameraField.palette.title)
-                Spacer()
-                Menu {
-                    ForEach(choices) { entry in
-                        Button {
-                            model.write(.palette, value: Int32(entry.id))
-                        } label: {
-                            Label(entry.title, systemImage: read.value == Int32(entry.id) ? "checkmark" : "paintpalette")
-                        }
+            let sent = model.sentValues[.palette]
+            let choices = PaletteOption.all.filter { Int32($0.id) >= read.minimum && Int32($0.id) <= read.maximum }
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("模组伪彩")
+                    Spacer()
+                    if writeOnly {
+                        Text(choices.first { Int32($0.id) == sent }.map { "上次发送 · \($0.title)" } ?? "未读到当前模式")
+                            .font(.caption).foregroundStyle(ThermalTheme.muted)
                     }
-                } label: {
-                    Label(writeOnly ? "切换白热／黑热" : (choices.first { Int32($0.id) == read.value }?.title ?? "编号 \(read.value)"),
-                          systemImage: "paintpalette")
                 }
-                .buttonStyle(ThermalActionStyle()).disabled(!canEdit)
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 88), spacing: 7)], spacing: 7) {
+                    ForEach(choices) { entry in
+                        let confirmed = !writeOnly && read.value == Int32(entry.id)
+                        Button { model.write(.palette, value: Int32(entry.id)) } label: {
+                            HStack(spacing: 5) {
+                                Capsule().fill(.linearGradient(colors: entry.colors.map { Color($0) },
+                                                               startPoint: .leading, endPoint: .trailing))
+                                    .frame(width: 17, height: 7)
+                                Text(entry.title).font(.caption)
+                                if confirmed { Image(systemName: "checkmark").font(.caption2) }
+                            }
+                            .frame(maxWidth: .infinity)
+                            .frame(minHeight: 27)
+                        }
+                        .buttonStyle(ThermalActionStyle(prominent: confirmed))
+                        .disabled(!canEdit)
+                        .accessibilityAddTraits(confirmed ? .isSelected : [])
+                    }
+                }
             }
         } else { unavailable(.palette) }
     }
@@ -415,8 +485,18 @@ struct ThermalControls: View {
     @ViewBuilder
     private func overlay(_ field: CameraField) -> some View {
         if let read = editable(field) {
-            Toggle(field.title, isOn: Binding(get: { read.value == 1 }, set: { model.write(field, value: $0 ? 1 : 0) }))
-                .disabled(!canEdit)
+            if read.writable == UInt32(TB4117WriteOnly) {
+                HStack {
+                    Text(field.title)
+                    Spacer()
+                    Button("打开") { model.write(field, value: 1) }
+                    Button("关闭") { model.write(field, value: 0) }
+                }
+                .buttonStyle(ThermalActionStyle()).disabled(!canEdit)
+            } else {
+                Toggle(field.title, isOn: Binding(get: { read.value == 1 }, set: { model.write(field, value: $0 ? 1 : 0) }))
+                    .disabled(!canEdit)
+            }
         } else { unavailable(field) }
     }
 
@@ -445,34 +525,41 @@ struct ThermalControls: View {
 
 private struct DeviceSlider: View {
     let title: String
-    let value: Int32
+    let value: Int32?
+    let lastSent: Int32?
     let minimum: Int32
     let maximum: Int32
     let step: UInt32
     let enabled: Bool
     let onCommit: (Int32) -> Void
     @State private var staged = 0.0
+    private var initialValue: Int32 { value ?? lastSent ?? minimum + (maximum - minimum) / 2 }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack {
                 Text(title)
                 Spacer()
+                if value == nil {
+                    Text(lastSent.map { "上次发送 \($0)" } ?? "待设定")
+                        .font(.caption).foregroundStyle(ThermalTheme.muted)
+                }
                 Text(Int(staged).formatted()).monospacedDigit().foregroundStyle(ThermalTheme.accent)
             }
-            Slider(value: $staged, in: Double(minimum)...Double(maximum), step: Double(step)) {
-                Text(title)
-            } onEditingChanged: { editing in
-                if !editing, let requested = Int32(exactly: staged.rounded()), requested != value { onCommit(requested) }
+            HStack {
+                Slider(value: $staged, in: Double(minimum)...Double(maximum), step: Double(step)) {
+                    Text(title)
+                } onEditingChanged: { editing in
+                    if !editing, let value, Int32(staged) != value { onCommit(Int32(staged)) }
+                }
+                if value == nil {
+                    Button("发送") { onCommit(Int32(staged)) }
+                        .buttonStyle(ThermalActionStyle())
+                        .accessibilityLabel("发送\(title)")
+                }
             }
             .disabled(!enabled)
-            .accessibilityAdjustableAction { direction in
-                let current = Int(value)
-                let change = direction == .increment ? Int(step) : -Int(step)
-                let requested = Int32(clamping: max(Int(minimum), min(Int(maximum), current + change)))
-                if requested != value { onCommit(requested) }
-            }
         }
-        .onChange(of: value, initial: true) { _, current in staged = Double(current) }
+        .onChange(of: initialValue, initial: true) { _, current in staged = Double(current) }
     }
 }
