@@ -31,6 +31,7 @@ typedef struct {
     uint32_t setupState;
     uint32_t operation;
     uint32_t protocolVersion;
+    uint64_t serviceEntryID;
 } TB4117StreamInfo;
 
 typedef struct {
@@ -126,6 +127,7 @@ typedef struct {
 
 TB4117StreamInfo TB4117Connect(uint32_t* connection);
 uint32_t TB4117RequestVideo(uint32_t connection, uint32_t startingIndex);
+uint32_t TB4117RequestVideoLinkReset(uint32_t connection);
 TB4117StreamInfo TB4117CopyVideoStatus(uint32_t connection);
 TB4117USBRegistryInfo TB4117CheckUSBRegistry(void);
 TB4117SettingResult TB4117ReadSetting(uint32_t connection, uint32_t setting);

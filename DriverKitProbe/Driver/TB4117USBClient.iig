@@ -17,6 +17,8 @@ private:
                                          IOUserClientMethodArguments* arguments) LOCALONLY;
     static kern_return_t SendVideoStatus(OSObject* target, void* reference,
                                          IOUserClientMethodArguments* arguments) LOCALONLY;
+    static kern_return_t ResetVideoLink(OSObject* target, void* reference,
+                                        IOUserClientMethodArguments* arguments) LOCALONLY;
     static kern_return_t HandleCameraSetting(OSObject* target, void* reference,
                                               IOUserClientMethodArguments* arguments) LOCALONLY;
     static kern_return_t HandleDetailedSetting(OSObject* target, void* reference,

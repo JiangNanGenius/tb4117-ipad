@@ -305,7 +305,12 @@ struct ThermalWorkspace: View {
             }.value
             guard !Task.isCancelled, thermalEnabled, scenePhase == .active else { return }
             if registry.status == 0 {
-                if registry.found {
+                if session.recoveringUSBLink {
+                    // The current preview waits for the newly registered driver after a bus reset.
+                    if registry.found { attached = registry.id }
+                    consecutiveMisses = 0
+                    if session.phase != .connecting { session.recoveringUSBLink = false }
+                } else if registry.found {
                     consecutiveMisses = 0
                     if !session.capturing, attached != registry.id {
                         if let attached, attached != 0, registry.id != 0 {
@@ -378,6 +383,7 @@ final class ThermalSession {
     }
 
     private(set) var previewRequest: UUID?
+    fileprivate var recoveringUSBLink = false
     private(set) var phase: Phase = .idle
     private(set) var liveFrame: CGImage?
     private var liveFrameArrival: ContinuousClock.Instant?
@@ -434,6 +440,7 @@ final class ThermalSession {
     func startPreview() {
         guard !capturing else { return }
         phase = .connecting
+        recoveringUSBLink = false
         liveFrame = nil
         liveFrameArrival = nil
         liveFrameTime = nil
@@ -457,6 +464,7 @@ final class ThermalSession {
 
     func stopPreview(waitingForUSB: Bool = false) {
         previewRequest = nil
+        recoveringUSBLink = false
         liveFrame = nil
         liveFrameArrival = nil
         liveFrameTime = nil
@@ -469,7 +477,12 @@ final class ThermalSession {
     }
 
     func runPreview(_ request: UUID) async {
-        for await update in USBPreview.updates() {
+        let updates = USBPreview.updates { [weak self] in
+            guard let self, self.previewRequest == request else { return false }
+            self.recoveringUSBLink = true
+            return true
+        }
+        for await update in updates {
             guard !Task.isCancelled, previewRequest == request else { return }
             if let text = update.report, report != text { report = text }
             if let stateMessage = update.message, message != stateMessage { message = stateMessage }

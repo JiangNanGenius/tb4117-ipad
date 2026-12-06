@@ -16,10 +16,12 @@ enum {
     TB4117ReadTemperatures = 8,
     TB4117ProbeThermalChannel = 9,
     TB4117ProbeThermalAttempt = 10,
+    TB4117ResetVideoLink = 11,
     TB4117UserClientMethodCount,
     TB4117StreamProtocolMinimum = 2,
     TB4117ControlsProtocolMinimum = 7,
-    TB4117DriverProtocolVersion = 7,
+    TB4117LinkRecoveryProtocolMinimum = 8,
+    TB4117DriverProtocolVersion = 8,
     TB4117PayloadCapacity = 65536,
     TB4117ThermalCapacity = 512 * 1024,
     TB4117VideoProfileCount = 6
@@ -199,7 +201,8 @@ enum {
     TB4117StageSelectAlternate,
     TB4117StageProbeLength,
     TB4117StageProbeMaximum,
-    TB4117StageVideoQueued
+    TB4117StageVideoQueued,
+    TB4117StageResetVideoLink
 };
 
 enum {

@@ -4,7 +4,7 @@
 
 驱动先用同型号实测的 26 字节握手协商 240×320 / 30 fps MJPEG。遇到协商失败或长时间收不到可解码帧，会依次尝试按描述符查询的握手长度、安卓软件请求的 240×320 YUY2 档及描述符中支持的 120×160 MJPEG 档。App 记录协商结果、USB 载荷和 JPEG 解码数量。[同型号实测代码](https://github.com/vilicvane/hik-tb4117/blob/master/src/lib.rs)
 
-实时预览只协商和读取视频。真机在 0.7.3 自动尝试旧控制协议后出现断流，0.7.4 停用这条控制路径。视频读取超时后可以拔插模组重连。测温快照由「获取快照」发起。[USB 设备控制请求](https://developer.apple.com/documentation/usbdriverkit/iousbhostdevice/devicerequest) · [测温协议实测](https://github.com/vilicvane/hik-tb4117/blob/master/src/lib.rs)
+实时预览只协商和读取视频。真机在 0.7.3 自动尝试旧控制协议后出现断流，0.7.4 停用这条控制路径。0.7.5 在视频协商收到设备未响应时停止试档，复位一次 USB 总线，等新驱动注册后从首选档重新协商。复位后仍无响应时可让模组断电后重新插入。测温快照由「获取快照」发起。[USB 总线复位](https://developer.apple.com/documentation/usbdriverkit/iousbhostdevice/reset) · [测温协议实测](https://github.com/vilicvane/hik-tb4117/blob/master/src/lib.rs)
 
 ## 热像功能
 

@@ -120,6 +120,7 @@ TB4117StreamInfo TB4117Connect(uint32_t* connection) {
     }
 
     result.hostStage = TB4117HostOpen;
+    IORegistryEntryGetRegistryEntryID(service, &result.serviceEntryID);
     kern_return_t status = IOServiceOpen(service, mach_task_self(), 0, connection);
     IOObjectRelease(service);
     if (status != KERN_SUCCESS) {
@@ -135,6 +136,11 @@ uint32_t TB4117RequestVideo(uint32_t connection, uint32_t startingIndex) {
     const uint64_t input = startingIndex;
     uint32_t count = 0;
     return (uint32_t)IOConnectCallScalarMethod(connection, TB4117StartVideo, &input, 1, NULL, &count);
+}
+
+uint32_t TB4117RequestVideoLinkReset(uint32_t connection) {
+    uint32_t count = 0;
+    return (uint32_t)IOConnectCallScalarMethod(connection, TB4117ResetVideoLink, NULL, 0, NULL, &count);
 }
 
 TB4117StreamInfo TB4117CopyVideoStatus(uint32_t connection) {

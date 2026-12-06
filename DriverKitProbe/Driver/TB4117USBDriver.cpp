@@ -38,6 +38,7 @@ struct TB4117USBDriver_IVars {
     bool stopping;
     bool reading;
     bool controlling;
+    bool videoLinkResetRequested;
     bool thermalReady;
     bool thermalProbeComplete;
     bool thermalUsesInterface;
@@ -199,6 +200,7 @@ kern_return_t negotiate(TB4117USBDriver_IVars* state, const VideoProfile& profil
         publishStage(state, TB4117StageProbeMaximum);
         const auto defaults = transferControl(state, ClassInterfaceIn, GetMaximum, Probe,
                                               uvc::VideoStreamingInterface, bytes, profile.length, defaultsLength);
+        if (defaults == kIOReturnNotResponding || defaults == kIOReturnNoDevice) return defaults;
         if (defaults != kIOReturnSuccess || defaultsLength != profile.length) {
             memset(bytes, 0, sizeof(bytes));
         }
@@ -251,7 +253,7 @@ kern_return_t negotiateVideo(TB4117USBDriver_IVars* state, unsigned startingInde
         // 26 bytes with no hint or GET_MAX matches the sequence tested on 2BDF:0101.
         status = negotiate(state, {mjpeg, uvc::LegacyControlSize, false}, 0);
         state->info[TB4117InfoFirstProbeError] = static_cast<uint32_t>(status);
-        if (status == kIOReturnSuccess || status == kIOReturnNoDevice) {
+        if (status == kIOReturnSuccess || status == kIOReturnNotResponding || status == kIOReturnNoDevice) {
             return status;
         }
     }
@@ -260,6 +262,7 @@ kern_return_t negotiateVideo(TB4117USBDriver_IVars* state, unsigned startingInde
         uint8_t bytes[2]{};
         publishStage(state, TB4117StageProbeLength);
         const auto status = control(state, ClassInterfaceIn, GetLength, Probe, bytes, sizeof(bytes));
+        if (status == kIOReturnNotResponding || status == kIOReturnNoDevice) return status;
         const auto reported = uvc::readLE16(bytes);
         state->standardProbeSize = status == kIOReturnSuccess && uvc::isControlSize(reported) ?
             reported : uvc::controlSizeForVersion(descriptors.version);
@@ -285,7 +288,7 @@ kern_return_t negotiateVideo(TB4117USBDriver_IVars* state, unsigned startingInde
             continue;
         }
         status = negotiate(state, profile, index);
-        if (status == kIOReturnSuccess || status == kIOReturnNoDevice) {
+        if (status == kIOReturnSuccess || status == kIOReturnNotResponding || status == kIOReturnNoDevice) {
             return status;
         }
     }
@@ -987,6 +990,46 @@ kern_return_t TB4117USBDriver::StartVideo(unsigned startingIndex) {
         release();
     });
     return kIOReturnSuccess;
+}
+
+kern_return_t TB4117USBDriver::RequestVideoLinkReset() {
+    IOLockLock(ivars->progressLock);
+    auto* progress = ivars->publishedInfo;
+    if (__atomic_load_n(&ivars->stopping, __ATOMIC_ACQUIRE) ||
+        ivars->videoLinkResetRequested || progress[TB4117InfoSetupState] != TB4117SetupFinished ||
+        progress[TB4117InfoStatus] != static_cast<uint32_t>(kIOReturnNotResponding)) {
+        IOLockUnlock(ivars->progressLock);
+        return kIOReturnNotReady;
+    }
+    ivars->videoLinkResetRequested = true;
+    progress[TB4117InfoSetupState] = TB4117SetupRunning;
+    progress[TB4117InfoStage] = TB4117StageResetVideoLink;
+    progress[TB4117InfoOperation] = TB4117OperationNone;
+    IOLockUnlock(ivars->progressLock);
+
+    retain();
+    ivars->setupQueue->DispatchAsync(^{
+        RunVideoLinkReset();
+        release();
+    });
+    return kIOReturnSuccess;
+}
+
+void TB4117USBDriver::RunVideoLinkReset() {
+    ExclusiveAccess control(ivars->controlling);
+    ExclusiveAccess read(ivars->reading);
+    auto status = kIOReturnBusy;
+    if (control && read && !__atomic_load_n(&ivars->stopping, __ATOMIC_ACQUIRE)) {
+        closeThermalInterface(ivars);
+        closeVideoInterface(ivars, this);
+        // Reset terminates this provider. Dispatch from the setup queue so it can reenumerate.
+        status = ivars->device->Reset();
+    }
+    if (status != kIOReturnSuccess && !__atomic_load_n(&ivars->stopping, __ATOMIC_ACQUIRE)) {
+        ivars->info[TB4117InfoStatus] = static_cast<uint32_t>(status);
+        ivars->info[TB4117InfoSetupState] = TB4117SetupFinished;
+        publishStage(ivars, TB4117StageResetVideoLink);
+    }
 }
 
 void TB4117USBDriver::CopyVideoStatus(uint64_t* output) {
