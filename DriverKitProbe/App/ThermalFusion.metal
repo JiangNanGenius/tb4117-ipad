@@ -22,28 +22,9 @@ static float2 registration(float2 visible, constant Geometry& g, constant float2
     const int2 cell = min(int2(p), int2(columns - 2, rows - 2));
     const float2 f = p - float2(cell);
     const int start = cell.y * columns + cell.x;
-    const float4 weights = float4((1.f - f.x) * (1.f - f.y), f.x * (1.f - f.y), (1.f - f.x) * f.y, f.x * f.y);
-    float2 reference = knots[start + (f.x >= 0.5f ? 1 : 0) + (f.y >= 0.5f ? columns : 0)];
-    if (reference.y == 0.f) {
-        float strength = 0.06f;
-        for (int i = 0; i < 4; ++i) {
-            const float2 knot = knots[start + i % 2 + (i / 2) * columns];
-            const float support = knot.y * weights[i];
-            if (support > strength) { reference = knot; strength = support; }
-        }
-    }
-    float2 sum = 0.f;
-    float support = 0.f;
-    for (int y = 0; y < 2; ++y) {
-        for (int x = 0; x < 2; ++x) {
-            const float2 sample = knots[start + x + y * columns];
-            if (abs(sample.x - reference.x) > g.guidance.w) continue;
-            const float weight = weights[x + y * 2];
-            sum += sample * weight;
-            support += weight;
-        }
-    }
-    return float2(sum.x / max(0.0001f, support), sum.y);
+    const float2 top = mix(knots[start], knots[start + 1], f.x);
+    const float2 bottom = mix(knots[start + columns], knots[start + columns + 1], f.x);
+    return mix(top, bottom, f.y);
 }
 
 static float4 guidedField(texture2d<float, access::sample> visible, texture2d<float, access::sample> thermal,
@@ -97,8 +78,9 @@ kernel void renderThermalColor(texture2d<float, access::sample> visible [[textur
     const float3 camera = visible.sample(linearPixels, v).rgb;
     const float light = dot(camera, luminance);
     const float4 linear = thermal.sample(linearPixels, t);
-    const float4 field = g.guidance.x > 0.5f && detailConfidence > 0.16f ?
-        mix(linear, guidedField(visible, thermal, v, t, light, g), detailConfidence) : linear;
+    const float detailWeight = detailConfidence * smoothstep(0.15f, 0.45f, detailConfidence);
+    const float4 field = g.guidance.x > 0.5f && detailWeight > 0.f ?
+        mix(linear, guidedField(visible, thermal, v, t, light, g), detailWeight) : linear;
     const float2 signal = field.rg / max(field.a, 0.00001f);
     const float band = saturate(signal.x) * 4.f;
     const int stop = min(3, int(band));

@@ -30,6 +30,8 @@ struct UVCJPEGAssembler {
     private(set) var timestampedPayloads = 0
     private(set) var framesWithPayloadTail = 0
     private(set) var largestPayloadTail = 0
+    private(set) var firstPayloadTail: [UInt8] = []
+    private(set) var firstPayloadTailOffset = 0
 
     mutating func consume(_ payload: UnsafeRawBufferPointer) -> Data? {
         consume(payload, receivedAt: 0)?.jpeg
@@ -62,9 +64,13 @@ struct UVCJPEGAssembler {
             if let complete = ingest(payload[index]) {
                 latest = complete
                 let tail = payload[(index + 1)...]
-                if tail.contains(where: { $0 != 0 }) {
+                if let nonzero = tail.firstIndex(where: { $0 != 0 }) {
                     framesWithPayloadTail += 1
                     largestPayloadTail = max(largestPayloadTail, tail.count)
+                    if firstPayloadTail.isEmpty {
+                        firstPayloadTailOffset = nonzero - tail.startIndex
+                        firstPayloadTail = Array(tail[nonzero...].prefix(16))
+                    }
                 }
             }
         }

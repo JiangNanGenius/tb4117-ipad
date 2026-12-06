@@ -25,6 +25,8 @@ struct TB4117USBDriver_IVars {
     IOLock* progressLock;
     IOAddressSegment range;
     uvc::Descriptors descriptors;
+    uvc::Descriptors publishedDescriptors;
+    uint16_t publishedDeviceRevision;
     uint16_t standardProbeSize;
     uint64_t info[TB4117InfoCount];
     uint64_t publishedInfo[TB4117InfoCount];
@@ -339,6 +341,8 @@ kern_return_t configureUSBDevice(TB4117USBDriver_IVars* state, IOService* client
     publishStage(state, TB4117StageReadConfigurations);
     const auto* descriptor = device->CopyDeviceDescriptor();
     const unsigned count = descriptor ? descriptor->bNumConfigurations : 0;
+    // The standard USB device descriptor's bcdDevice field is at byte offset 12.
+    const uint16_t revision = descriptor ? uvc::readLE16(reinterpret_cast<const uint8_t*>(descriptor) + 12) : 0;
     if (descriptor != nullptr) {
         IOUSBHostFreeDescriptor(descriptor);
     }
@@ -376,6 +380,10 @@ kern_return_t configureUSBDevice(TB4117USBDriver_IVars* state, IOService* client
         return status;
     }
     info[TB4117InfoConfiguration] = selected;
+    IOLockLock(state->progressLock);
+    state->publishedDescriptors = state->descriptors;
+    state->publishedDeviceRevision = revision;
+    IOLockUnlock(state->progressLock);
     return kIOReturnSuccess;
 }
 
@@ -1036,6 +1044,25 @@ void TB4117USBDriver::CopyVideoStatus(uint64_t* output) {
     IOLockLock(ivars->progressLock);
     memcpy(output, ivars->publishedInfo, sizeof(ivars->publishedInfo));
     IOLockUnlock(ivars->progressLock);
+}
+
+kern_return_t TB4117USBDriver::CopyUVCDescriptor(uint64_t index, uint64_t* output) {
+    IOLockLock(ivars->progressLock);
+    const auto& parsed = ivars->publishedDescriptors;
+    if (!parsed.hasVideoStreamingInterface || (index != 0 && index >= parsed.extensionUnitCount)) {
+        IOLockUnlock(ivars->progressLock);
+        return kIOReturnNotFound;
+    }
+    output[TB4117DescriptorDevice] = ivars->publishedDeviceRevision | (uint64_t(parsed.version) << 16) |
+        (uint64_t(parsed.processingUnit) << 32) | (uint64_t(parsed.processingControls) << 40) |
+        (uint64_t(parsed.extensionUnitCount) << 48);
+    const auto& unit = parsed.extensionUnits[index];
+    output[TB4117DescriptorUnit] = unit.id | (uint64_t(unit.declaredControls) << 8) | (uint64_t(unit.controlBytes) << 16);
+    output[TB4117DescriptorSelectors] = unit.selectors;
+    output[TB4117DescriptorGUIDFirst] = unit.guidFirst;
+    output[TB4117DescriptorGUIDLast] = unit.guidLast;
+    IOLockUnlock(ivars->progressLock);
+    return kIOReturnSuccess;
 }
 
 void TB4117USBDriver::RunVideoSetup(unsigned startingIndex) {

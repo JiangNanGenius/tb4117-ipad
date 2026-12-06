@@ -62,7 +62,12 @@ struct FusionLocalMap: Equatable, Sendable {
     static let columns = 21
     static let rows = 16
     static let count = columns * rows
-    static let surfaceTolerance: Float = 0.23
+    static let neighbors: [[Int]] = (0..<count).map { index in
+        let column = index % columns, row = index / columns
+        return (max(0, row - 1)...min(rows - 1, row + 1)).flatMap { y in
+            (max(0, column - 1)...min(columns - 1, column + 1)).map { y * columns + $0 }
+        }.filter { $0 != index }
+    }
     private static let fallbackFar = Array(repeating: SIMD2<Float>(0, 0), count: count)
     private static let fallbackNear = Array(repeating: SIMD2<Float>(1, 0), count: count)
 
@@ -70,12 +75,16 @@ struct FusionLocalMap: Equatable, Sendable {
     // x interpolates between the two calibrations. y controls how much rear detail is safe to use.
     let knots: [SIMD2<Float>]
 
-    init(range: FusionRegistrationRange, knots: [SIMD2<Float>]? = nil) {
+    init(range: FusionRegistrationRange) {
         self.range = range
-        if let knots { self.knots = knots }
-        else if range.fallbackDepth == 0 { self.knots = Self.fallbackFar }
+        if range.fallbackDepth == 0 { self.knots = Self.fallbackFar }
         else if range.fallbackDepth == 1 { self.knots = Self.fallbackNear }
         else { self.knots = Array(repeating: SIMD2(range.fallbackDepth, 0), count: Self.count) }
+    }
+
+    init(range: FusionRegistrationRange, estimates: [SIMD2<Float>], measured: [Bool]) {
+        self.range = range
+        self.knots = Self.limited(estimates, measured: measured, in: range)
     }
 
     var confidentRegions: Int { knots.filter { $0.y >= 0.16 }.count }
@@ -92,32 +101,68 @@ struct FusionLocalMap: Equatable, Sendable {
         let column = min(Int(x), Self.columns - 2), row = min(Int(y), Self.rows - 2)
         let dx = x - Float(column), dy = y - Float(row)
         let offset = row * Self.columns + column
-        let weights = SIMD4((1 - dx) * (1 - dy), dx * (1 - dy), (1 - dx) * dy, dx * dy)
-        var reference = knots[offset + (dx >= 0.5 ? 1 : 0) + (dy >= 0.5 ? Self.columns : 0)]
-        if reference.y == 0 {
-            var score: Float = 0.06
-            for corner in 0..<4 {
-                let knot = knots[offset + corner % 2 + (corner / 2) * Self.columns]
-                let supported = knot.y * weights[corner]
-                if supported > score {
-                    reference = knot
-                    score = supported
-                }
+        let top = knots[offset] * (1 - dx) + knots[offset + 1] * dx
+        let bottom = knots[offset + Self.columns] * (1 - dx) + knots[offset + Self.columns + 1] * dx
+        return top * (1 - dy) + bottom * dy
+    }
+
+    private static func limited(_ estimates: [SIMD2<Float>], measured: [Bool],
+                                in range: FusionRegistrationRange) -> [SIMD2<Float>] {
+        var depths = estimates.map(\.x)
+        var anchors = measured
+        for index in estimates.indices where !measured[index] {
+            let nearby = neighbors[index].filter { measured[$0] }.map { estimates[$0].x }.sorted(by: >)
+            // Let a supported foreground surface extend across one grid interval without inventing detail confidence.
+            if let pair = zip(nearby, nearby.dropFirst()).first(where: { $0 - $1 < 0.15 }) {
+                depths[index] = (pair.0 + pair.1) * 0.5
+                anchors[index] = true
             }
         }
-        var sum = SIMD2<Float>.zero, support: Float = 0
-        func add(_ index: Int, weight: Float) {
-            let knot = knots[index]
-            guard abs(knot.x - reference.x) <= Self.surfaceTolerance else { return }
-            sum += knot * weight
-            support += weight
+        let far = FusionRegistrationRange.Projection(range.far), near = FusionRegistrationRange.Projection(range.near)
+        let size = range.far.rear
+        let extent = SIMD2(Float(size.width), Float(size.height))
+        var least = SIMD2<Float>.zero, greatest = SIMD2<Float>.zero
+        for x in [0, extent.x] {
+            for y in [0, extent.y] {
+                let p = SIMD2(x, y)
+                let shift = far.visible(near.sensor(p)) - p
+                least.x = min(least.x, shift.x)
+                least.y = min(least.y, shift.y)
+                greatest.x = max(greatest.x, shift.x)
+                greatest.y = max(greatest.y, shift.y)
+            }
         }
-        add(offset, weight: weights.x)
-        add(offset + 1, weight: weights.y)
-        add(offset + Self.columns, weight: weights.z)
-        add(offset + Self.columns + 1, weight: weights.w)
-        // At a depth boundary keep the nearest surface. Reduce optical detail across the boundary.
-        return SIMD2(sum.x / max(0.0001, support), sum.y)
+        let displacement = SIMD2(max(-least.x, greatest.x), max(-least.y, greatest.y))
+        let cells = displacement * SIMD2(Float(columns - 1), Float(rows - 1)) / extent
+        let limit = min(1, 0.78 / max(0.78, cells.x + cells.y))
+        guard limit < 1 else { return estimates.indices.map { SIMD2(depths[$0], estimates[$0].y) } }
+        let right = least.x < 0 ? limit : 1
+        let left = greatest.x > 0 ? limit : 1
+        let down = least.y < 0 ? limit : 1
+        let up = greatest.y > 0 ? limit : 1
+
+        // Limit depth changes that make the sampled coordinate run backwards along an axis.
+        // A low-texture region supplies no constraint. The mount preset is the preferred depth within those bounds.
+        var low = estimates.indices.map { anchors[$0] ? depths[$0] : 0 }
+        var high = estimates.indices.map { anchors[$0] ? depths[$0] : 1 }
+        func extend(_ index: Int, from neighbor: Int, rise: Float, fall: Float) {
+            low[index] = max(low[index], low[neighbor] - fall)
+            high[index] = min(high[index], high[neighbor] + rise)
+        }
+        for index in estimates.indices {
+            if index % columns > 0 { extend(index, from: index - 1, rise: right, fall: left) }
+            if index >= columns { extend(index, from: index - columns, rise: down, fall: up) }
+        }
+        for index in estimates.indices.reversed() {
+            if index % columns < columns - 1 { extend(index, from: index + 1, rise: left, fall: right) }
+            if index + columns < count { extend(index, from: index + columns, rise: up, fall: down) }
+        }
+        return estimates.indices.map { index in
+            let depth = low[index] <= high[index] ? min(high[index], max(low[index], range.fallbackDepth)) :
+                (low[index] + high[index]) * 0.5
+            let detail = estimates[index].y * max(0, 1 - abs(estimates[index].x - depth) * 3)
+            return SIMD2(depth, detail)
+        }
     }
 
     func sensor(at visible: CGPoint) -> CGPoint {
@@ -132,23 +177,16 @@ struct FusionLocalMap: Equatable, Sendable {
         let q = SIMD2(Float(sensor.x), Float(sensor.y))
         let far = FusionRegistrationRange.Projection(range.far)
         let near = FusionRegistrationRange.Projection(range.near)
-        var best: CGPoint?, quality: Float = -.infinity
-        // A thermal point can be hidden from the rear camera. Test both sides of each surface boundary.
-        for step in 0...16 {
-            var p = far.toward(near, by: Float(step) / 16).visible(q)
-            for _ in 0..<3 { p = far.toward(near, by: sample(at: p).x).visible(q) }
-            let point = CGPoint(x: CGFloat(p.x), y: CGFloat(p.y))
-            guard crop.contains(point) else { continue }
-            let local = sample(at: p)
-            let error = far.toward(near, by: local.x).sensor(p) - q
-            let penalty = error.x * error.x + error.y * error.y
-            guard penalty <= 1 else { continue }
-            if local.y - penalty > quality {
-                quality = local.y - penalty
-                best = point
-            }
+        var low: Float = 0, high: Float = 1
+        // The interpolated surface is continuous. Find the depth that agrees with its projected position.
+        for _ in 0..<14 {
+            let depth = (low + high) / 2
+            let point = far.toward(near, by: depth).visible(q)
+            if sample(at: point).x > depth { low = depth } else { high = depth }
         }
-        return best
+        let p = far.toward(near, by: (low + high) / 2).visible(q)
+        let point = CGPoint(x: CGFloat(p.x), y: CGFloat(p.y))
+        return crop.contains(point) ? point : nil
     }
 }
 
@@ -260,40 +298,44 @@ struct FusionLocalRegistration {
 
 struct FusionLocalTracker {
     private(set) var map: FusionLocalMap
+    private var estimates: [SIMD2<Float>]
+    private var measured = [Bool](repeating: false, count: FusionLocalMap.count)
     private var previous = [FusionLocalRegistration.Match?](repeating: nil, count: FusionLocalMap.count)
     private var misses = [UInt8](repeating: 0, count: FusionLocalMap.count)
 
-    init(range: FusionRegistrationRange) { map = FusionLocalMap(range: range) }
+    init(range: FusionRegistrationRange) {
+        map = FusionLocalMap(range: range)
+        estimates = map.knots
+    }
 
     mutating func observe(_ current: [FusionLocalRegistration.Match?]) {
         guard current.count == FusionLocalMap.count else { return }
-        var output = map.knots
-        for index in current.indices {
-            if let match = current[index], let last = previous[index], abs(match.depth - last.depth) < 0.10 {
-                let established = output[index].y > 0.15 && abs(output[index].x - match.depth) <= 0.23
-                let depth = (match.depth + last.depth) / 2
-                let updated = established ? output[index].x * 0.42 + depth * 0.58 : depth
-                output[index] = SIMD2((updated * 192).rounded() / 192, (match.confidence * 8).rounded() / 8)
+        let confirmed = zip(current, previous).map { pair -> FusionLocalRegistration.Match? in
+            guard let match = pair.0, let last = pair.1, abs(match.depth - last.depth) < 0.10 else { return nil }
+            return FusionLocalRegistration.Match(depth: (match.depth + last.depth) / 2, confidence: match.confidence)
+        }
+        for index in confirmed.indices {
+            if let match = confirmed[index], Self.supported(match, at: index, by: confirmed) {
+                let established = estimates[index].y > 0.15 && abs(estimates[index].x - match.depth) <= 0.23
+                let updated = established ? estimates[index].x * 0.42 + match.depth * 0.58 : match.depth
+                estimates[index] = SIMD2((updated * 192).rounded() / 192, (match.confidence * 8).rounded() / 8)
+                measured[index] = true
                 misses[index] = 0
             } else {
                 misses[index] = min(12, misses[index] + 1)
-                if misses[index] >= 3 { output[index].y = max(0, output[index].y - 0.25) }
+                if misses[index] >= 3 { estimates[index].y = max(0, estimates[index].y - 0.25) }
             }
         }
         previous = current
-        // Fill a small low-texture gap only when independent neighbors agree on the same depth.
-        var filled = output
-        for row in 1..<(FusionLocalMap.rows - 1) {
-            for column in 1..<(FusionLocalMap.columns - 1) {
-                let i = row * FusionLocalMap.columns + column
-                guard output[i].y == 0, current[i] == nil else { continue }
-                let neighbors = [output[i - 1], output[i + 1], output[i - FusionLocalMap.columns], output[i + FusionLocalMap.columns]]
-                    .filter { $0.y >= 0.38 }
-                guard neighbors.count >= 2, let lo = neighbors.map(\.x).min(), let hi = neighbors.map(\.x).max(), hi - lo < 0.13 else { continue }
-                filled[i] = SIMD2((hi + lo) / 2, 0.125)
-            }
-        }
-        map = FusionLocalMap(range: map.range, knots: filled)
+        map = FusionLocalMap(range: map.range, estimates: estimates, measured: measured)
+    }
+
+    private static func supported(_ match: FusionLocalRegistration.Match, at index: Int,
+                                  by candidates: [FusionLocalRegistration.Match?]) -> Bool {
+        FusionLocalMap.neighbors[index].lazy.filter { other in
+            guard let nearby = candidates[other] else { return false }
+            return abs(nearby.depth - match.depth) <= 0.18
+        }.prefix(2).count == 2
     }
 }
 

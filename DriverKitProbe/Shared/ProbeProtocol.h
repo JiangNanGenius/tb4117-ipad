@@ -17,14 +17,25 @@ enum {
     TB4117ProbeThermalChannel = 9,
     TB4117ProbeThermalAttempt = 10,
     TB4117ResetVideoLink = 11,
+    TB4117ReadUVCDescriptor = 12,
     TB4117UserClientMethodCount,
     TB4117StreamProtocolMinimum = 2,
     TB4117ControlsProtocolMinimum = 7,
     TB4117LinkRecoveryProtocolMinimum = 8,
-    TB4117DriverProtocolVersion = 8,
+    TB4117DescriptorProtocolMinimum = 9,
+    TB4117DriverProtocolVersion = 9,
     TB4117PayloadCapacity = 65536,
     TB4117ThermalCapacity = 512 * 1024,
     TB4117VideoProfileCount = 6
+};
+
+enum {
+    TB4117DescriptorDevice = 0,
+    TB4117DescriptorUnit,
+    TB4117DescriptorSelectors,
+    TB4117DescriptorGUIDFirst,
+    TB4117DescriptorGUIDLast,
+    TB4117DescriptorResultCount
 };
 
 enum {

@@ -1,4 +1,5 @@
 #include "../Driver/ThermalXU.h"
+#include "../Driver/UVCMode.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -26,5 +27,27 @@ int main() {
     assert(version(bytes, 4, true) == Version::unrecognized);
 
     assert(knownPalette(1) && knownPalette(2) && knownPalette(22) && !knownPalette(3) && !knownPalette(23));
+    // Two valid extension units, followed by a truncated control bitmap and a video interface.
+    const uint8_t descriptors[] = {
+        9, 4, 0, 0, 0, 14, 1, 0, 0,
+        5, 0x24, 1, 0x10, 1,
+        9, 0x24, 5, 3, 1, 0, 0, 1, 3,
+        26, 0x24, 6, 10, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+        7, 0, 2, 0x1e, 0x80, 0,
+        25, 0x24, 6, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        1, 0, 1, 0x01, 0,
+        25, 0x24, 6, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        2, 0, 2, 0x01, 0,
+        9, 4, 1, 0, 1, 14, 2, 0, 0,
+        7, 5, 0x81, 2, 0, 2, 0,
+    };
+    const auto parsed = uvc::parseConfiguration(descriptors, sizeof(descriptors));
+    assert(parsed.version == 0x110 && parsed.processingUnit == 3 && parsed.processingControls == 3);
+    assert(parsed.hasThermalExtensionUnit && parsed.thermalSelectors == 0x1e && parsed.extensionUnitCount == 2);
+    assert(parsed.extensionUnits[0].id == 10 && parsed.extensionUnits[0].declaredControls == 7);
+    assert(parsed.extensionUnits[0].guidFirst == 0x0807060504030201 && parsed.extensionUnits[0].guidLast == 0x100f0e0d0c0b0a09);
+    assert(parsed.extensionUnits[0].selectors == 0x801e && parsed.extensionUnits[1].id == 11);
+    assert(parsed.hasVideoStreamingInterface && parsed.endpoint == 0x81);
     printf("Thermal XU version checks passed for zero, truncated, unknown and 2.0 responses\n");
+    printf("Cached UVC descriptor metadata and truncated extension bounds passed\n");
 }

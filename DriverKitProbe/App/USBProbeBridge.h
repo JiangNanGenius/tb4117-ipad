@@ -47,6 +47,21 @@ typedef struct {
 
 typedef struct {
     uint32_t status;
+    uint16_t deviceRevision;
+    uint16_t uvcVersion;
+    uint8_t processingUnit;
+    uint8_t processingControls;
+    uint8_t unitCount;
+    uint8_t unit;
+    uint8_t declaredControls;
+    uint8_t controlBytes;
+    uint64_t selectors;
+    uint64_t guidFirst;
+    uint64_t guidLast;
+} TB4117UVCDescriptor;
+
+typedef struct {
+    uint32_t status;
     uint32_t length;
     uint32_t retry;
 } TB4117PayloadResult;
@@ -129,6 +144,7 @@ TB4117StreamInfo TB4117Connect(uint32_t* connection);
 uint32_t TB4117RequestVideo(uint32_t connection, uint32_t startingIndex);
 uint32_t TB4117RequestVideoLinkReset(uint32_t connection);
 TB4117StreamInfo TB4117CopyVideoStatus(uint32_t connection);
+TB4117UVCDescriptor TB4117CopyUVCDescriptor(uint32_t connection, uint32_t index);
 TB4117USBRegistryInfo TB4117CheckUSBRegistry(void);
 TB4117SettingResult TB4117ReadSetting(uint32_t connection, uint32_t setting);
 TB4117SettingResult TB4117WriteSetting(uint32_t connection, uint32_t setting, uint32_t value);

@@ -125,6 +125,7 @@ enum USBPreview {
         var driver = initial
         var nextProfile: UInt32 = 0
         var committed = false
+        var copiedDescriptors = false
         var previousAttempts = recovered ? ["USB 总线复位后已连接新注册的驱动。"] : []
         var report = describe(driver)
         var failure = "无法打开 USB 视频流"
@@ -133,6 +134,11 @@ enum USBPreview {
             guard let info = await negotiateVideo(connection, profile: nextProfile, previous: driver,
                                                   attempts: previousAttempts, updates: updates) else { return nil }
             driver = info
+            if !copiedDescriptors, info.hostStatus == 0, info.configuration != 0,
+               info.protocolVersion >= UInt32(TB4117DescriptorProtocolMinimum) {
+                previousAttempts.append(contentsOf: describeUVCDescriptors(connection))
+                copiedDescriptors = true
+            }
             let connectionReport = ([describe(info)] + previousAttempts).joined(separator: "\n")
             guard info.hostStage == UInt32(TB4117HostComplete) else {
                 // Keep the last reply in the report and stop calling an unresponsive connection.
@@ -365,6 +371,10 @@ enum USBPreview {
                 if !lastDimensions.isEmpty {
                     report += "\nJPEG 尺寸 \(lastDimensions)"
                     report += " · 同包 JPEG 结束后非零尾部 \(assembler.framesWithPayloadTail) 帧 / 最长 \(assembler.largestPayloadTail) 字节"
+                    if !assembler.firstPayloadTail.isEmpty {
+                        let bytes = assembler.firstPayloadTail.map { String(format: "%02X", $0) }.joined(separator: " ")
+                        report += "\nJPEG 尾部样本 · EOI 后偏移 \(assembler.firstPayloadTailOffset) · \(bytes)"
+                    }
                 }
                 lastStats = now
                 lastReportFrames = frames
@@ -434,6 +444,24 @@ enum USBPreview {
             ProcessInfo.processInfo.operatingSystemVersionString,
             driverState
         ].joined(separator: "\n")
+    }
+
+    private static func describeUVCDescriptors(_ connection: UInt32) -> [String] {
+        let first = TB4117CopyUVCDescriptor(connection, 0)
+        guard first.status == 0 else { return [String(format: "USB 描述符读取失败 · 0x%08X", first.status)] }
+        var lines = [String(format: "USB 描述符 · bcdDevice 0x%04X · bcdUVC 0x%04X · PU %u bmControls 0x%02X",
+                            first.deviceRevision, first.uvcVersion, first.processingUnit, first.processingControls)]
+        for index in 0..<min(8, Int(first.unitCount)) {
+            let value = index == 0 ? first : TB4117CopyUVCDescriptor(connection, UInt32(index))
+            guard value.status == 0 else { break }
+            let wireGUID = [value.guidFirst, value.guidLast].flatMap { word in
+                (0..<8).map { String(format: "%02X", UInt8(truncatingIfNeeded: word >> ($0 * 8))) }
+            }.joined()
+            lines.append(String(format: "UVC XU %u · GUID 原始字节 %@ · 控制数 %u · bmControls 0x%0*llX",
+                                value.unit, wireGUID, value.declaredControls, min(8, Int(value.controlBytes)) * 2,
+                                value.selectors))
+        }
+        return lines
     }
 
     private static func describe(_ info: TB4117StreamInfo) -> String {

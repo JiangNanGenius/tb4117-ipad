@@ -581,7 +581,7 @@ private final class MetalFusion: @unchecked Sendable {
             SIMD4(Float(b), Float(d), strength, style == .highlight ? 1 : 0),
             SIMD4(Float(stepX * d / determinant), Float(-stepX * b / determinant),
                   Float(-stepY * c / determinant), Float(stepY * a / determinant)),
-            SIMD4(guided ? 1 : 0, guided ? 0.45 : 0, warp == nil ? 0 : 1, FusionLocalMap.surfaceTolerance),
+            SIMD4(guided ? 1 : 0, guided ? 0.45 : 0, warp == nil ? 0 : 1, 0),
             near.0 - base.0,
             SIMD4(near.1.x - base.1.x, near.1.y - base.1.y, 0, 0),
             SIMD4((columns - 1) / Float(rear.width), (rows - 1) / Float(rear.height), columns, rows)

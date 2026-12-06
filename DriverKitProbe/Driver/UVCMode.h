@@ -13,11 +13,21 @@ constexpr uint32_t Interval30FPS = 333333; // 100 ns units
 constexpr uint8_t KnownBulkEndpoint = 0x81;
 constexpr uint16_t LegacyControlSize = 26;
 constexpr uint16_t MaximumControlSize = 48;
+constexpr unsigned MaximumExtensionUnits = 8;
 
 struct Mode {
     uint8_t format;
     uint8_t frame;
     uint32_t interval;
+};
+
+struct ExtensionUnit {
+    uint64_t guidFirst;
+    uint64_t guidLast;
+    uint64_t selectors;
+    uint8_t id;
+    uint8_t declaredControls;
+    uint8_t controlBytes;
 };
 
 struct Descriptors {
@@ -30,6 +40,8 @@ struct Descriptors {
     uint8_t processingUnit;
     uint8_t processingControls;
     uint8_t thermalSelectors;
+    uint8_t extensionUnitCount;
+    ExtensionUnit extensionUnits[MaximumExtensionUnits];
     bool hasThermalExtensionUnit;
     bool hasVideoStreamingInterface;
 };
@@ -40,6 +52,10 @@ inline uint16_t readLE16(const uint8_t* bytes) {
 
 inline uint32_t readLE32(const uint8_t* bytes) {
     return readLE16(bytes) | (static_cast<uint32_t>(readLE16(bytes + 2)) << 16);
+}
+
+inline uint64_t readLE64(const uint8_t* bytes) {
+    return readLE32(bytes) | (static_cast<uint64_t>(readLE32(bytes + 4)) << 32);
 }
 
 inline void writeLE32(uint8_t* bytes, uint32_t value) {
@@ -119,12 +135,24 @@ inline Descriptors parseConfiguration(const uint8_t* bytes, size_t length) {
                 result.processingUnit = descriptor[3];
                 result.processingControls = descriptor[8];
             }
-            if (size >= 24 && descriptor[2] == 6 && descriptor[3] == ThermalExtensionUnit) {
+            if (size >= 24 && descriptor[2] == 6) {
                 const size_t controlSizeOffset = 22 + descriptor[21];
                 if (controlSizeOffset < size && descriptor[controlSizeOffset] > 0 &&
                     descriptor[controlSizeOffset] < size - controlSizeOffset - 1) {
-                    result.hasThermalExtensionUnit = true;
-                    result.thermalSelectors = descriptor[controlSizeOffset + 1];
+                    const uint8_t maskSize = descriptor[controlSizeOffset];
+                    const auto* mask = descriptor + controlSizeOffset + 1;
+                    if (result.extensionUnitCount < MaximumExtensionUnits) {
+                        auto& unit = result.extensionUnits[result.extensionUnitCount++];
+                        unit = {readLE64(descriptor + 4), readLE64(descriptor + 12), 0,
+                                descriptor[3], descriptor[20], maskSize};
+                        for (unsigned byte = 0; byte < maskSize && byte < sizeof(unit.selectors); ++byte) {
+                            unit.selectors |= static_cast<uint64_t>(mask[byte]) << (8 * byte);
+                        }
+                    }
+                    if (descriptor[3] == ThermalExtensionUnit) {
+                        result.hasThermalExtensionUnit = true;
+                        result.thermalSelectors = mask[0];
+                    }
                 }
             }
         }

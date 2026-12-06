@@ -10,6 +10,7 @@ struct FusionRegistrationTest {
         let range = FusionRegistrationRange(far: far, near: near, fallbackDepth: 0)!
         let crop = FusionCrop.fitted(to: range, retaining: nil)!
         precondition(FusionCrop.contains(crop, in: FusionTransform(near)) && FusionCrop.contains(crop, in: FusionTransform(far)))
+        verifyContinuousRegistration(range, crop: crop)
         func sceneFit(_ depth: Double) -> FusionTransform {
             FusionTransform(FusionCalibration(rear: far.rear, thermal: far.thermal, scale: far.scale, rotation: far.rotation,
                                                x: far.x + (near.x - far.x) * depth, y: far.y + (near.y - far.y) * depth,
@@ -87,5 +88,38 @@ struct FusionRegistrationTest {
         let existing = FusionDistanceProfile(near: stored.near, far: stored.far)
         precondition(FusionDistanceProfile.parse(existing.code!)?.matches(rear: far.rear, thermal: far.thermal, cameraID: "wide") == true)
         print("Stable crop, low texture, temporal confirmation, sensor coordinates and saved calibration passed")
+    }
+
+    private static func verifyContinuousRegistration(_ range: FusionRegistrationRange, crop: CGRect) {
+        let columns = FusionLocalMap.columns
+        var single = [FusionLocalRegistration.Match?](repeating: nil, count: FusionLocalMap.count)
+        single[8 * columns + 13] = .init(depth: 1, confidence: 1)
+        var tracker = FusionLocalTracker(range: range)
+        tracker.observe(single)
+        tracker.observe(single)
+        precondition(tracker.map == FusionLocalMap(range: range), "An isolated match must not move a block")
+
+        let estimates = (0..<FusionLocalMap.count).map { index in
+            SIMD2<Float>(index % columns < 13 ? 0 : 1, 1)
+        }
+        let map = FusionLocalMap(range: range, estimates: estimates,
+                                 measured: [Bool](repeating: true, count: FusionLocalMap.count))
+        let far = FusionTransform(range.far)
+        for y in stride(from: crop.minY + 4, to: crop.maxY - 4, by: 17) {
+            for x in stride(from: crop.minX + 4, to: crop.maxX - 4, by: 1) {
+                let point = CGPoint(x: x, y: y)
+                let sensor = map.sensor(at: point)
+                let left = far.project(sensor)
+                let right = far.project(map.sensor(at: CGPoint(x: x + 1, y: y)))
+                precondition(right.x > left.x && right.x - left.x < 4, "Local registration must not jump or fold")
+                if Int(x) % 11 == 0, Int(y) % 3 == 0 {
+                    guard let back = map.visible(at: sensor, in: crop) else {
+                        preconditionFailure("The thermal cursor must project back into the same crop")
+                    }
+                    precondition(hypot(back.x - x, back.y - y) < 0.1)
+                }
+            }
+        }
+        print("Isolated match, continuous registration, and inverse measurement coordinates passed")
     }
 }

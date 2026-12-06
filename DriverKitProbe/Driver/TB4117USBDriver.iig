@@ -14,6 +14,7 @@ public:
     kern_return_t StartVideo(unsigned startingIndex) LOCALONLY;
     kern_return_t RequestVideoLinkReset() LOCALONLY;
     void CopyVideoStatus(uint64_t* output) LOCALONLY;
+    kern_return_t CopyUVCDescriptor(uint64_t index, uint64_t* output) LOCALONLY;
     kern_return_t ReadPayload(void* output, uint32_t* length) LOCALONLY;
     kern_return_t CameraSetting(uint64_t setting, uint64_t request, uint64_t* value) LOCALONLY;
     void ReadWriteCameraSetting(uint64_t setting, uint64_t request, uint64_t* output) LOCALONLY;

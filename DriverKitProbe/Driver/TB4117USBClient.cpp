@@ -140,6 +140,14 @@ kern_return_t TB4117USBClient::ExternalMethod(uint64_t selector,
             .checkScalarOutputCount = 0,
             .checkStructureOutputSize = 0,
         },
+        {
+            .function = &TB4117USBClient::SendUVCDescriptor,
+            .checkCompletionExists = false,
+            .checkScalarInputCount = 1,
+            .checkStructureInputSize = 0,
+            .checkScalarOutputCount = TB4117DescriptorResultCount,
+            .checkStructureOutputSize = 0,
+        },
     };
     static_assert(sizeof(methods) / sizeof(methods[0]) == TB4117UserClientMethodCount);
     if (arguments == nullptr || selector >= TB4117UserClientMethodCount) {
@@ -172,6 +180,13 @@ kern_return_t TB4117USBClient::ResetVideoLink(OSObject* target, void*, IOUserCli
     auto* client = OSDynamicCast(TB4117USBClient, target);
     if (client == nullptr || client->ivars->driver == nullptr) return kIOReturnBadArgument;
     return client->ivars->driver->RequestVideoLinkReset();
+}
+
+kern_return_t TB4117USBClient::SendUVCDescriptor(OSObject* target, void*, IOUserClientMethodArguments* arguments) {
+    auto* client = OSDynamicCast(TB4117USBClient, target);
+    if (client == nullptr || client->ivars->driver == nullptr || arguments->scalarInput == nullptr ||
+        arguments->scalarOutput == nullptr) return kIOReturnBadArgument;
+    return client->ivars->driver->CopyUVCDescriptor(arguments->scalarInput[0], arguments->scalarOutput);
 }
 
 kern_return_t TB4117USBClient::HandleCameraSetting(OSObject* target, void*,

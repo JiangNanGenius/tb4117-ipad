@@ -176,6 +176,23 @@ TB4117StreamInfo TB4117CopyVideoStatus(uint32_t connection) {
     return result;
 }
 
+TB4117UVCDescriptor TB4117CopyUVCDescriptor(uint32_t connection, uint32_t index) {
+    const uint64_t input = index;
+    uint64_t values[TB4117DescriptorResultCount] = {0};
+    uint32_t count = TB4117DescriptorResultCount;
+    const kern_return_t status = IOConnectCallScalarMethod(connection, TB4117ReadUVCDescriptor, &input, 1, values, &count);
+    if (status != KERN_SUCCESS || count != TB4117DescriptorResultCount) {
+        return (TB4117UVCDescriptor){.status = (uint32_t)(status != KERN_SUCCESS ? status : kIOReturnUnderrun)};
+    }
+    const uint64_t device = values[TB4117DescriptorDevice], unit = values[TB4117DescriptorUnit];
+    return (TB4117UVCDescriptor){.deviceRevision = (uint16_t)device, .uvcVersion = (uint16_t)(device >> 16),
+        .processingUnit = (uint8_t)(device >> 32), .processingControls = (uint8_t)(device >> 40),
+        .unitCount = (uint8_t)(device >> 48), .unit = (uint8_t)unit,
+        .declaredControls = (uint8_t)(unit >> 8), .controlBytes = (uint8_t)(unit >> 16),
+        .selectors = values[TB4117DescriptorSelectors], .guidFirst = values[TB4117DescriptorGUIDFirst],
+        .guidLast = values[TB4117DescriptorGUIDLast]};
+}
+
 static uint32_t controlDriverStatus(uint32_t connection) {
     // An older extension can stay loaded across an IPA update. Reading this status
     // only copies driver state and cannot start the previous USB control handshake.
