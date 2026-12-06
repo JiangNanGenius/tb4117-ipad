@@ -17,7 +17,6 @@ enum USBPreview {
         var frameArrival: ContinuousClock.Instant?
         var frameTime: Double?
         var osd: ThermalOSD?
-        var snapshot: ThermalSnapshot?
         var snapshotMode = false
         var finished = false
     }
@@ -104,22 +103,8 @@ enum USBPreview {
         }
         guard !Task.isCancelled else { return }
 
-        if committed {
-            updates.yield(Update(report: report, message: "正在尝试读取测温快照…"))
-            let read = await readSnapshot(connection)
-            guard !Task.isCancelled else { return }
-            report += "\n" + read.report
-            if let snapshot = read.snapshot, let image = read.image {
-                updates.yield(Update(image: image, report: report,
-                                     message: "实时流暂不可用，已显示测温快照。",
-                                     osd: ThermalOSD.extract(from: image), snapshot: snapshot,
-                                     snapshotMode: true, finished: true))
-            } else {
-                updates.yield(Update(report: report, message: failure, snapshotMode: true, finished: true))
-            }
-        } else {
-            updates.yield(Update(report: report, message: failure, finished: true))
-        }
+        // Taking a radiometric snapshot sends device commands. Leave it to an explicit capture.
+        updates.yield(Update(report: report, message: failure, snapshotMode: committed, finished: true))
     }
 
     private static func negotiateVideo(
@@ -326,7 +311,11 @@ enum USBPreview {
             }
 
             if lastFrame.duration(to: now) >= .seconds(frames == 0 ? 4 : 6) {
-                let state = payloads == 0 ? "未收到 USB 视频载荷" : "未收到可解码的 JPEG 帧"
+                let state = if result.status == waitTimedOut, frames > 0 {
+                    "USB 视频读取超时，请拔插 TB‑4117 后重试。"
+                } else {
+                    payloads == 0 ? "未收到 USB 视频载荷" : "未收到可解码的 JPEG 帧"
+                }
                 return VideoAttempt(report: report, message: state, frames: frames, payloads: payloads)
             }
             if let image {

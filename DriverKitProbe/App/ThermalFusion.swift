@@ -208,7 +208,7 @@ struct ThermalCamera: View {
     private var rearRequest: Int? { active && (calibrating || mode == .rear || wantsFusion) ? rearRefresh : nil }
     private var temperaturePolling: TemperaturePolling? {
         guard presentingLive, mode != .rear, session.phase == .live, !session.capturing,
-              deviceControls.operation == nil else { return nil }
+              deviceControls.channel?.status == 0, deviceControls.operation == nil else { return nil }
         let mask = (showCenterTemperature ? UInt32(TB4117MeasureCenter) : 0) |
             (markHotspot ? UInt32(TB4117MeasureMaximum) : 0)
         return mask == 0 ? nil : TemperaturePolling(preview: session.previewRequest, mask: mask)
@@ -799,6 +799,9 @@ struct ThermalCamera: View {
                 Divider()
                 Toggle("中心温", isOn: $showCenterTemperature).accessibilityIdentifier("camera.center-toggle")
                 Toggle("最高温", isOn: $markHotspot).accessibilityIdentifier("camera.maximum-toggle")
+                if showCenterTemperature || markHotspot, deviceControls.channel?.status != 0 {
+                    Text("在「模组」读取控制通道后显示实测温度。").font(.footnote).foregroundStyle(ThermalTheme.muted)
+                }
                 Picker("热像方向", selection: $orientation) {
                     ForEach(ThermalOrientation.allCases, id: \.self) { Text($0.title).tag($0) }
                 }

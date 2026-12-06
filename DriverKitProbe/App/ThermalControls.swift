@@ -95,38 +95,21 @@ final class ThermalControlModel {
         return palette.value == 1 ? 1 : (palette.value == 2 ? -1 : 0)
     }
 
-    func prepareChannel() {
-        guard channel == nil else { return }
-        perform("正在检测模组控制通道…") {
-            var connection: UInt32 = 0
-            let driver = TB4117Connect(&connection)
-            defer { TB4117Close(connection) }
-            guard driver.hostStatus == 0 else {
-                return (Self.channelError(driver.hostStatus), Self.connectionError(driver.hostStatus), [String]())
-            }
-            let probe = await Self.probeChannel(connection, retry: false)
-            let palette = await Self.request(connection, field: .palette)
-            return (probe, palette, Self.controlAttempts(connection))
-        } complete: { probe, palette, attempts in
-            self.channel = probe
-            self.channelAttempts = attempts
-            self.store(.palette, palette)
-        }
-    }
-
     var report: String {
-        var lines = CameraField.allCases.compactMap { field in
-            values[field].map { Self.describe(field, $0) }
+        guard let channel else { return "模组控制 · 等待手动读取" }
+        if channel.stage == UInt32(TB4117SnapshotLegacy) {
+            return "模组控制 · 请拔插 TB‑4117 以加载新版驱动"
         }
-        if let channel {
+        var lines: [String] = []
+        if channel.flags != 0 {
             let declared = channel.flags & UInt32(TB4117ChannelDeclaredUnit) != 0 ? "描述符已列出" : "描述符未列出"
             let route = channel.flags & UInt32(TB4117ChannelInterfaceTransport) != 0 ? "控制接口" : "设备端点"
             let attempted = channel.flags & UInt32(TB4117ChannelTriedInterface) != 0 ? " · 已尝试控制接口" : ""
             let stage = channel.stage == UInt32(TB4117SnapshotCheckVersion) ? "GET_CUR" : "GET_LEN"
             let strategy = channel.flags & UInt32(TB4117ChannelLegacy) != 0 ? "Uvc10" : (channel.status == 0 ? "Uvc20" : "待识别")
-            lines.insert(String(format: "模组控制 %@ · %@ · %@%@ · wIndex 0x%04X · %@ sel4 · 请求 %u 回包 %u 声明 %u · 版本 0x%08X · 首次 0x%08X 最终 0x%08X",
+            lines.append(String(format: "模组控制 %@ · %@ · %@%@ · wIndex 0x%04X · %@ sel4 · 请求 %u 回包 %u 声明 %u · 版本 0x%08X · 首次 0x%08X 最终 0x%08X",
                                 strategy, declared, route, attempted, channel.index, stage, channel.requested, channel.received,
-                                channel.length, channel.version, channel.firstStatus, channel.status), at: 0)
+                                channel.length, channel.version, channel.firstStatus, channel.status))
             if channel.flags & UInt32(TB4117ChannelWireDetails) != 0 {
                 var phases: [String] = []
                 if channel.flags & UInt32(TB4117ChannelTriedBeforeCommit) != 0 { phases.append("COMMIT 前") }
@@ -134,12 +117,17 @@ final class ThermalControlModel {
                 if channel.flags & UInt32(TB4117ChannelTriedWhileStreaming) != 0 { phases.append("出帧后") }
                 let versionRead = channel.versionRequested == 0 ? "GET_CUR 未发送" :
                     String(format: "GET_CUR %u/%u 字节 · USB 0x%08X", channel.versionReceived, channel.versionRequested, channel.versionStatus)
-                lines.insert(String(format: "握手时机 %@ · VC 打开 0x%08X · GET_LEN USB 0x%08X · %@",
-                                    phases.joined(separator: "、"), channel.interfaceStatus, channel.lengthStatus, versionRead), at: 1)
+                lines.append(String(format: "握手时机 %@ · VC 打开 0x%08X · GET_LEN USB 0x%08X · %@",
+                                    phases.joined(separator: "、"), channel.interfaceStatus, channel.lengthStatus, versionRead))
             }
-            if channel.flags & UInt32(TB4117ChannelVerifiedVideoReply) != 0 { lines.insert("视频 PROBE 回包已验证", at: 2) }
-            lines.insert(contentsOf: channelAttempts, at: min(3, lines.count))
+            if channel.flags & UInt32(TB4117ChannelVerifiedVideoReply) != 0 { lines.append("视频 PROBE 回包已验证") }
+            lines.append(contentsOf: channelAttempts)
+        } else {
+            lines.append(String(format: "模组控制 · 0x%08X", channel.status))
         }
+        lines.append(contentsOf: CameraField.allCases.compactMap { field in
+            values[field].map { Self.describe(field, $0) }
+        })
         return lines.joined(separator: "\n")
     }
 
@@ -154,30 +142,26 @@ final class ThermalControlModel {
         channelAttempts = []
     }
 
-    func load() { load(retryChannel: true) }
-
-    fileprivate func loadOnAppear() { load(retryChannel: false) }
-
-    private func load(retryChannel: Bool) {
-        perform("正在读取模组设置…", clearNotice: retryChannel) {
+    func load() {
+        perform("正在读取模组设置…") {
             var connection: UInt32 = 0
             let driver = TB4117Connect(&connection)
             defer { TB4117Close(connection) }
-            let probe = driver.hostStatus == 0 ? await Self.probeChannel(connection, retry: retryChannel) :
+            let probe = driver.hostStatus == 0 ? await Self.probeChannel(connection) :
                 Self.channelError(driver.hostStatus)
             var readings: [(CameraField, TB4117ControlResult)] = []
-            for field in CameraField.allCases {
-                let result = if driver.hostStatus == 0 {
-                    await Self.request(connection, field: field)
-                } else {
-                    Self.connectionError(driver.hostStatus)
+            if probe.status == 0 {
+                for field in CameraField.allCases {
+                    let result = await Self.request(connection, field: field)
+                    readings.append((field, result))
                 }
-                readings.append((field, result))
             }
-            return (probe, readings, driver.hostStatus == 0 ? Self.controlAttempts(connection) : [])
+            let attempts = probe.flags & UInt32(TB4117ChannelWireDetails) != 0 ? Self.controlAttempts(connection) : []
+            return (probe, readings, attempts)
         } complete: { probe, readings, attempts in
             self.channel = probe
             self.channelAttempts = attempts
+            self.values.removeAll()
             for (field, result) in readings { self.store(field, result) }
         }
     }
@@ -211,11 +195,11 @@ final class ThermalControlModel {
         }
     }
 
-    private func perform<Value: Sendable>(_ description: String, clearNotice: Bool = true,
+    private func perform<Value: Sendable>(_ description: String,
                                           work: @escaping @Sendable () async -> Value,
                                           complete: @escaping (Value) -> Void) {
         guard operation == nil else { return }
-        if clearNotice { notice = nil }
+        notice = nil
         operation = description
         let current = generation
         Task {
@@ -239,12 +223,11 @@ final class ThermalControlModel {
         return result
     }
 
-    private nonisolated static func probeChannel(_ connection: UInt32, retry: Bool) async -> TB4117ChannelDiagnostics {
-        let request: UInt32 = retry ? 1 : 0
-        let result = TB4117CheckThermalChannel(connection, request)
+    private nonisolated static func probeChannel(_ connection: UInt32) async -> TB4117ChannelDiagnostics {
+        let result = TB4117CheckThermalChannel(connection, 1)
         guard result.status == 0xE00002D5 else { return result }
         try? await Task.sleep(for: .milliseconds(100))
-        return TB4117CheckThermalChannel(connection, request)
+        return TB4117CheckThermalChannel(connection, 1)
     }
 
     private nonisolated static func controlAttempts(_ connection: UInt32) -> [String] {
@@ -312,7 +295,10 @@ final class ThermalControlModel {
     }
 
     fileprivate func statusLabel(_ field: CameraField) -> String {
-        guard let result = values[field] else { return operation == nil ? "等待读取" : "读取中" }
+        guard let result = values[field] else {
+            if operation != nil { return "读取中" }
+            return channel == nil ? "等待读取" : "暂不可用"
+        }
         if result.status == 0, result.writable == UInt32(TB4117WriteOnly) { return "当前值待核实" }
         if result.status == 0 { return result.writable == 0 ? "模组只读 · \(result.value)" : "" }
         return "\(Self.stage(result)) · \(String(format: "0x%08X", result.status))"
@@ -329,7 +315,6 @@ struct ThermalControls: View {
     @State private var more = false
 
     private var canEdit: Bool { deviceReady && !busy && !recording && model.operation == nil }
-    private var needsSettings: Bool { canEdit && model.values[.brightness] == nil }
 
     var body: some View {
         ScrollView {
@@ -337,14 +322,18 @@ struct ThermalControls: View {
                 HStack {
                     ThermalPanelTitle(title: "模组调参", symbol: "slider.horizontal.3")
                     Spacer()
-                    Button("重读", systemImage: "arrow.clockwise", action: model.load)
+                    Button(model.channel == nil ? "读取模组" : "重读", systemImage: "arrow.clockwise", action: model.load)
                         .buttonStyle(ThermalActionStyle()).disabled(!canEdit)
                 }
                 if !deviceReady {
                     Text("连接 TB‑4117 后读取模组参数。").foregroundStyle(ThermalTheme.muted)
+                } else if model.channel?.stage == UInt32(TB4117SnapshotLegacy) {
+                    Text("请拔插 TB‑4117 以加载新版驱动。").font(.footnote).foregroundStyle(ThermalTheme.muted)
                 } else if let channel = model.channel, channel.status != 0 {
                     Text("模组控制通道暂不可用。成像风格页仍可调整取景亮度、对比度和配色。")
                         .font(.footnote).foregroundStyle(ThermalTheme.muted)
+                } else if model.channel == nil {
+                    Text("画面出现后，点「读取模组」检查可调参数。").font(.footnote).foregroundStyle(ThermalTheme.muted)
                 }
                 if let operation = model.operation { ProgressView(operation).font(.footnote) }
                 if let notice = model.notice { ThermalNotice(message: notice.text, isError: notice.isError) }
@@ -371,9 +360,6 @@ struct ThermalControls: View {
         }
         .frame(idealWidth: 410, minHeight: 300, idealHeight: 475)
         .background(ThermalTheme.canvas)
-        .task(id: needsSettings) {
-            if needsSettings { model.loadOnAppear() }
-        }
         .scrollDismissesKeyboard(.interactively)
     }
 

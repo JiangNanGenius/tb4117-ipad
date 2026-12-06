@@ -170,6 +170,14 @@ TB4117StreamInfo TB4117CopyVideoStatus(uint32_t connection) {
     return result;
 }
 
+static uint32_t controlDriverStatus(uint32_t connection) {
+    // An older extension can stay loaded across an IPA update. Reading this status
+    // only copies driver state and cannot start the previous USB control handshake.
+    const TB4117StreamInfo driver = TB4117CopyVideoStatus(connection);
+    if (driver.hostStatus != 0) return driver.hostStatus;
+    return driver.protocolVersion >= TB4117ControlsProtocolMinimum ? 0 : (uint32_t)kIOReturnUnsupported;
+}
+
 static TB4117PayloadResult readPayload(uint32_t connection, uint32_t selector, void* bytes, size_t capacity) {
     if (bytes == NULL) {
         return (TB4117PayloadResult){.status = (uint32_t)kIOReturnBadArgument};
@@ -203,18 +211,16 @@ TB4117SnapshotResult TB4117ReadThermal(uint32_t connection, void* bytes, size_t 
         result.status = (uint32_t)kIOReturnBadArgument;
         return result;
     }
+    result.status = controlDriverStatus(connection);
+    if (result.status != 0) {
+        if (result.status == (uint32_t)kIOReturnUnsupported) result.stage = TB4117SnapshotLegacy;
+        return result;
+    }
     uint64_t values[TB4117SnapshotResultCount] = {0};
     uint32_t count = TB4117SnapshotResultCount;
     size_t outputSize = capacity;
     const kern_return_t status = IOConnectCallMethod(connection, TB4117CaptureThermalDetailed,
                                                      NULL, 0, NULL, 0, values, &count, bytes, &outputSize);
-    if (status == kIOReturnUnsupported) {
-        const TB4117PayloadResult legacy = readPayload(connection, TB4117CaptureThermal, bytes, capacity);
-        result.stage = TB4117SnapshotLegacy;
-        result.status = legacy.status;
-        result.length = legacy.length;
-        return result;
-    }
     if (status != KERN_SUCCESS) {
         result.status = (uint32_t)status;
         return result;
@@ -233,6 +239,8 @@ TB4117SnapshotResult TB4117ReadThermal(uint32_t connection, void* bytes, size_t 
 }
 
 static TB4117SettingResult cameraSetting(uint32_t connection, uint32_t setting, uint64_t request) {
+    const uint32_t driverStatus = controlDriverStatus(connection);
+    if (driverStatus != 0) return (TB4117SettingResult){.status = driverStatus};
     const uint64_t input[] = {setting, request};
     uint64_t output = 0;
     uint32_t count = 1;
@@ -252,16 +260,20 @@ TB4117SettingResult TB4117WriteSetting(uint32_t connection, uint32_t setting, ui
 }
 
 TB4117ControlResult TB4117ProbeControl(uint32_t connection, uint32_t setting, int32_t value, uint32_t transport) {
+    TB4117ControlResult result = {.status = controlDriverStatus(connection), .deviceError = UINT32_MAX};
+    if (result.status != 0) {
+        if (result.status == (uint32_t)kIOReturnUnsupported) result.stage = TB4117ControlOldDriver;
+        return result;
+    }
     const uint64_t command = transport ? ((uint64_t)transport << 32) | (uint32_t)value : UINT64_MAX;
     const uint64_t input[] = {setting, command};
     uint64_t output[TB4117ControlResultCount] = {0};
     uint32_t count = TB4117ControlResultCount;
     const kern_return_t status = IOConnectCallScalarMethod(connection, TB4117CameraSettingDetailed, input, 2,
                                                           output, &count);
-    TB4117ControlResult result = {.status = (uint32_t)status, .deviceError = UINT32_MAX};
     if (status != KERN_SUCCESS || count != TB4117ControlResultCount) {
         if (status == kIOReturnUnsupported) result.stage = TB4117ControlOldDriver;
-        if (status == KERN_SUCCESS) result.status = (uint32_t)kIOReturnUnderrun;
+        result.status = (uint32_t)(status != KERN_SUCCESS ? status : kIOReturnUnderrun);
         return result;
     }
     result.status = (uint32_t)output[TB4117ControlStatus];
@@ -279,6 +291,8 @@ TB4117ControlResult TB4117ProbeControl(uint32_t connection, uint32_t setting, in
 }
 
 TB4117HotspotResult TB4117QueryHotspot(uint32_t connection) {
+    const uint32_t driverStatus = controlDriverStatus(connection);
+    if (driverStatus != 0) return (TB4117HotspotResult){.status = driverStatus};
     uint32_t count = TB4117HotspotResultCount;
     uint64_t values[TB4117HotspotResultCount] = {0};
     kern_return_t status = IOConnectCallScalarMethod(connection, TB4117ReadHotspot, NULL, 0, values, &count);
@@ -294,6 +308,8 @@ TB4117HotspotResult TB4117QueryHotspot(uint32_t connection) {
 }
 
 TB4117TemperatureResult TB4117QueryTemperatures(uint32_t connection, uint32_t mask) {
+    const uint32_t driverStatus = controlDriverStatus(connection);
+    if (driverStatus != 0) return (TB4117TemperatureResult){.status = driverStatus};
     uint64_t request = mask;
     uint64_t values[TB4117TemperatureResultCount] = {0};
     uint32_t count = TB4117TemperatureResultCount;
@@ -323,6 +339,11 @@ void TB4117Close(uint32_t connection) {
 }
 
 TB4117ChannelDiagnostics TB4117CheckThermalChannel(uint32_t connection, uint32_t retry) {
+    const uint32_t driverStatus = controlDriverStatus(connection);
+    if (driverStatus != 0) {
+        return (TB4117ChannelDiagnostics){.status = driverStatus,
+            .stage = driverStatus == (uint32_t)kIOReturnUnsupported ? TB4117SnapshotLegacy : TB4117SnapshotClient};
+    }
     uint64_t argument = retry ? 1 : 0;
     uint32_t count = TB4117ChannelResultCount;
     uint64_t values[TB4117ChannelResultCount] = {0};

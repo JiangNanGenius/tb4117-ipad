@@ -132,9 +132,6 @@ struct ThermalWorkspace: View {
         .task(id: session.previewRequest) {
             if let request = session.previewRequest { await session.runPreview(request) }
         }
-        .task(id: session.phase == .live) {
-            if session.phase == .live { controls.prepareChannel() }
-        }
         .task(id: scenePhase == .active && thermalEnabled) {
             if scenePhase == .active && thermalEnabled { await followUSBDevice() }
         }
@@ -477,11 +474,7 @@ final class ThermalSession {
             if let text = update.report, report != text { report = text }
             if let stateMessage = update.message, message != stateMessage { message = stateMessage }
             if let fps = update.framesPerSecond { framesPerSecond = fps }
-            if let snapshot = update.snapshot, let image = update.image {
-                capture = Capture(data: snapshot, image: image, osd: update.osd)
-                selectedPoint = nil
-                captureError = nil
-            } else if let image = update.image {
+            if let image = update.image {
                 liveFrame = image
                 liveFrameArrival = update.frameArrival
                 liveFrameTime = update.frameTime
