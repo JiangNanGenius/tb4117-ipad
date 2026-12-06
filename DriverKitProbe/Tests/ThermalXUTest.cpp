@@ -173,8 +173,81 @@ static void verifyImageReadback() {
     printf("Legacy brightness readback and palette validation passed\n");
 }
 
+static void verifyMeasurementControls() {
+    using namespace thermalxu;
+    const auto mode = legacyBlock(TB4117MeasurementMode);
+    const uint8_t stored[] = {0, 2, 0};
+    uint32_t value = 0;
+    assert(mode.wireSize == sizeof(stored) && blockValue(mode, stored, sizeof(stored), value) && value == 2);
+    uint8_t packet[LegacyHeaderSize + LegacyBlockCapacity]{};
+    assert(editLegacyBlock(mode, stored, sizeof(stored), 3, packet));
+    const uint8_t expected[] = {3, 0x88, 2, 1, 2, 1};
+    assert(memcmp(packet, expected, sizeof(expected)) == 0);
+    assert(blockValue(mode, packet + LegacyHeaderSize, sizeof(stored), value) && value == 3);
+    assert(writeMeasurementMode(packet + LegacyHeaderSize, sizeof(stored), 1));
+    assert(packet[3] == 1 && packet[4] == 1 && packet[5] == 0);
+    assert(!editLegacyBlock(mode, stored, 2, 1, packet));
+    assert(!editLegacyBlock(mode, stored, sizeof(stored), 0, packet));
+    assert(!editLegacyBlock(mode, stored, sizeof(stored), 4, packet));
+    const uint8_t invalidFlag[] = {0, 1, 3};
+    assert(!validatedBlock(mode, invalidFlag, sizeof(invalidFlag)));
+
+    Region area{40, 45, 60, 80};
+    uint8_t command[RegionRequestSize]{};
+    assert(regionRequest(&area, 1, command));
+    assert(command[0] == 1 && command[10] == 0 && command[13] == 1 && command[14] == 1 && command[15] == 1);
+    assert(fieldValue(command + 16, 4) == 40 && fieldValue(command + 20, 4) == 45);
+    assert(fieldValue(command + 24, 4) == 60 && fieldValue(command + 28, 4) == 80);
+    const Region invalidRegion{479, 0, 2, 1};
+    uint8_t ignored[RegionRequestSize];
+    assert(!regionRequest(&invalidRegion, 1, ignored));
+
+    uint8_t legacyPacket[LegacyHeaderSize + RegionRequestSize] = {3, 0, 10};
+    memcpy(legacyPacket + LegacyHeaderSize, command, sizeof(command));
+    uint8_t body[RegionResultSize]{};
+    body[26] = 1;
+    setFieldValue(body + 27, 4, static_cast<uint32_t>(-37));
+    setFieldValue(body + 39, 4, 58);
+    setFieldValue(body + 43, 4, 50);
+    unsigned phase = 0;
+    const auto transfer = [&](uint8_t type, uint8_t request, uint16_t selector, uint8_t* bytes,
+                              uint16_t size, uint16_t& transferred) {
+        assert(selector == 0x0300 && (phase < 2 ? request == 0x85 : request == 0x81));
+        if (phase++ % 2 == 0) {
+            assert(type == 0x21 && size == sizeof(legacyPacket) && memcmp(bytes + 3, command, sizeof(command)) == 0);
+        } else {
+            const uint8_t header[] = {3, 0, 10};
+            memcpy(bytes, header, sizeof(header));
+            if (request == 0x85) {
+                assert(size == 7);
+                const uint8_t length[] = {0, 0, 0, RegionResultSize + LegacyHeaderSize};
+                memcpy(bytes + 3, length, sizeof(length));
+            } else {
+                assert(size == RegionResultSize + LegacyHeaderSize);
+                memcpy(bytes + 3, body, sizeof(body));
+            }
+        }
+        transferred = size;
+        return 0;
+    };
+    uint8_t count[4]{};
+    uint16_t actual = 0;
+    assert(exchangeLegacy(3, 0x85, legacyPacket, sizeof(legacyPacket), count, sizeof(count), actual, -1, transfer) == 0);
+    assert(actual == sizeof(count) && count[3] == RegionResultSize + LegacyHeaderSize);
+    uint8_t reply[RegionResultSize]{};
+    assert(exchangeLegacy(3, 0x81, legacyPacket, sizeof(legacyPacket), reply, sizeof(reply), actual, -1, transfer) == 0);
+    RegionReading reading{};
+    assert(phase == 4 && regionReading(area, 0, reply, actual, reading));
+    assert(reading.x == 58 && reading.y == 50 && reading.tenths == static_cast<uint32_t>(-37));
+    assert(!regionReading(area, 0, reply, 46, reading));
+    setFieldValue(reply + 39, 4, 100);
+    assert(!regionReading(area, 0, reply, actual, reading));
+    printf("Read-modify-write measurement modes and Android-style region queries passed\n");
+}
+
 int main() {
     using namespace thermalxu;
+    verifyMeasurementControls();
     uint8_t bytes[4]{};
     markReceive(bytes, sizeof(bytes));
     assert(version(bytes, sizeof(bytes), received(bytes, sizeof(bytes))) == Version::incomplete);

@@ -19,6 +19,7 @@ enum {
     TB4117ResetVideoLink = 11,
     TB4117ReadUVCDescriptor = 12,
     TB4117RunMaintenance = 13,
+    TB4117ReadRegion = 14,
     TB4117UserClientMethodCount,
     TB4117StreamProtocolMinimum = 2,
     TB4117ControlsProtocolMinimum = 7,
@@ -26,7 +27,8 @@ enum {
     TB4117DescriptorProtocolMinimum = 9,
     TB4117MaintenanceProtocolMinimum = 11,
     TB4117SettingsProtocolMinimum = 12,
-    TB4117DriverProtocolVersion = 12,
+    TB4117MeasurementProtocolMinimum = 13,
+    TB4117DriverProtocolVersion = 13,
     TB4117PayloadCapacity = 65536,
     TB4117ThermalCapacity = 512 * 1024,
     TB4117VideoProfileCount = 6
@@ -136,6 +138,7 @@ enum {
     TB4117OverlayAlarmColor,
     TB4117Emissivity,
     TB4117TemperatureRange,
+    TB4117MeasurementMode,
     TB4117SettingCount
 };
 

@@ -1,5 +1,39 @@
 import Foundation
 
+enum ThermalSamplingMode: String, CaseIterable, Sendable {
+    case point = "点"
+    case line = "线"
+    case area = "区域"
+    case full = "全画面"
+
+    var instruction: String {
+        switch self {
+        case .point: "点按热像读取该处温度。"
+        case .line: "在热像上拖出一条测温线。"
+        case .area: "在热像上拖出测温区域。"
+        case .full: "统计本次快照的全部有效测温点。"
+        }
+    }
+}
+
+struct ThermalSampleSelection: Equatable, Sendable {
+    let start: FusionPixel
+    let end: FusionPixel
+
+    init(_ start: FusionPixel, _ end: FusionPixel? = nil) {
+        self.start = start
+        self.end = end ?? start
+    }
+}
+
+struct ThermalStatistics: Equatable, Sendable {
+    let minimum: Float
+    let average: Float
+    let maximum: Float
+    let hottest: FusionPixel
+    let count: Int
+}
+
 struct ThermalSnapshot: Sendable {
     let jpeg: Data
     let width: Int
@@ -9,6 +43,7 @@ struct ThermalSnapshot: Sendable {
     let maximum: Float
     let average: Float
     let maximumPixel: FusionPixel
+    private let validCount: Int
 
     init?(payload: Data) {
         guard payload.count >= 27, payload[payload.startIndex] == 1 else { return nil }
@@ -57,12 +92,58 @@ struct ThermalSnapshot: Sendable {
         self.maximum = high
         self.maximumPixel = FusionPixel(x: highIndex % width, y: highIndex / width)
         self.average = Float(sum / Double(valid))
+        self.validCount = valid
     }
 
     func sample(x: Int, y: Int) -> Float? {
         guard (0..<width).contains(x), (0..<height).contains(y) else { return nil }
         let value = temperatures[y * width + x]
         return value.isFinite ? value : nil
+    }
+
+    func statistics(for mode: ThermalSamplingMode, selection: ThermalSampleSelection?) -> ThermalStatistics? {
+        if mode == .full {
+            return ThermalStatistics(minimum: minimum, average: average, maximum: maximum, hottest: maximumPixel, count: validCount)
+        }
+        guard let selection, contains(selection.start), contains(selection.end) else { return nil }
+        let start = selection.start, end = selection.end
+        var minimum = Float.infinity, maximum = -Float.infinity, sum = 0.0, valid = 0
+        var hottest = start
+        func accumulate(_ x: Int, _ y: Int) {
+            guard let temperature = sample(x: x, y: y) else { return }
+            if temperature > maximum {
+                maximum = temperature
+                hottest = FusionPixel(x: x, y: y)
+            }
+            minimum = min(minimum, temperature)
+            sum += Double(temperature)
+            valid += 1
+        }
+        switch mode {
+        case .point:
+            accumulate(start.x, start.y)
+        case .line:
+            let dx = end.x - start.x, dy = end.y - start.y
+            let steps = max(abs(dx), abs(dy))
+            for step in 0...steps {
+                let fraction = Double(step) / Double(max(1, steps))
+                accumulate(Int((Double(start.x) + Double(dx) * fraction).rounded()),
+                           Int((Double(start.y) + Double(dy) * fraction).rounded()))
+            }
+        case .area:
+            for y in min(start.y, end.y)...max(start.y, end.y) {
+                for x in min(start.x, end.x)...max(start.x, end.x) { accumulate(x, y) }
+            }
+        case .full:
+            break
+        }
+        guard valid > 0 else { return nil }
+        return ThermalStatistics(minimum: minimum, average: Float(sum / Double(valid)), maximum: maximum,
+                                 hottest: hottest, count: valid)
+    }
+
+    private func contains(_ pixel: FusionPixel) -> Bool {
+        (0..<width).contains(pixel.x) && (0..<height).contains(pixel.y)
     }
 
     func csv() -> Data {

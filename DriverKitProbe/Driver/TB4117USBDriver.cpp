@@ -36,11 +36,13 @@ struct TB4117USBDriver_IVars {
     uint8_t legacyFlip[29];
     uint8_t legacyThermometry[thermalxu::LegacyBlockCapacity];
     uint8_t legacyStream[2];
+    uint8_t legacyMeasurementMode[3];
     uint8_t legacyImageValues[3];
     uint8_t legacyImageAvailable;
     uint16_t legacyFlipLength;
     uint16_t legacyThermometryLength;
     uint16_t legacyStreamLength;
+    uint16_t legacyMeasurementModeLength;
     bool deviceOpened;
     bool opened;
     bool streamReady;
@@ -604,6 +606,7 @@ constexpr CameraField CameraFields[TB4117SettingCount] = {
     {ThermalCommandGroup, 1, 46, 0, 1}, // byShowAlarmColorEnabled
     {ThermalCommandGroup, 1, 16, 0, 100, 4}, // dwEmissivity (hundredths)
     {ThermalCommandGroup, 1, 6, 0, 255}, // byTemperatureRange (read-only)
+    {ThermalCommandGroup, 2, 1, 3, 3}, // byThermometryMode and byThermometryROIEnabled
 };
 
 kern_return_t xu(TB4117USBDriver_IVars* state, uint8_t direction, uint8_t request,
@@ -1139,6 +1142,7 @@ void TB4117USBDriver::RunVideoSetup(unsigned startingIndex) {
             ivars->legacyFlipLength = 0;
             ivars->legacyThermometryLength = 0;
             ivars->legacyStreamLength = 0;
+            ivars->legacyMeasurementModeLength = 0;
             ivars->legacyImageAvailable = 0;
             ivars->videoControlValidated = false;
             ivars->thermalLengthRequest = 0;
@@ -1193,9 +1197,11 @@ kern_return_t legacySharedSetting(TB4117USBDriver_IVars* state, uint64_t setting
     out[TB4117ControlStage] = TB4117ControlRead;
     if (field.wireSize == 0) return kIOReturnUnsupported;
     uint8_t* bytes = field.group == 2 ? state->legacyFlip :
-        (field.command == 1 ? state->legacyThermometry : state->legacyStream);
+        (field.command == 1 ? state->legacyThermometry :
+            (setting == TB4117MeasurementMode ? state->legacyMeasurementMode : state->legacyStream));
     auto& size = field.group == 2 ? state->legacyFlipLength :
-        (field.command == 1 ? state->legacyThermometryLength : state->legacyStreamLength);
+        (field.command == 1 ? state->legacyThermometryLength :
+            (setting == TB4117MeasurementMode ? state->legacyMeasurementModeLength : state->legacyStreamLength));
 
     const auto read = [&] {
         size = 0;
@@ -1215,9 +1221,12 @@ kern_return_t legacySharedSetting(TB4117USBDriver_IVars* state, uint64_t setting
         const auto status = read();
         if (status != kIOReturnSuccess) return status;
     }
-    if (!thermalxu::validatedBlock(field, bytes, size)) return kIOReturnNotReady;
-    out[TB4117ControlValue] = thermalxu::fieldValue(bytes + field.offset, field.width);
-    out[TB4117ControlMinimum] = setting == TB4117Emissivity ? 1 : 0;
+    uint32_t value = 0;
+    if (!thermalxu::validatedBlock(field, bytes, size) || !thermalxu::blockValue(field, bytes, size, value)) {
+        return kIOReturnNotReady;
+    }
+    out[TB4117ControlValue] = value;
+    out[TB4117ControlMinimum] = setting == TB4117Emissivity || setting == TB4117MeasurementMode ? 1 : 0;
     out[TB4117ControlMaximum] = field.maximum;
     out[TB4117ControlIncrement] = 1;
     out[TB4117ControlWritable] = setting != TB4117StreamCoding && setting != TB4117TemperatureRange && size == field.wireSize;
@@ -1244,7 +1253,8 @@ kern_return_t legacySharedSetting(TB4117USBDriver_IVars* state, uint64_t setting
         out[TB4117ControlDetail] = static_cast<uint32_t>(readback);
         return kIOReturnSuccess;
     }
-    out[TB4117ControlValue] = thermalxu::fieldValue(bytes + field.offset, field.width);
+    if (!thermalxu::blockValue(field, bytes, size, value)) return kIOReturnBadMedia;
+    out[TB4117ControlValue] = value;
     out[TB4117ControlStage] = out[TB4117ControlValue] == request ? TB4117ControlComplete : TB4117ControlReadback;
     return out[TB4117ControlValue] == request ? kIOReturnSuccess : kIOReturnIOError;
 }
@@ -1325,7 +1335,11 @@ kern_return_t decodeCameraField(uint64_t setting, CameraField field, const uint8
     const bool known = field.wireSize != 0 ? size == field.wireSize : size == 32 || size == 47;
     uint32_t value = 0;
     if (known && field.offset + field.width <= size) {
-        value = thermalxu::fieldValue(bytes + field.offset, field.width);
+        if (setting == TB4117MeasurementMode) {
+            if (!thermalxu::readMeasurementMode(bytes, size, value)) return kIOReturnUnsupported;
+        } else {
+            value = thermalxu::fieldValue(bytes + field.offset, field.width);
+        }
         out[TB4117ControlWritable] = 1;
     } else if (isExposure(setting) && (size == 4 || size == 5)) {
         // Five bytes carry the channel and a LE32 value. The four-byte response has no channel.
@@ -1340,7 +1354,7 @@ kern_return_t decodeCameraField(uint64_t setting, CameraField field, const uint8
         return kIOReturnUnsupported;
     }
     out[TB4117ControlValue] = value;
-    out[TB4117ControlMinimum] = setting == TB4117Palette || setting == TB4117Emissivity ? 1 : 0;
+    out[TB4117ControlMinimum] = setting == TB4117Palette || setting == TB4117Emissivity || setting == TB4117MeasurementMode ? 1 : 0;
     if (value < out[TB4117ControlMinimum]) {
         out[TB4117ControlWritable] = 0;
         return kIOReturnUnsupported;
@@ -1402,8 +1416,13 @@ kern_return_t vendorSetting(TB4117USBDriver_IVars* state, uint64_t setting, uint
         if (out[TB4117ControlValue] != request) {
             out[TB4117ControlStage] = TB4117ControlWrite;
             bytes[0] = 1;
-            if (isExposure(setting) && size == 5) uvc::writeLE32(bytes + field.offset, static_cast<uint32_t>(request));
-            else thermalxu::setFieldValue(bytes + field.offset, field.width, static_cast<uint32_t>(request));
+            if (setting == TB4117MeasurementMode) {
+                if (!thermalxu::writeMeasurementMode(bytes, size, request)) return kIOReturnBadArgument;
+            } else if (isExposure(setting) && size == 5) {
+                uvc::writeLE32(bytes + field.offset, static_cast<uint32_t>(request));
+            } else {
+                thermalxu::setFieldValue(bytes + field.offset, field.width, static_cast<uint32_t>(request));
+            }
             status = xu(state, ClassInterfaceOut, SetCurrent, field.group, bytes, size);
             if (status != kIOReturnSuccess) return status;
             const uint16_t writtenSize = size;
@@ -1589,6 +1608,7 @@ kern_return_t TB4117USBDriver::RunMaintenance(uint64_t action, uint64_t value, u
         ivars->legacyFlipLength = 0;
         ivars->legacyThermometryLength = 0;
         ivars->legacyStreamLength = 0;
+        ivars->legacyMeasurementModeLength = 0;
         ivars->legacyImageAvailable = 0;
         ivars->selectedThermalGroup = 0;
         ivars->selectedThermalCommand = 0;
@@ -1597,29 +1617,42 @@ kern_return_t TB4117USBDriver::RunMaintenance(uint64_t action, uint64_t value, u
 }
 
 namespace {
-kern_return_t legacyTemperatureSnapshot(TB4117USBDriver_IVars* state, uint8_t* output, uint32_t* length,
-                                       ThermalTrace& trace) {
-    trace = {TB4117SnapshotSelectCommand, SnapshotCommand};
+kern_return_t legacyDoubleGet(TB4117USBDriver_IVars* state, uint8_t command, const uint8_t* request, uint16_t requestSize,
+                              uint8_t* output, uint32_t capacity, uint32_t* length, ThermalTrace& trace) {
+    *length = 0;
+    trace = {TB4117SnapshotSelectCommand, command};
     const auto init = legacyInit(state);
     if (init != kIOReturnSuccess) return init;
-    // Uvc10 asks for a four-byte big-endian length using GET_LEN. The
-    // following GET_CUR sequence consumes the same command in 509-byte chunks.
+    if (requestSize == 0 || requestSize > thermalxu::RegionRequestSize) return kIOReturnBadArgument;
+    uint8_t packet[thermalxu::LegacyHeaderSize + thermalxu::RegionRequestSize] = {thermalxu::LegacyHeaderSize, 0, command};
+    memcpy(packet + thermalxu::LegacyHeaderSize, request, requestSize);
+    const auto receive = [&](uint8_t phase, uint8_t* target, uint16_t size, uint16_t& received) {
+        return thermalxu::exchangeLegacy(ThermalCommandGroup, phase, packet, requestSize + thermalxu::LegacyHeaderSize,
+                                         target, size, received, kIOReturnBadMedia,
+            [state](uint8_t type, uint8_t action, uint16_t selector, uint8_t* data, uint16_t count, uint16_t& actual) {
+                return traceLegacyControl(state, type, action, selector, data, count, actual, 5000);
+            });
+    };
+    // The legacy reply length includes the three-byte header. Each chunk repeats the request.
     uint8_t header[4]{};
     uint16_t received = 0;
     trace = {TB4117SnapshotReadHeader, sizeof(header)};
-    auto status = legacyGet(state, ThermalCommandGroup, SnapshotCommand, true, header, sizeof(header),
-                            received, thermalxu::LegacySnapshotLengthRequest, 5000);
+    auto status = receive(thermalxu::LegacySnapshotLengthRequest, header, sizeof(header), received);
+    trace.detail = received;
     if (status != kIOReturnSuccess) return status;
     if (received != sizeof(header)) return kIOReturnBadMedia;
     const uint32_t declared = (uint32_t(header[0]) << 24) | (uint32_t(header[1]) << 16) |
         (uint32_t(header[2]) << 8) | header[3];
-    if (declared <= thermalxu::LegacyHeaderSize || declared > TB4117ThermalCapacity) return kIOReturnBadMedia;
+    if (declared <= thermalxu::LegacyHeaderSize || declared - thermalxu::LegacyHeaderSize > capacity) {
+        trace.detail = declared;
+        return kIOReturnBadMedia;
+    }
     const uint32_t total = declared - thermalxu::LegacyHeaderSize;
     constexpr auto chunk = thermalxu::LegacyPacketSize - thermalxu::LegacyHeaderSize;
     for (uint32_t offset = 0; offset < total; offset += received) {
         trace = {TB4117SnapshotReadChunks, offset};
         const uint16_t count = total - offset < chunk ? static_cast<uint16_t>(total - offset) : chunk;
-        status = legacyGet(state, ThermalCommandGroup, SnapshotCommand, true, output + offset, count, received);
+        status = receive(GetCurrent, output + offset, count, received);
         if (status != kIOReturnSuccess) return status;
         if (received != count) return kIOReturnUnderrun;
     }
@@ -1742,7 +1775,7 @@ kern_return_t TB4117USBDriver::CaptureThermal(uint8_t* output, uint32_t* length,
     ThermalTrace trace;
     const auto detected = initializeThermal(ivars, &trace);
     const bool legacy = (ivars->thermalProbe[TB4117ChannelFlags] & TB4117ChannelLegacyWriteCandidate) != 0;
-    const auto status = legacy ? legacyTemperatureSnapshot(ivars, output, length, trace) :
+    const auto status = legacy ? legacyDoubleGet(ivars, SnapshotCommand, request, 1, output, TB4117ThermalCapacity, length, trace) :
         (detected == kIOReturnSuccess ?
          thermalDoubleGet(ivars, SnapshotCommand, request, sizeof(request), output, TB4117ThermalCapacity, length, trace) : detected);
     if (details != nullptr) {
@@ -1768,6 +1801,46 @@ kern_return_t TB4117USBDriver::ReadHotspot(uint64_t* output) {
     return kIOReturnSuccess;
 }
 
+namespace {
+constexpr uint16_t RegionReplyCapacity = ThermalChunkSize - ThermalChunkHeader;
+
+kern_return_t queryTemperatureRegions(TB4117USBDriver_IVars* state, const thermalxu::Region* regions, uint8_t count,
+                                      bool allowLegacy, uint8_t (&result)[RegionReplyCapacity], uint32_t& length) {
+    uint8_t request[thermalxu::RegionRequestSize];
+    if (!thermalxu::regionRequest(regions, count, request)) return kIOReturnBadArgument;
+    constexpr uint8_t command = 10;
+    ThermalTrace trace;
+    const auto status = initializeThermal(state, &trace);
+    if (state->thermalProbe[TB4117ChannelFlags] & TB4117ChannelLegacyWriteCandidate) {
+        return allowLegacy ? legacyDoubleGet(state, command, request, sizeof(request), result, sizeof(result), &length, trace) :
+            kIOReturnUnsupported;
+    }
+    return status == kIOReturnSuccess ? thermalDoubleGet(state, command, request, sizeof(request), result, sizeof(result), &length, trace) :
+        status;
+}
+}
+
+kern_return_t TB4117USBDriver::ReadRegion(const uint64_t* bounds, uint64_t* output) {
+    for (unsigned index = 0; index < 4; ++index) {
+        if (bounds[index] > UINT32_MAX) return kIOReturnBadArgument;
+    }
+    const thermalxu::Region region{static_cast<uint32_t>(bounds[0]), static_cast<uint32_t>(bounds[1]),
+                                   static_cast<uint32_t>(bounds[2]), static_cast<uint32_t>(bounds[3])};
+    if (!region.isValid()) return kIOReturnBadArgument;
+    ExclusiveAccess access(ivars->controlling);
+    if (!access || !ivars->streamCommitted) return access ? kIOReturnNotReady : kIOReturnBusy;
+    uint8_t result[RegionReplyCapacity]{};
+    uint32_t length = 0;
+    const auto status = queryTemperatureRegions(ivars, &region, 1, true, result, length);
+    if (status != kIOReturnSuccess) return status;
+    thermalxu::RegionReading reading{};
+    if (!thermalxu::regionReading(region, 0, result, length, reading)) return kIOReturnBadMedia;
+    output[0] = reading.x;
+    output[1] = reading.y;
+    output[2] = reading.tenths;
+    return kIOReturnSuccess;
+}
+
 kern_return_t TB4117USBDriver::ReadTemperatures(uint64_t mask, uint64_t* output) {
     constexpr uint64_t Supported = TB4117MeasureMaximum | TB4117MeasureCenter;
     if (mask == 0 || (mask & ~Supported) != 0) return kIOReturnBadArgument;
@@ -1781,50 +1854,28 @@ kern_return_t TB4117USBDriver::ReadTemperatures(uint64_t mask, uint64_t* output)
     }
 
     // One query carries both requested regions without changing device configuration.
-    uint8_t request[234]{1};
-    request[8] = 0xea;
-    request[9] = 0x07;
+    thermalxu::Region regions[2]{};
     uint8_t count = 0;
-    const auto addRegion = [&](uint32_t x, uint32_t y, uint32_t width, uint32_t height) {
-        auto* region = request + 14 + count * 22;
-        region[0] = ++count;
-        region[1] = 1;
-        uvc::writeLE32(region + 2, x);
-        uvc::writeLE32(region + 6, y);
-        uvc::writeLE32(region + 10, width);
-        uvc::writeLE32(region + 14, height);
-        uvc::writeLE32(region + 18, 100);
-    };
     const bool wantMaximum = (mask & TB4117MeasureMaximum) != 0;
-    if (wantMaximum) addRegion(0, 0, TB4117HotspotWidth, TB4117HotspotHeight);
-    if (mask & TB4117MeasureCenter) addRegion(TB4117HotspotWidth / 2, TB4117HotspotHeight / 2, 1, 1);
-    request[13] = count;
+    if (wantMaximum) regions[count++] = {0, 0, TB4117HotspotWidth, TB4117HotspotHeight};
+    if (mask & TB4117MeasureCenter) regions[count++] = {TB4117HotspotWidth / 2, TB4117HotspotHeight / 2, 1, 1};
 
-    uint8_t result[ThermalChunkSize - ThermalChunkHeader]{};
+    uint8_t result[RegionReplyCapacity]{};
     uint32_t length = 0;
-    ThermalTrace trace;
-    const auto status = thermalDoubleGet(ivars, 10, request, sizeof(request), result, sizeof(result), &length, trace);
+    const auto status = queryTemperatureRegions(ivars, regions, count, false, result, length);
     if (status != kIOReturnSuccess) {
         return status;
     }
-    constexpr uint32_t FirstRegion = 26;
-    constexpr uint32_t RegionSize = 21;
     for (uint8_t index = 0; index < count; ++index) {
-        const uint32_t offset = FirstRegion + index * RegionSize;
-        if (length < offset + RegionSize) break;
-        if (result[offset] != index + 1) continue;
-        const auto* region = result + offset;
-        const auto temperature = uvc::readLE32(region + 1);
+        thermalxu::RegionReading reading{};
+        if (!thermalxu::regionReading(regions[index], index, result, length, reading)) continue;
         if (index == 0 && wantMaximum) {
-            const auto x = uvc::readLE32(region + 13);
-            const auto y = uvc::readLE32(region + 17);
-            if (x >= TB4117HotspotWidth || y >= TB4117HotspotHeight) continue;
-            output[TB4117MaximumX] = x;
-            output[TB4117MaximumY] = y;
-            output[TB4117MaximumTenths] = temperature;
+            output[TB4117MaximumX] = reading.x;
+            output[TB4117MaximumY] = reading.y;
+            output[TB4117MaximumTenths] = reading.tenths;
             output[TB4117TemperatureMask] |= TB4117MeasureMaximum;
         } else {
-            output[TB4117CenterTenths] = temperature;
+            output[TB4117CenterTenths] = reading.tenths;
             output[TB4117TemperatureMask] |= TB4117MeasureCenter;
         }
     }

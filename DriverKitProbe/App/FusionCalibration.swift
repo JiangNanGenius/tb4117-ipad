@@ -92,7 +92,7 @@ struct FusionAdjustment: Codable, Equatable, Sendable {
 
     static func between(base: FusionCalibration, target: FusionCalibration) -> Self? {
         guard base.thermal == target.thermal, base.rear.hasSameAspect(as: target.rear),
-              base.mirror == target.mirror else { return nil }
+              base.mirror == target.mirror, base.optics == target.optics else { return nil }
         let aspect = Double(base.rear.height) / Double(base.rear.width)
         let angle = (target.rotation - base.rotation + 540).truncatingRemainder(dividingBy: 360) - 180
         let delta = Self(horizontal: target.x - base.x, vertical: (target.y - base.y) / aspect,
@@ -107,7 +107,8 @@ struct FusionAdjustment: Codable, Equatable, Sendable {
         return FusionCalibration(rear: calibration.rear, thermal: calibration.thermal,
                                  scale: min(8, max(0.05, calibration.scale * scale)), rotation: angle,
                                  x: min(2, max(-2, calibration.x + horizontal)),
-                                 y: min(2, max(-2, calibration.y + vertical * aspect)), mirror: calibration.mirror)
+                                 y: min(2, max(-2, calibration.y + vertical * aspect)), mirror: calibration.mirror,
+                                 optics: calibration.optics)
     }
 }
 
@@ -116,18 +117,40 @@ struct FusionManualAdjustments: Codable, Sendable {
         let base: FusionCalibration
         let cameraID: String?
         let correction: FusionAdjustment
+        let fitted: FusionCalibration?
     }
 
     private var entries: [Entry] = []
 
     func correction(for base: FusionCalibration, cameraID: String?) -> FusionAdjustment {
-        entries.last { $0.base == base && $0.cameraID == cameraID && $0.correction.isValid }?.correction ?? .init()
+        let stored = entry(for: base, cameraID: cameraID)?.correction ?? .init()
+        return stored.isValid ? stored : .init()
+    }
+
+    func fitted(for base: FusionCalibration, cameraID: String?) -> FusionCalibration? {
+        entry(for: base, cameraID: cameraID)?.fitted?.matchingFraming(rear: base.rear, thermal: base.thermal)
+    }
+
+    private func entry(for base: FusionCalibration, cameraID: String?) -> Entry? {
+        entries.last { $0.base == base && $0.cameraID == cameraID }
     }
 
     mutating func save(_ correction: FusionAdjustment, for base: FusionCalibration, cameraID: String?) {
         guard correction.isValid else { return }
+        replace(correction, with: fitted(for: base, cameraID: cameraID), for: base, cameraID: cameraID)
+    }
+
+    mutating func saveFit(_ calibration: FusionCalibration, for base: FusionCalibration, cameraID: String?) {
+        guard let normalized = calibration.matchingFraming(rear: base.rear, thermal: base.thermal) else { return }
+        replace(.init(), with: normalized, for: base, cameraID: cameraID)
+    }
+
+    private mutating func replace(_ correction: FusionAdjustment, with fitted: FusionCalibration?,
+                                  for base: FusionCalibration, cameraID: String?) {
         entries.removeAll { $0.base == base && $0.cameraID == cameraID }
-        if correction != FusionAdjustment() { entries.append(.init(base: base, cameraID: cameraID, correction: correction)) }
+        if correction != FusionAdjustment() || fitted != nil {
+            entries.append(.init(base: base, cameraID: cameraID, correction: correction, fitted: fitted))
+        }
         if entries.count > 12 { entries.removeFirst(entries.count - 12) }
     }
 
@@ -137,7 +160,7 @@ struct FusionManualAdjustments: Codable, Sendable {
     }
 
     static func parse(_ code: String) -> Self {
-        guard code.utf8.count <= 8192, let decoded = try? JSONDecoder().decode(Self.self, from: Data(code.utf8)) else { return Self() }
+        guard code.utf8.count <= 16_384, let decoded = try? JSONDecoder().decode(Self.self, from: Data(code.utf8)) else { return Self() }
         return decoded
     }
 }
@@ -261,13 +284,14 @@ struct FusionCalibration: Codable, Equatable, Sendable {
     let x: Double
     let y: Double
     let mirror: Bool
+    let optics: FusionOptics?
 
     private enum CodingKeys: String, CodingKey {
-        case version, rear, thermal, scale, rotation, x, y, mirror
+        case version, rear, thermal, scale, rotation, x, y, mirror, optics
     }
 
     init(rear: FusionImageSize, thermal: FusionImageSize, scale: Double, rotation: Double,
-         x: Double, y: Double, mirror: Bool) {
+         x: Double, y: Double, mirror: Bool, optics: FusionOptics? = nil) {
         self.rear = rear
         self.thermal = thermal
         self.scale = scale
@@ -275,6 +299,7 @@ struct FusionCalibration: Codable, Equatable, Sendable {
         self.x = x
         self.y = y
         self.mirror = mirror
+        self.optics = optics
     }
 
     init(from decoder: Decoder) throws {
@@ -290,6 +315,7 @@ struct FusionCalibration: Codable, Equatable, Sendable {
         x = try values.decode(Double.self, forKey: .x)
         y = try values.decode(Double.self, forKey: .y)
         mirror = try values.decode(Bool.self, forKey: .mirror)
+        optics = try values.decodeIfPresent(FusionOptics.self, forKey: .optics)
         guard isValid else {
             throw DecodingError.dataCorruptedError(forKey: .scale, in: values,
                                                    debugDescription: "Invalid calibration parameters")
@@ -298,7 +324,8 @@ struct FusionCalibration: Codable, Equatable, Sendable {
 
     var isValid: Bool {
         rear.isValid && thermal.isValid && (0.05...8).contains(scale) &&
-            (-180...180).contains(rotation) && (-2...2).contains(x) && (-2...2).contains(y)
+            (-180...180).contains(rotation) && (-2...2).contains(x) && (-2...2).contains(y) &&
+            optics?.isValid != false
     }
 
     var code: String? {
@@ -314,7 +341,7 @@ struct FusionCalibration: Codable, Equatable, Sendable {
     func matchingFraming(rear: FusionImageSize, thermal: FusionImageSize) -> Self? {
         guard self.thermal == thermal, self.rear.hasSameAspect(as: rear) else { return nil }
         if self.rear == rear { return self }
-        return Self(rear: rear, thermal: thermal, scale: scale, rotation: rotation, x: x, y: y, mirror: mirror)
+        return Self(rear: rear, thermal: thermal, scale: scale, rotation: rotation, x: x, y: y, mirror: mirror, optics: optics)
     }
 
     static func matchesThirteenInchDisplay(width: Int, height: Int) -> Bool {
@@ -337,17 +364,22 @@ struct FusionCalibration: Codable, Equatable, Sendable {
     }
 
     func interpolated(to other: Self, fraction: Double) -> Self {
+        if fraction <= 0 { return self }
+        if fraction >= 1 { return other }
         let delta = (other.rotation - rotation + 540).truncatingRemainder(dividingBy: 360) - 180
         let angle = (rotation + delta * fraction + 540).truncatingRemainder(dividingBy: 360) - 180
+        let lens = optics == nil && other.optics == nil ? nil :
+            (optics ?? .identity).toward(other.optics ?? .identity, by: fraction)
         return Self(rear: rear, thermal: thermal, scale: scale + (other.scale - scale) * fraction,
-                    rotation: angle, x: x + (other.x - x) * fraction, y: y + (other.y - y) * fraction, mirror: mirror)
+                    rotation: angle, x: x + (other.x - x) * fraction, y: y + (other.y - y) * fraction, mirror: mirror,
+                    optics: lens)
     }
 
     static func measurement(rear: FusionImageSize, thermal: FusionImageSize,
                             rearPoints: [FusionPixel], thermalPoints: [FusionPixel], mirror: Bool)
         -> FusionDistanceProfile.Anchor? {
         let count = rearPoints.count
-        guard (count == 2 || count == 4), thermalPoints.count == count else { return nil }
+        guard (count == 2 || (4...12).contains(count)), thermalPoints.count == count else { return nil }
         let visible = rearPoints.compactMap { rear.centered($0) }
         let heat = thermalPoints.compactMap { thermal.centered($0) }.map { SIMD2(mirror ? -$0.x : $0.x, $0.y) }
         guard visible.count == count, heat.count == count else { return nil }
@@ -382,6 +414,30 @@ struct FusionCalibration: Codable, Equatable, Sendable {
         }
         let rms = sqrt(errors.reduce(0) { $0 + $1 * $1 } / Double(count))
         return FusionDistanceProfile.Anchor(fit: fit, errorPixels: rms)
+    }
+
+    static func opticalMeasurement(rear: FusionImageSize, thermal: FusionImageSize,
+                                   rearPoints: [FusionPixel], thermalPoints: [FusionPixel], mirror: Bool)
+        -> FusionDistanceProfile.Anchor? {
+        guard rearPoints.count >= 4,
+              let base = measurement(rear: rear, thermal: thermal, rearPoints: rearPoints,
+                                     thermalPoints: thermalPoints, mirror: mirror)?.fit else { return nil }
+        let rough = FusionTransform(base)
+        let observed = thermalPoints.compactMap { thermal.centered($0) }
+        let visible = rearPoints.map { CGPoint(x: Double($0.x) + 0.5, y: Double($0.y) + 0.5) }
+        let projected = visible.map { rough.affineSensor($0) }
+        guard let optics = FusionOptics.estimate(source: projected, target: observed, sensorWidth: thermal.width) else { return nil }
+        let fit = Self(rear: rear, thermal: thermal, scale: base.scale, rotation: base.rotation, x: base.x, y: base.y,
+                       mirror: mirror, optics: optics)
+        let transform = FusionTransform(fit)
+        guard fit.isValid, FusionCrop.intersection(transform) != nil else { return nil }
+        let errors = zip(thermalPoints, visible).map { raw, rearPoint in
+            let projected = transform.project(CGPoint(x: Double(raw.x) + 0.5, y: Double(raw.y) + 0.5))
+            return hypot(projected.x - rearPoint.x, projected.y - rearPoint.y)
+        }
+        guard errors.allSatisfy(\.isFinite) else { return nil }
+        let rms = sqrt(errors.reduce(0) { $0 + $1 * $1 } / Double(errors.count))
+        return .init(fit: fit, errorPixels: rms)
     }
 }
 

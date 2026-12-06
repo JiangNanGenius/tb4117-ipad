@@ -10,6 +10,9 @@ struct Geometry {
     float4 nearOffsetAndRight;
     float4 nearDown;
     float4 mesh;
+    float4 opticalHorizontal;
+    float4 opticalVertical;
+    float4 opticalPerspective;
     float4 palette[5];
 };
 
@@ -99,6 +102,22 @@ kernel void renderThermalColor(texture2d<float, access::sample> visible [[textur
         confidence = local.y;
     }
     const float3 camera = visible.sample(linearPixels, v).rgb;
+    if (g.guidance.w > 0.5f) {
+        const float2 sensorSize(thermal.get_width(), thermal.get_height());
+        const float2 rough = (t - sensorSize * 0.5f) / sensorSize.x;
+        const float w = 1.f + dot(g.opticalPerspective.xy, rough);
+        if (w <= 0.12f) {
+            output.write(float4(camera, 1.f), index);
+            return;
+        }
+        const float3 position(rough, 1.f);
+        const float2 u = float2(dot(g.opticalHorizontal.xyz, position), dot(g.opticalVertical.xyz, position)) / w;
+        t = sensorSize * 0.5f + sensorSize.x * u * (1.f + g.opticalPerspective.z * dot(u, u));
+        if (any(t < 0.f) || any(t >= sensorSize)) {
+            output.write(float4(camera, 1.f), index);
+            return;
+        }
+    }
     const float light = dot(camera, luminance);
     const float4 linear = thermal.sample(linearPixels, t);
     const float2 x(g.guidance.y, 0.f), y(0.f, g.guidance.y);
@@ -134,7 +153,7 @@ kernel void renderThermalColor(texture2d<float, access::sample> visible [[textur
         }
     }
     const float steering = heatEdge * agreement * confidence * 0.40f;
-    const float4 field = g.guidance.x > 0.5f && steering > 0.02f ?
+    const float4 field = g.guidance.x > 0.5f && g.guidance.w < 0.5f && steering > 0.02f ?
         mix(reconstructed, guidedField(visible, thermal, v, t, light, g), steering) : reconstructed;
     const float2 signal = field.rg / max(field.a, 0.00001f);
     const float band = saturate(signal.x) * 4.f;
@@ -147,9 +166,10 @@ kernel void renderThermalColor(texture2d<float, access::sample> visible [[textur
     const float signalWeight = smoothstep(0.012f, 0.068f, max(light, baseLuma));
     const float residual = light - baseLuma;
     const float detail = sign(residual) * min(0.21f, max(0.f, abs(residual) - mix(0.011f, 0.002f, brightness)));
-    const float colocated = g.guidance.x > 0.5f ? mix(1.f, 0.48f + 0.52f * agreement * confidence, heatEdge) : 1.f;
+    const float conflict = g.guidance.x * max(heatEdge, 0.72f * smoothstep(0.55f, 0.91f, signal.y));
+    const float colocated = mix(1.f, 0.18f + 0.82f * agreement * confidence, conflict);
     const float detailGain = mix(2.05f, 1.10f, brightness) * signalWeight * colocated;
-    const float target = highlight ? light : saturate(mix(paletteLuma, baseLuma, 0.21f * brightness) + detail * detailGain);
+    const float target = highlight ? light : saturate(mix(paletteLuma, baseLuma, 0.21f * brightness * colocated) + detail * detailGain);
     const float amount = field.a * (highlight ? strength * smoothstep(0.32f, 0.85f, signal.y) :
                                      smoothstep(0.f, 0.82f, strength));
     output.write(float4(saturate(mix(camera, colorWithLuma(color, paletteLuma, target), amount)), 1.f), index);

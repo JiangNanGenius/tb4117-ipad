@@ -16,6 +16,8 @@ struct FusionRegistrationTest {
         verifyManualAlignment(far: far, near: near)
         verifyRearFraming()
         verifyThermalPalettes()
+        verifyOpticalCalibration(base: far)
+        verifyMeasurementStatistics()
         let range = FusionRegistrationRange(far: far, near: near, fallbackDepth: 0)!
         let crop = FusionCrop.fitted(to: range, retaining: nil)!
         precondition(FusionCrop.contains(crop, in: FusionTransform(near)) && FusionCrop.contains(crop, in: FusionTransform(far)))
@@ -97,6 +99,91 @@ struct FusionRegistrationTest {
         let existing = FusionDistanceProfile(near: stored.near, far: stored.far)
         precondition(FusionDistanceProfile.parse(existing.code!)?.matches(rear: far.rear, thermal: far.thermal, cameraID: "wide") == true)
         print("Stable crop, low texture, temporal confirmation, sensor coordinates and saved calibration passed")
+    }
+
+    private static func verifyOpticalCalibration(base: FusionCalibration) {
+        let known = FusionCalibration(rear: base.rear, thermal: base.thermal, scale: base.scale, rotation: base.rotation,
+                                      x: 0.03, y: base.y, mirror: base.mirror,
+                                      optics: FusionOptics(horizontal: SIMD3(1.12, 0.10, 0.018), vertical: SIMD3(-0.06, 0.93, 0.008),
+                                                           perspective: SIMD2(0.14, -0.08), radial: 0.22))
+        let truth = FusionTransform(known)
+        let marks = [20, 119, 220].flatMap { x in [20, 145, 295].map { y in FusionPixel(x: x, y: y) } }
+        func rearPixel(_ pixel: FusionPixel) -> FusionPixel {
+            let p = truth.project(CGPoint(x: Double(pixel.x) + 0.5, y: Double(pixel.y) + 0.5))
+            return FusionPixel(x: Int(p.x), y: Int(p.y))
+        }
+        let visible = marks.map(rearPixel)
+        guard let fitted = FusionCalibration.opticalMeasurement(rear: base.rear, thermal: base.thermal,
+                                                                 rearPoints: visible, thermalPoints: marks, mirror: base.mirror),
+              let optics = fitted.fit.optics else { preconditionFailure("A spread set of points should fit an optical model") }
+        precondition(fitted.usable && optics.radial != 0)
+        let linear = FusionCalibration.measurement(rear: base.rear, thermal: base.thermal,
+                                                   rearPoints: visible, thermalPoints: marks, mirror: base.mirror)!
+        let map = FusionTransform(fitted.fit)
+        let points = [30, 87, 169, 209].flatMap { x in [32, 119, 191, 277].map { y in CGPoint(x: x, y: y) } }
+        func errors(_ transform: FusionTransform) -> [Double] {
+            points.map { point in
+                let projected = transform.project(point), expected = truth.project(point)
+                return hypot(projected.x - expected.x, projected.y - expected.y)
+            }
+        }
+        let maxError = errors(map).max()!, linearError = errors(FusionTransform(linear.fit)).max()!
+        precondition(maxError <= 3 && linearError >= 2 * maxError)
+        for point in points {
+            let inverse = map.unproject(map.project(point))
+            precondition(hypot(point.x - inverse.x, point.y - inverse.y) < 0.0001)
+        }
+        let crop = FusionCrop.intersection(map)!
+        precondition(FusionCrop.contains(crop, in: map))
+        let input = map.unproject(CGPoint(x: crop.midX, y: crop.midY))
+        precondition(FusionCrop.sensorPixel(at: CGPoint(x: 0.5, y: 0.5), crop: crop, transform: map, size: base.thermal) ==
+                     FusionPixel(x: Int(input.x), y: Int(input.y)))
+        let hd = FusionImageSize(width: 1280, height: 960)
+        let hdTransform = FusionTransform(fitted.fit.matchingFraming(rear: hd, thermal: base.thermal)!)
+        precondition(points.allSatisfy { point in
+            let a = map.project(point), b = hdTransform.project(point)
+            return hypot(b.x - 2 * a.x, b.y - 2 * a.y) < 0.001
+        })
+        var adjustments = FusionManualAdjustments()
+        adjustments.saveFit(fitted.fit, for: base, cameraID: "wide")
+        let knob = FusionAdjustment(horizontal: 0.03)
+        adjustments.save(knob, for: base, cameraID: "wide")
+        let stored = FusionManualAdjustments.parse(adjustments.code)
+        precondition(stored.fitted(for: base, cameraID: "wide") == fitted.fit && stored.fitted(for: base, cameraID: "other") == nil)
+        precondition(stored.correction(for: base, cameraID: "wide").applied(to: fitted.fit).optics == optics)
+        let collapsed = Array(repeating: marks[0], count: marks.count)
+        precondition(FusionCalibration.opticalMeasurement(rear: base.rear, thermal: base.thermal,
+                                                          rearPoints: visible, thermalPoints: collapsed, mirror: base.mirror) == nil)
+        print(String(format: "Held-out synthetic lens calibration max %.2f px, similarity-only %.2f px", maxError, linearError))
+    }
+
+    private static func verifyMeasurementStatistics() {
+        let size = FusionImageSize(width: 5, height: 5)
+        var payload = Data([1])
+        func append(_ value: UInt32) {
+            let bytes = (0...3).map { UInt8(truncatingIfNeeded: value >> ($0 * 8)) }
+            payload.append(contentsOf: bytes)
+        }
+        for value in [4, size.width, size.height, size.width * size.height * 4] { append(UInt32(value)) }
+        payload.append(Data(repeating: 0, count: 10))
+        payload.append(contentsOf: [0xff, 0xd8, 0xff, 0xd9])
+        for index in 0..<25 { append((index == 0 ? Float.nan : Float(index)).bitPattern) }
+        let data = ThermalSnapshot(payload: payload)!
+        let origin = FusionPixel(x: 0, y: 0), last = FusionPixel(x: 4, y: 4)
+        precondition(data.statistics(for: .point, selection: .init(origin)) == nil)
+        precondition(data.statistics(for: .point, selection: .init(last))?.average == 24)
+        precondition(data.statistics(for: .line, selection: .init(origin, last)) ==
+                     ThermalStatistics(minimum: 6, average: 15, maximum: 24, hottest: last, count: 4))
+        let a = FusionPixel(x: 1, y: 1), b = FusionPixel(x: 3, y: 2)
+        let box = ThermalStatistics(minimum: 6, average: 9.5, maximum: 13, hottest: b, count: 6)
+        precondition(data.statistics(for: .area, selection: .init(b, a)) == box)
+        precondition(data.statistics(for: .full, selection: nil) ==
+                     ThermalStatistics(minimum: 1, average: 12.5, maximum: 24, hottest: last, count: 24))
+        precondition(data.statistics(for: .area, selection: .init(a, FusionPixel(x: 6, y: 1))) == nil)
+        let rotation = ThermalOrientation.counterclockwise
+        let visible = rotation.displayPixel(b, in: size)
+        precondition(rotation.sourcePixel(visible, in: size) == b)
+        print("Point, line, area and all-frame radiometric statistics passed, including invalid samples")
     }
 
     private static func verifyManualAlignment(far: FusionCalibration, near: FusionCalibration) {

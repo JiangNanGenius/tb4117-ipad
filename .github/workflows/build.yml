@@ -46,8 +46,8 @@ jobs:
         run: |
           set -euo pipefail
           xcrun swiftc -O -D TB4117_HOST_TESTS \
-            DriverKitProbe/App/Fusion{Calibration,Renderer,AutoRegistration,LocalRegistration}.swift \
-            DriverKitProbe/App/ThermalSignal.swift DriverKitProbe/Tests/FusionRegistrationTest.swift \
+            DriverKitProbe/App/Fusion{Calibration,Optics,Renderer,AutoRegistration,LocalRegistration}.swift \
+            DriverKitProbe/App/Thermal{Signal,Snapshot}.swift DriverKitProbe/Tests/FusionRegistrationTest.swift \
             -o "$RUNNER_TEMP/tb4117-fusion-test"
           "$RUNNER_TEMP/tb4117-fusion-test"
           xcrun clang++ -std=c++17 -Wall -Wextra -Werror DriverKitProbe/Tests/ThermalXUTest.cpp \

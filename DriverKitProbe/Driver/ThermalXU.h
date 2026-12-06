@@ -12,6 +12,19 @@ constexpr uint16_t LegacyPacketSize = 512;
 constexpr size_t LegacyBlockCapacity = 47;
 constexpr uint8_t LegacySnapshotLengthRequest = 0x85;
 
+struct Region {
+    uint32_t x, y, width, height;
+
+    bool isValid() const {
+        return x < TB4117HotspotWidth && y < TB4117HotspotHeight && width > 0 && height > 0 &&
+            width <= TB4117HotspotWidth - x && height <= TB4117HotspotHeight - y;
+    }
+};
+
+struct RegionReading {
+    uint32_t x, y, tenths;
+};
+
 enum class Version { incomplete, modern, unrecognized };
 
 inline uint8_t sentinel(size_t index) { return static_cast<uint8_t>(0xa5 ^ (index * 29)); }
@@ -86,6 +99,7 @@ constexpr LegacyBlock legacyBlock(uint64_t setting) {
         case TB4117OverlayAlarmColor: return {3, 1, 47, 46, 1};
         case TB4117Emissivity: return {3, 1, 47, 16, 100, 4};
         case TB4117TemperatureRange: return {3, 1, 47, 6, 255};
+        case TB4117MeasurementMode: return {3, 2, 3, 1, 3};
         default: return {};
     }
 }
@@ -100,9 +114,68 @@ inline void setFieldValue(uint8_t* bytes, uint8_t width, uint32_t value) {
     for (uint8_t index = 0; index < width; ++index) bytes[index] = static_cast<uint8_t>(value >> (8 * index));
 }
 
+constexpr uint16_t RegionRequestSize = 234;
+constexpr uint16_t RegionResultSize = 236;
+
+inline bool regionRequest(const Region* regions, uint8_t count, uint8_t (&request)[RegionRequestSize]) {
+    if (count == 0 || count > 10) return false;
+    memset(request, 0, sizeof(request));
+    request[0] = 1;
+    request[8] = 0xea;
+    request[9] = 0x07;
+    request[13] = count;
+    for (uint8_t index = 0; index < count; ++index) {
+        const auto& bounds = regions[index];
+        if (!bounds.isValid()) return false;
+        auto* region = request + 14 + index * 22;
+        region[0] = index + 1;
+        region[1] = 1;
+        setFieldValue(region + 2, 4, bounds.x);
+        setFieldValue(region + 6, 4, bounds.y);
+        setFieldValue(region + 10, 4, bounds.width);
+        setFieldValue(region + 14, 4, bounds.height);
+        setFieldValue(region + 18, 4, 100);
+    }
+    return true;
+}
+
+inline bool regionReading(const Region& requested, uint8_t index, const uint8_t* reply, uint32_t size, RegionReading& value) {
+    constexpr uint32_t first = 26, stride = 21;
+    const uint32_t offset = first + index * stride;
+    if (!requested.isValid() || index >= 10 || size < offset + stride || reply[offset] != index + 1) return false;
+    const auto* region = reply + offset;
+    value = {fieldValue(region + 13, 4), fieldValue(region + 17, 4), fieldValue(region + 1, 4)};
+    return value.x >= requested.x && value.x - requested.x < requested.width &&
+        value.y >= requested.y && value.y - requested.y < requested.height &&
+        (value.tenths <= 15000 || value.tenths >= UINT32_MAX - 799);
+}
+
+inline bool readMeasurementMode(const uint8_t* bytes, uint16_t size, uint32_t& value) {
+    if (size != 3 || bytes[0] > 1 || bytes[1] < 1 || bytes[1] > 2 || bytes[2] > 1) return false;
+    value = bytes[2] != 0 ? 3 : bytes[1];
+    return true;
+}
+
+inline bool writeMeasurementMode(uint8_t* bytes, uint16_t size, uint64_t value) {
+    uint32_t previous;
+    if (!readMeasurementMode(bytes, size, previous) || value < 1 || value > 3) return false;
+    bytes[0] = 1;
+    if (value < 3) bytes[1] = static_cast<uint8_t>(value);
+    bytes[2] = value == 3;
+    return true;
+}
+
+inline bool blockValue(LegacyBlock field, const uint8_t* bytes, uint16_t size, uint32_t& value) {
+    if (field.group == 3 && field.command == 2) return readMeasurementMode(bytes, size, value);
+    if (field.offset + field.width > size) return false;
+    value = fieldValue(bytes + field.offset, field.width);
+    return value <= field.maximum;
+}
+
 inline bool validatedBlock(LegacyBlock field, const uint8_t* bytes, uint16_t size) {
     if (size != field.wireSize && !(field.group == 3 && field.command == 1 && size == 32)) return false;
-    if (field.offset + field.width > size || fieldValue(bytes + field.offset, field.width) > field.maximum) return false;
+    uint32_t value;
+    if (!blockValue(field, bytes, size, value)) return false;
     if (field.group == 2 && field.command == 5 && !knownPalette(bytes[field.offset])) return false;
     if (field.group != 3 || field.command != 1) return true;
     // Empty or echoed settings cannot provide the unchanged measurement fields for a write.
@@ -121,6 +194,7 @@ inline bool editLegacyBlock(LegacyBlock field, const uint8_t* bytes, uint16_t si
     memcpy(packet, header, sizeof(header));
     memcpy(packet + LegacyHeaderSize, bytes, size);
     packet[LegacyHeaderSize] = 1;
+    if (field.group == 3 && field.command == 2) return writeMeasurementMode(packet + LegacyHeaderSize, size, value);
     setFieldValue(packet + LegacyHeaderSize + field.offset, field.width, static_cast<uint32_t>(value));
     return true;
 }
@@ -172,13 +246,12 @@ int32_t sendLegacySetting(bool& initialized, uint64_t setting, uint64_t value, i
 }
 
 template <typename Request>
-int32_t getLegacy(uint8_t group, uint8_t command, bool channel, uint8_t request, uint8_t* output,
-                  uint16_t capacity, uint16_t& actual, int32_t malformed, Request transfer) {
+int32_t exchangeLegacy(uint8_t group, uint8_t request, uint8_t* prefix, uint16_t sent, uint8_t* output,
+                       uint16_t capacity, uint16_t& actual, int32_t malformed, Request transfer) {
     actual = 0;
-    if (capacity == 0 || capacity > LegacyPacketSize - LegacyHeaderSize) return malformed;
+    if (sent < LegacyHeaderSize || sent > LegacyPacketSize || capacity == 0 ||
+        capacity > LegacyPacketSize - LegacyHeaderSize) return malformed;
     const uint16_t selector = static_cast<uint16_t>(group) << 8;
-    uint8_t prefix[] = {LegacyHeaderSize, 0, command, 1};
-    const uint16_t sent = channel ? sizeof(prefix) : LegacyHeaderSize;
     uint16_t transferred = 0;
     auto status = transfer(0x21, request, selector, prefix, sent, transferred);
     if (status != 0 || transferred != sent) return status != 0 ? status : malformed;
@@ -186,10 +259,18 @@ int32_t getLegacy(uint8_t group, uint8_t command, bool channel, uint8_t request,
     status = transfer(0xa1, request, selector, response, capacity + LegacyHeaderSize, transferred);
     if (status != 0) return status;
     if (transferred <= LegacyHeaderSize || transferred > capacity + LegacyHeaderSize ||
-        response[0] != LegacyHeaderSize || response[2] != command) return malformed;
+        response[0] != LegacyHeaderSize || response[2] != prefix[2]) return malformed;
     actual = transferred - LegacyHeaderSize;
     memcpy(output, response + LegacyHeaderSize, actual);
     return 0;
+}
+
+template <typename Request>
+int32_t getLegacy(uint8_t group, uint8_t command, bool channel, uint8_t request, uint8_t* output,
+                  uint16_t capacity, uint16_t& actual, int32_t malformed, Request transfer) {
+    uint8_t prefix[] = {LegacyHeaderSize, 0, command, 1};
+    return exchangeLegacy(group, request, prefix, channel ? sizeof(prefix) : LegacyHeaderSize,
+                          output, capacity, actual, malformed, transfer);
 }
 
 }

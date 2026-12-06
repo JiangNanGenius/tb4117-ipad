@@ -268,6 +268,23 @@ enum USBPreview {
         return ThermalHotspot(x: result.x, y: result.y, celsius: celsius)
     }
 
+    static func readRegion(_ selection: ThermalSampleSelection) -> (reading: ThermalHotspot?, status: UInt32) {
+        var connection: UInt32 = 0
+        let driver = TB4117Connect(&connection)
+        defer { TB4117Close(connection) }
+        guard driver.hostStatus == 0 else { return (nil, driver.hostStatus) }
+        let a = selection.start, b = selection.end
+        let x = min(a.x, b.x), y = min(a.y, b.y)
+        guard x >= 0, y >= 0, max(a.x, b.x) < ThermalHotspot.width, max(a.y, b.y) < ThermalHotspot.height else {
+            return (nil, 0xE00002C2)
+        }
+        let result = TB4117QueryRegion(connection, UInt32(x), UInt32(y), UInt32(abs(a.x - b.x) + 1), UInt32(abs(a.y - b.y) + 1))
+        let celsius = Double(Int32(bitPattern: result.temperatureTenths)) / 10
+        guard result.status == 0 else { return (nil, result.status) }
+        guard (-80...1500).contains(celsius) else { return (nil, 0xE00002CE) }
+        return (ThermalHotspot(x: result.x, y: result.y, celsius: celsius), 0)
+    }
+
     struct TemperatureReadings: Sendable {
         let maximum: ThermalHotspot?
         let center: Double?

@@ -380,6 +380,7 @@ final class ThermalSession {
     }
 
     struct Capture: Sendable {
+        let id = UUID()
         let data: ThermalSnapshot
         let image: CGImage
         var osd: ThermalOSD? = nil
@@ -416,7 +417,6 @@ final class ThermalSession {
     var lagProgress = FusionLagProgress.waitingForFrames
     var manualFusionLag: Int?
     var cachedFusionLag: Int?
-    var selectedPoint: ThermalPoint?
 
     var deviceReady: Bool { phase == .live || phase == .snapshot }
 
@@ -460,7 +460,6 @@ final class ThermalSession {
         framesPerSecond = nil
         capture = nil
         previewStill = nil
-        selectedPoint = nil
         captureError = nil
         snapshotReport = ""
         synchronizationReport = ""
@@ -551,7 +550,6 @@ final class ThermalSession {
             let result = Capture(data: snapshot, image: image, osd: ThermalOSD.extract(from: image))
             capture = result
             previewStill = nil
-            selectedPoint = nil
             return result
         }
         captureError = read.report

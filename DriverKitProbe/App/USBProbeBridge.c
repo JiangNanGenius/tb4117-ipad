@@ -361,6 +361,24 @@ TB4117HotspotResult TB4117QueryHotspot(uint32_t connection) {
                                 .temperatureTenths = (uint32_t)values[2]};
 }
 
+TB4117HotspotResult TB4117QueryRegion(uint32_t connection, uint32_t x, uint32_t y, uint32_t width, uint32_t height) {
+    const TB4117StreamInfo driver = TB4117CopyVideoStatus(connection);
+    if (driver.hostStatus != 0) return (TB4117HotspotResult){.status = driver.hostStatus};
+    if (driver.protocolVersion < TB4117MeasurementProtocolMinimum) {
+        return (TB4117HotspotResult){.status = (uint32_t)kIOReturnUnsupported};
+    }
+    const uint64_t bounds[] = {x, y, width, height};
+    uint64_t values[TB4117HotspotResultCount] = {0};
+    uint32_t count = TB4117HotspotResultCount;
+    kern_return_t status = IOConnectCallScalarMethod(connection, TB4117ReadRegion, bounds, 4, values, &count);
+    if (status != KERN_SUCCESS) return (TB4117HotspotResult){.status = (uint32_t)status};
+    if (count != TB4117HotspotResultCount || values[0] < x || values[0] - x >= width ||
+        values[1] < y || values[1] - y >= height || values[2] > UINT32_MAX) {
+        return (TB4117HotspotResult){.status = (uint32_t)kIOReturnBadMedia};
+    }
+    return (TB4117HotspotResult){.x = (uint32_t)values[0], .y = (uint32_t)values[1], .temperatureTenths = (uint32_t)values[2]};
+}
+
 TB4117TemperatureResult TB4117QueryTemperatures(uint32_t connection, uint32_t mask) {
     const uint32_t driverStatus = controlDriverStatus(connection);
     if (driverStatus != 0) return (TB4117TemperatureResult){.status = driverStatus};

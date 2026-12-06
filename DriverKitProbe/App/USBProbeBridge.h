@@ -151,6 +151,7 @@ TB4117SettingResult TB4117ReadSetting(uint32_t connection, uint32_t setting);
 TB4117SettingResult TB4117WriteSetting(uint32_t connection, uint32_t setting, uint32_t value);
 TB4117ControlResult TB4117ProbeControl(uint32_t connection, uint32_t setting, int32_t value, uint32_t transport);
 TB4117HotspotResult TB4117QueryHotspot(uint32_t connection);
+TB4117HotspotResult TB4117QueryRegion(uint32_t connection, uint32_t x, uint32_t y, uint32_t width, uint32_t height);
 TB4117TemperatureResult TB4117QueryTemperatures(uint32_t connection, uint32_t mask);
 TB4117ChannelDiagnostics TB4117CheckThermalChannel(uint32_t connection, uint32_t retry);
 TB4117ControlAttempt TB4117ReadControlAttempt(uint32_t connection, uint32_t index);

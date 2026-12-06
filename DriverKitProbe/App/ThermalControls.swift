@@ -4,15 +4,18 @@ import SwiftUI
 fileprivate enum CameraField: UInt32, CaseIterable, Sendable {
     case brightness, contrast, palette, flip, overlayMax, overlayMin, overlayAverage, overlayStream, overlayCenter
     case manualCorrection, backgroundCorrection, streamCoding
-    case thermometryEnabled, overlayBackground, overlayAlarmColor, emissivity, temperatureRange
+    case thermometryEnabled, overlayBackground, overlayAlarmColor, emissivity, temperatureRange, measurementMode
 
     static let imageValues: [Self] = [.brightness, .contrast, .palette]
     static let overlays: [Self] = [.overlayStream, .overlayCenter, .overlayMax, .overlayMin, .overlayAverage,
                                    .overlayBackground, .overlayAlarmColor]
     static let thermometry: [Self] = [.thermometryEnabled, .emissivity, .temperatureRange] + overlays
 
-    var needsSettingsBlock: Bool { self == .flip || Self.thermometry.contains(self) }
-    var needsNewDriver: Bool { rawValue >= Self.thermometryEnabled.rawValue }
+    var needsSettingsBlock: Bool { self == .flip || self == .measurementMode || Self.thermometry.contains(self) }
+    var minimumDriver: UInt32 {
+        if self == .measurementMode { return UInt32(TB4117MeasurementProtocolMinimum) }
+        return UInt32(rawValue >= Self.thermometryEnabled.rawValue ? TB4117SettingsProtocolMinimum : TB4117ControlsProtocolMinimum)
+    }
 
     var title: String {
         switch self {
@@ -33,6 +36,7 @@ fileprivate enum CameraField: UInt32, CaseIterable, Sendable {
         case .overlayAlarmColor: "温度报警颜色"
         case .emissivity: "发射率"
         case .temperatureRange: "测温范围编号"
+        case .measurementMode: "模组测温模式"
         }
     }
 
@@ -55,6 +59,7 @@ fileprivate enum CameraField: UInt32, CaseIterable, Sendable {
         case .overlayAlarmColor: UInt32(TB4117OverlayAlarmColor)
         case .emissivity: UInt32(TB4117Emissivity)
         case .temperatureRange: UInt32(TB4117TemperatureRange)
+        case .measurementMode: UInt32(TB4117MeasurementMode)
         }
     }
 }
@@ -247,7 +252,7 @@ final class ThermalControlModel {
             var readings: [(CameraField, TB4117ControlResult)] = []
             if probe.status == 0 || Self.offersWriteOnlyControls(probe) {
                 for field in CameraField.allCases {
-                    let result = field.needsNewDriver && driver.protocolVersion < UInt32(TB4117SettingsProtocolMinimum)
+                    let result = driver.protocolVersion < field.minimumDriver
                         ? Self.driverUpdateError() : await Self.request(connection, field: field)
                     readings.append((field, result))
                 }
@@ -285,12 +290,20 @@ final class ThermalControlModel {
             }
             var checked: [(CameraField, TB4117ControlResult)] = []
             for field in queries {
+                guard driver.protocolVersion >= field.minimumDriver else {
+                    checked.append((field, Self.driverUpdateError()))
+                    continue
+                }
                 let read = await Self.request(connection, field: field, value: -1, transport: UInt32(TB4117ControlThermalLegacy))
                 checked.append((field, read))
                 if read.status == 0xE00002D6 || read.status == 0xE00002C0 { break }
             }
             var readings: [(CameraField, TB4117ControlResult)] = []
-            for field in fields { readings.append((field, await Self.request(connection, field: field))) }
+            for field in fields {
+                let result = driver.protocolVersion < field.minimumDriver
+                    ? Self.driverUpdateError() : await Self.request(connection, field: field)
+                readings.append((field, result))
+            }
             return (checked, readings, Self.controlAttempts(connection))
         } complete: { checked, readings, attempts in
             if !attempts.isEmpty { self.channelAttempts = attempts }
@@ -415,9 +428,9 @@ final class ThermalControlModel {
                 self.store(field, result)
                 if sent { self.sentValues[field] = value }
                 else { self.sentValues.removeValue(forKey: field) }
-            } else if transport == UInt32(TB4117ControlThermalLegacy),
-                      field.needsSettingsBlock || result.stage == UInt32(TB4117ControlReadback) {
-                if result.stage == UInt32(TB4117ControlReadback) {
+            } else if result.stage == UInt32(TB4117ControlReadback) ||
+                        (transport == UInt32(TB4117ControlThermalLegacy) && field.needsSettingsBlock) {
+                if result.stage == UInt32(TB4117ControlReadback), result.writable != 0 {
                     var actual = result
                     actual.status = 0
                     actual.stage = UInt32(TB4117ControlComplete)
@@ -578,6 +591,7 @@ struct ThermalControls: View {
     let previewRequest: UUID?
     let onOriginalThermal: () -> Void
     let onDisplaySettings: () -> Void
+    let onMeasurement: () -> Void
     let onDiagnostics: () -> Void
     @State private var maintenanceConfirmation: ModuleMaintenance?
     @State private var panel = Panel.image
@@ -660,12 +674,29 @@ struct ThermalControls: View {
                 .buttonStyle(ThermalActionStyle()).disabled(!canEdit)
         }
         overlay(.thermometryEnabled)
+        if let reading = editable(.measurementMode), reading.writable != UInt32(TB4117WriteOnly) {
+            Picker("模组测温模式", selection: Binding(get: { reading.value }, set: { model.write(.measurementMode, value: $0) })) {
+                Text("普通（1）").tag(Int32(1))
+                Text("专家（2）").tag(Int32(2))
+                Text("ROI 区域").tag(Int32(3))
+            }
+            .pickerStyle(.menu).disabled(!canEdit)
+            .accessibilityIdentifier("module.measurementMode")
+        } else {
+            unavailable(.measurementMode)
+        }
+        if model.offersWriteOnlyControls {
+            Button("读回模组测温模式", systemImage: "arrow.clockwise") { model.readLegacyGroup(.measurementMode) }
+                .buttonStyle(ThermalActionStyle()).disabled(!canEdit)
+        }
         exposure(.emissivity)
         unavailable(.temperatureRange)
         Divider()
         ForEach(CameraField.overlays, id: \.self) { field in overlay(field) }
         Button("本机温度显示与叠字", systemImage: "thermometer.medium", action: onDisplaySettings)
             .buttonStyle(ThermalActionStyle())
+        Button("打开点、线、区域测温", systemImage: "scope", action: onMeasurement)
+            .buttonStyle(ThermalActionStyle()).disabled(recording || busy || model.operation != nil)
     }
 
     private var maintenancePanel: some View {

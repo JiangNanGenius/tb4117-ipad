@@ -2,6 +2,7 @@ import SwiftUI
 
 struct FusionViewGeometry: Equatable, Sendable {
     let base: FusionCalibration
+    let reference: FusionCalibration
     let fit: FusionCalibration
     let coverage: CGRect
     let crop: CGRect
@@ -727,6 +728,9 @@ struct ThermalCamera: View {
                     preferredMode = .thermal
                 }, onDisplaySettings: {
                     settingsPage = .display
+                }, onMeasurement: {
+                    showControls = false
+                    onThermalSnapshot()
                 }) {
                     showControls = false
                     onDiagnostics()
@@ -1070,20 +1074,23 @@ struct ThermalCamera: View {
         } else if let mount, mount.matchingFraming(rear: rear.size, thermal: thermal.size) != nil {
             let previous = mountDistance.previousFit
             let savedCurrent = adjustments.correction(for: mount, cameraID: rear.cameraID)
-            if let previous, savedCurrent == FusionAdjustment(),
-               adjustments.correction(for: previous, cameraID: rear.cameraID) != FusionAdjustment() {
+            if let previous, savedCurrent == FusionAdjustment(), adjustments.fitted(for: mount, cameraID: rear.cameraID) == nil,
+               adjustments.correction(for: previous, cameraID: rear.cameraID) != FusionAdjustment() ||
+                adjustments.fitted(for: previous, cameraID: rear.cameraID) != nil {
                 base = previous
             } else {
                 base = mount
             }
             source = "13 英寸手工预置 · \(mountDistance.shortLabel)"
         } else { return nil }
+        let reference = adjustments.fitted(for: base, cameraID: rear.cameraID) ?? base
         let correction = adjustments.correction(for: base, cameraID: rear.cameraID)
-        guard let fit = correction.applied(to: base).matchingFraming(rear: rear.size, thermal: thermal.size) else { return nil }
+        guard let fit = correction.applied(to: reference).matchingFraming(rear: rear.size, thermal: thermal.size) else { return nil }
         let previous = lastGeometry?.fit == fit ? lastGeometry?.coverage : nil
-        guard let coverage = FusionCrop.fitted(to: fit, retaining: previous) else { return nil }
-        let label = correction == FusionAdjustment() ? source : source + " · 微调已锁定"
-        return FusionViewGeometry(base: base, fit: fit, coverage: coverage,
+        guard let coverage = previous ?? FusionCrop.intersection(FusionTransform(fit)) else { return nil }
+        let lens = fit.optics == nil ? "" : (fit.optics?.radial == 0 ? " · 透视已校准" : " · 透视与镜头已校准")
+        let label = source + lens + (correction == FusionAdjustment() ? "" : " · 微调已锁定")
+        return FusionViewGeometry(base: base, reference: reference, fit: fit, coverage: coverage,
                                   crop: FusionCrop.zoomed(coverage, by: appliedLook.zoom), source: label)
     }
 

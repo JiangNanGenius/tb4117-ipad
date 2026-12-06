@@ -39,6 +39,7 @@ struct ThermalAlignment: View {
     @State private var draftImage: CGImage?
     @State private var fineTuning: FusionAdjustment?
     @State private var checkError: Double?
+    @State private var compareGeometry = false
     @State private var stage: DistanceStage?
     @State private var nearAnchor: FusionDistanceProfile.Anchor?
     @State private var calibrationCameraID: String?
@@ -68,18 +69,27 @@ struct ThermalAlignment: View {
         var measurement: ThermalSnapshot?
     }
 
+    private struct DraftRender: Equatable, Sendable {
+        let fit: FusionCalibration
+        let comparison: Bool
+    }
+
     private var delay: Int { session.appliedFusionLag }
     private var rear: FusionFrame? { frozen?.rear ?? pair?.rear ?? latestRear }
     private var thermal: FusionFrame? { frozen?.thermal ?? pair?.thermal ?? session.fusionFrame }
     private var geometry: FusionViewGeometry? { frozen.map(\.geometry) ?? pair?.geometry }
     private var fineFit: FusionCalibration? {
-        guard let frozen, let fineTuning, let base = frozen.geometry?.base else { return nil }
-        return fineTuning.applied(to: base).matchingFraming(rear: frozen.rear.size, thermal: frozen.thermal.size)
+        guard let frozen, let fineTuning, let reference = frozen.geometry?.reference else { return nil }
+        return fineTuning.applied(to: reference).matchingFraming(rear: frozen.rear.size, thermal: frozen.thermal.size)
     }
     private var previewFit: FusionCalibration? { draft ?? fineFit }
     private var activeFit: FusionCalibration? { previewFit ?? geometry?.fit }
+    private var draftRender: DraftRender? {
+        guard frozen != nil, let fit = compareGeometry ? activeFit : previewFit else { return nil }
+        return .init(fit: fit, comparison: compareGeometry)
+    }
     private var overlay: CGImage? {
-        if previewFit != nil { return draftImage }
+        if draftRender != nil { return draftImage }
         if let frozen { return frozen.image }
         guard let pair, let processed, processed.arrival == pair.thermal.arrival else { return nil }
         return processed.image
@@ -103,15 +113,22 @@ struct ThermalAlignment: View {
                 .pickerStyle(.segmented).frame(maxWidth: 320).disabled(frozen != nil)
             }
             Text(pairLabel).font(.footnote.monospacedDigit()).foregroundStyle(ThermalTheme.muted)
-            if overlay != nil || showOverlay {
+            if overlay != nil || showOverlay || draftRender != nil {
                 Picker("显示方式", selection: $showOverlay) {
                     Text("双画面").tag(false)
-                    Text("成片预览").tag(true)
+                    Text(compareGeometry ? "叠图对照" : "成片预览").tag(true)
                 }
                 .pickerStyle(.segmented).frame(maxWidth: 320)
                 .accessibilityIdentifier("alignment.display")
             }
-            if showOverlay { overlayPanel } else { sourcePanels }
+            if showOverlay {
+                overlayPanel
+                if frozen != nil, activeFit != nil {
+                    Toggle("显示叠图以检查重影", isOn: $compareGeometry)
+                        .font(.subheadline)
+                        .accessibilityIdentifier("alignment.comparison")
+                }
+            } else { sourcePanels }
             if let base = frozen?.geometry?.base, fineTuning != nil { fineTuningPanel(base) }
             else if frozen != nil { calibrationActions }
             if let fit = activeFit { parameters(fit) }
@@ -121,7 +138,9 @@ struct ThermalAlignment: View {
         .task(id: takingSnapshot) {
             if takingSnapshot { await freezeSnapshot() }
         }
-        .task(id: previewFit) { await renderDraft() }
+        .task(id: draftRender) { await renderDraft() }
+        .onChange(of: rearPoints) { _, _ in invalidateFit() }
+        .onChange(of: thermalPoints) { _, _ in invalidateFit() }
         .sheet(isPresented: $importing) { importSheet }
     }
 
@@ -154,7 +173,7 @@ struct ThermalAlignment: View {
         let layout = wide ? AnyLayout(HStackLayout(alignment: .top, spacing: 12)) :
             AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
         let panelHeight = min(310, max(180, height * (wide ? 0.43 : 0.28)))
-        let maxPoints = stage == nil ? 2 : 6
+        let maxPoints = 12
         return layout {
             AlignmentSource(title: "iPad 后摄", symbol: "camera", frame: rear, height: panelHeight,
                             status: rearProblem ?? "等待后摄画面。", orientation: .original, uprightOSD: false,
@@ -192,10 +211,16 @@ struct ThermalAlignment: View {
 
     private var calibrationActions: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(stage == nil ? "在两张图点同一个位置可修正偏移，各点两个位置可校准比例和角度。" :
-                    "按相同顺序标四个分散的位置。可再标一至两个位置，供校准后检查。")
+            Text("同一平面上的四个以上标点可校准透视。按相同顺序点两张图，尽量覆盖四周。")
                 .font(.subheadline).foregroundStyle(ThermalTheme.muted)
-            Toggle("镜像热像", isOn: $mirror)
+            Text(stage == nil ? "各点一个位置可平移。标满 10 对且分布足够广时，会检查是否需要修正镜头弯曲。" :
+                    "在相同安装位置重复标点。标满 10 对且分布足够广时，会检查是否需要修正镜头弯曲。")
+                .font(.footnote).foregroundStyle(ThermalTheme.muted)
+            if rearPoints.count >= 5 || thermalPoints.count >= 5 {
+                Text("最后一对标点用于独立校验。")
+                    .font(.footnote).foregroundStyle(ThermalTheme.muted)
+            }
+            Toggle("镜像热像", isOn: Binding(get: { mirror }, set: { mirror = $0; invalidateFit() }))
                 .disabled(stage == .far)
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 9) { solveButton; resetButton; reportButton }
@@ -220,8 +245,9 @@ struct ThermalAlignment: View {
     private var solveButton: some View {
         let countsAgree = rearPoints.count == thermalPoints.count
         let single = stage == nil && rearPoints.count == 1 && activeFit?.mirror == mirror
-        let multiple = stage == nil ? rearPoints.count == 2 : (4...6).contains(rearPoints.count)
-        return Button(single ? "按单点对齐" : "计算校准", systemImage: "scope", action: solve)
+        let multiple = (stage == nil && rearPoints.count == 2) || (4...12).contains(rearPoints.count)
+        let title = single ? "按单点对齐" : (rearPoints.count >= 4 ? "计算镜头校准" : "计算校准")
+        return Button(title, systemImage: "scope", action: solve)
             .buttonStyle(ThermalActionStyle(prominent: true)).disabled(!countsAgree || !(single || multiple))
     }
 
@@ -306,12 +332,16 @@ struct ThermalAlignment: View {
             Text(String(format: "比例 %.3f× · 旋转 %+.2f° · X %+.2f%% · Y %+.2f%%",
                         fit.scale, fit.rotation, fit.x * 100, fit.y * 100))
                 .font(.system(.footnote, design: .monospaced)).foregroundStyle(ThermalTheme.muted).textSelection(.enabled)
+            if let optics = fit.optics {
+                Text(optics.radial == 0 ? "横纵比例与透视已校准" : "横纵比例、透视与径向畸变已校准")
+                    .font(.footnote).foregroundStyle(ThermalTheme.muted)
+            }
             if let anchor = draftAnchor {
                 Text(String(format: "标点均方根误差 %.1f 后摄像素", anchor.errorPixels))
                     .font(.footnote.monospacedDigit())
             }
             if let checkError {
-                Text(String(format: "校验点 P90 %.1f px（折算到 640 宽）", checkError))
+                Text(String(format: "预留点误差 %.1f px（折算到 640 宽）", checkError))
                     .font(.footnote.monospacedDigit())
                     .foregroundStyle(checkError <= 10 ? ThermalTheme.green : ThermalTheme.red)
             }
@@ -319,7 +349,8 @@ struct ThermalAlignment: View {
                 Button(stage == .near ? "确认近处" : (stage == .far ? "保存双距离" : "保存校准"),
                        systemImage: "checkmark.circle", action: saveDraft)
                     .buttonStyle(ThermalActionStyle(prominent: true))
-                    .disabled(stage != nil && draftAnchor?.usable != true)
+                    .disabled((stage != nil && draftAnchor?.usable != true) ||
+                              (draftAnchor?.usable == false) || (checkError ?? 0) > 10)
             } else if stage == nil {
                 ViewThatFits(in: .horizontal) {
                     HStack { openFusion; quickFineTuning }
@@ -409,6 +440,18 @@ struct ThermalAlignment: View {
         draftImage = nil
         fineTuning = nil
         checkError = nil
+        compareGeometry = false
+        showOverlay = false
+        notice = nil
+    }
+
+    private func invalidateFit() {
+        guard draft != nil else { return }
+        draft = nil
+        draftAnchor = nil
+        draftImage = nil
+        checkError = nil
+        compareGeometry = false
         showOverlay = false
         notice = nil
     }
@@ -432,10 +475,14 @@ struct ThermalAlignment: View {
             draftAnchor = nil
             draft = baseline.aligning(rearPixel: rearPoints[0], thermalPixel: thermalPoints[0])
         } else {
-            let used = stage == nil ? 2 : 4
-            let result = FusionCalibration.measurement(rear: frozen.rear.size, thermal: frozen.thermal.size,
-                                                       rearPoints: Array(rearPoints.prefix(used)),
-                                                       thermalPoints: Array(thermalPoints.prefix(used)), mirror: mirror)
+            let count = rearPoints.count
+            let used = count > 4 ? count - 1 : count
+            let rearMarks = Array(rearPoints.prefix(used)), heatMarks = Array(thermalPoints.prefix(used))
+            let result = used == 2 ?
+                FusionCalibration.measurement(rear: frozen.rear.size, thermal: frozen.thermal.size,
+                                              rearPoints: rearMarks, thermalPoints: heatMarks, mirror: mirror) :
+                FusionCalibration.opticalMeasurement(rear: frozen.rear.size, thermal: frozen.thermal.size,
+                                                     rearPoints: rearMarks, thermalPoints: heatMarks, mirror: mirror)
             draftAnchor = result
             draft = result?.fit
             if let fit = result?.fit, rearPoints.count > used {
@@ -443,44 +490,54 @@ struct ThermalAlignment: View {
                 let errors = zip(rearPoints.dropFirst(used), thermalPoints.dropFirst(used)).map { rearPoint, thermalPoint in
                     let projected = transform.project(CGPoint(x: Double(thermalPoint.x) + 0.5, y: Double(thermalPoint.y) + 0.5))
                     return hypot(projected.x - (Double(rearPoint.x) + 0.5), projected.y - (Double(rearPoint.y) + 0.5))
-                }.sorted()
-                checkError = errors[min(errors.count - 1, Int(ceil(Double(errors.count) * 0.9)) - 1)] * 640 / Double(fit.rear.width)
+                }
+                if let error = errors.max(), error.isFinite {
+                    checkError = error * 640 / Double(fit.rear.width)
+                } else { checkError = .infinity }
             }
         }
         guard draft != nil else {
             notice = ("标点太集中或参数超出范围，请重选分散的共同位置。", true)
             return
         }
+        compareGeometry = draft?.optics != nil
         showOverlay = true
-        notice = draftAnchor?.usable == false ? ("标点误差较大，请核对两张图上的位置。", true) : nil
+        notice = draftAnchor?.usable == false || (checkError ?? 0) > 10
+            ? ("校验误差较大。请在同一平面重新选择对应位置。", true) : nil
     }
 
     private func renderDraft() async {
-        guard let frozen, let draft = previewFit, let overlap = FusionCrop.intersection(FusionTransform(draft)) else {
+        guard let frozen, let request = draftRender, let overlap = FusionCrop.intersection(FusionTransform(request.fit)) else {
             draftImage = nil
             return
         }
         let crop = FusionCrop.zoomed(overlap, by: zoom)
         let color = style, amount = Float(strength), input = thermalInput, polarity = grayPolarity
         let image = await Task.detached(priority: .userInitiated) {
+            if request.comparison {
+                return FusionRenderer.registrationPreview(rear: frozen.rear, thermal: frozen.thermal, calibration: request.fit, crop: crop)
+            }
             if let data = frozen.measurement {
-                return FusionRenderer.temperatureMap(rear: frozen.rear, data: data, fit: draft, crop: crop,
+                return FusionRenderer.temperatureMap(rear: frozen.rear, data: data, fit: request.fit, crop: crop,
                                                       strength: amount, style: color)?.frame.image
             }
-            return FusionRenderer.render(rear: frozen.rear, thermal: frozen.thermal, calibration: draft,
+            return FusionRenderer.render(rear: frozen.rear, thermal: frozen.thermal, calibration: request.fit,
                                          crop: crop, strength: amount, style: color, grayPolarity: polarity,
                                          input: input, suppressGhosts: true)
         }.value
-        guard !Task.isCancelled, previewFit == draft else { return }
+        guard !Task.isCancelled, draftRender == request else { return }
         draftImage = image
     }
 
     private func saveDraft() {
-        guard let draft else { return }
-        if stage == nil, let frozen, let base = frozen.geometry?.base,
-           let correction = FusionAdjustment.between(base: base, target: draft) {
+        guard let draft, (checkError ?? 0) <= 10, draftAnchor?.usable != false else { return }
+        if stage == nil, let frozen, let geometry = frozen.geometry {
             var adjustments = FusionManualAdjustments.parse(adjustmentCode)
-            adjustments.save(correction, for: base, cameraID: frozen.rear.cameraID)
+            if let correction = FusionAdjustment.between(base: geometry.reference, target: draft) {
+                adjustments.save(correction, for: geometry.base, cameraID: frozen.rear.cameraID)
+            } else {
+                adjustments.saveFit(draft, for: geometry.base, cameraID: frozen.rear.cameraID)
+            }
             adjustmentCode = adjustments.code
             resumeLive()
             notice = ("已保存本距离档的标点校准。", false)
@@ -526,7 +583,10 @@ struct ThermalAlignment: View {
         }
         draft = fit
         draftAnchor = nil
+        checkError = nil
+        draftImage = nil
         mirror = fit.mirror
+        compareGeometry = fit.optics != nil
         showOverlay = true
         notice = nil
     }

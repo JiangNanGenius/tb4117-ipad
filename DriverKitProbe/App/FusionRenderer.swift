@@ -10,6 +10,7 @@ struct FusionTransform {
     let radians: CGFloat
     let mirror: CGFloat
     let center: CGPoint
+    let optics: FusionOptics?
     private let cosine: CGFloat
     private let sine: CGFloat
 
@@ -19,6 +20,7 @@ struct FusionTransform {
         magnification = calibration.scale * Double(rear.width) / Double(thermal.width)
         radians = calibration.rotation * .pi / 180
         mirror = calibration.mirror ? -1 : 1
+        optics = calibration.optics
         center = CGPoint(x: Double(rear.width) * (0.5 + calibration.x),
                          y: Double(rear.height) * 0.5 + Double(rear.width) * calibration.y)
         cosine = cos(radians)
@@ -26,19 +28,34 @@ struct FusionTransform {
     }
 
     func project(_ thermalPoint: CGPoint) -> CGPoint {
-        let x = (thermalPoint.x - CGFloat(thermal.width) / 2) * mirror
-        let y = thermalPoint.y - CGFloat(thermal.height) / 2
+        let width = Double(thermal.width)
+        let normalized = SIMD2((Double(thermalPoint.x) - width / 2) / width,
+                               (Double(thermalPoint.y) - Double(thermal.height) / 2) / width)
+        let affine = optics?.inverse(normalized) ?? normalized
+        let x = affine.x * width * mirror
+        let y = affine.y * width
         return CGPoint(x: center.x + magnification * (x * cosine - y * sine),
                        y: center.y + magnification * (x * sine + y * cosine))
     }
 
-    func unproject(_ rearPoint: CGPoint) -> CGPoint {
+    func affineSensor(_ rearPoint: CGPoint) -> SIMD2<Double> {
         let x = (rearPoint.x - center.x) / magnification
         let y = (rearPoint.y - center.y) / magnification
-        return CGPoint(x: CGFloat(thermal.width) / 2 + (x * cosine + y * sine) * mirror,
-                       y: CGFloat(thermal.height) / 2 - x * sine + y * cosine)
+        let width = Double(thermal.width)
+        return SIMD2((x * cosine + y * sine) * mirror / width, (-x * sine + y * cosine) / width)
     }
 
+    func unprojectAffine(_ rearPoint: CGPoint) -> CGPoint { pixel(affineSensor(rearPoint)) }
+
+    func unproject(_ rearPoint: CGPoint) -> CGPoint {
+        let affine = affineSensor(rearPoint)
+        return pixel(optics?.sensor(affine) ?? affine)
+    }
+
+    private func pixel(_ normalized: SIMD2<Double>) -> CGPoint {
+        let width = Double(thermal.width)
+        return CGPoint(x: width * (0.5 + normalized.x), y: Double(thermal.height) / 2 + width * normalized.y)
+    }
 }
 
 enum FusionCrop {
@@ -74,8 +91,9 @@ enum FusionCrop {
     private static func intersection(_ transform: FusionTransform, constrainedBy others: [FusionTransform]) -> CGRect? {
         let w = Double(transform.thermal.width), h = Double(transform.thermal.height)
         guard w > inset * 2, h > inset * 2 else { return nil }
-        var polygon = [CGPoint(x: inset, y: inset), CGPoint(x: w - inset, y: inset),
-                       CGPoint(x: w - inset, y: h - inset), CGPoint(x: inset, y: h - inset)].map(transform.project)
+        let sensor = CGRect(x: inset, y: inset, width: w - inset * 2, height: h - inset * 2)
+        var polygon = boundary(sensor, steps: transform.optics == nil ? 1 : 16).map(transform.project)
+        guard polygon.allSatisfy({ $0.x.isFinite && $0.y.isFinite }) else { return nil }
         polygon = clip(polygon) { $0.x - inset }
         polygon = clip(polygon) { Double(transform.rear.width) - inset - $0.x }
         polygon = clip(polygon) { $0.y - inset }
@@ -108,12 +126,19 @@ enum FusionCrop {
         guard crop.minX >= inset, crop.minY >= inset,
               crop.maxX <= Double(transform.rear.width) - inset,
               crop.maxY <= Double(transform.rear.height) - inset else { return false }
-        let corners = [CGPoint(x: crop.minX, y: crop.minY), CGPoint(x: crop.maxX, y: crop.minY),
-                       CGPoint(x: crop.maxX, y: crop.maxY), CGPoint(x: crop.minX, y: crop.maxY)]
-        return corners.map(transform.unproject).allSatisfy {
+        let edge = boundary(crop, steps: transform.optics == nil ? 1 : 12)
+        return edge.lazy.map(transform.unproject).allSatisfy {
             $0.x >= inset && $0.y >= inset &&
                 $0.x <= Double(transform.thermal.width) - inset && $0.y <= Double(transform.thermal.height) - inset
         }
+    }
+
+    private static func boundary(_ rect: CGRect, steps: Int) -> [CGPoint] {
+        let fractions = (0..<steps).map { Double($0) / Double(steps) }
+        return fractions.map { CGPoint(x: rect.minX + rect.width * $0, y: rect.minY) } +
+            fractions.map { CGPoint(x: rect.maxX, y: rect.minY + rect.height * $0) } +
+            fractions.map { CGPoint(x: rect.maxX - rect.width * $0, y: rect.maxY) } +
+            fractions.map { CGPoint(x: rect.minX, y: rect.maxY - rect.height * $0) }
     }
 
     static func sensorPixel(at normalized: CGPoint, crop: CGRect, transform: FusionTransform,
@@ -159,7 +184,8 @@ extension FusionCalibration {
         let x = self.x + (target.x - projected.x) / Double(rear.width)
         let y = self.y + (target.y - projected.y) / Double(rear.width)
         guard (-2...2).contains(x), (-2...2).contains(y) else { return nil }
-        let fit = FusionCalibration(rear: rear, thermal: thermal, scale: scale, rotation: rotation, x: x, y: y, mirror: mirror)
+        let fit = FusionCalibration(rear: rear, thermal: thermal, scale: scale, rotation: rotation, x: x, y: y,
+                                    mirror: mirror, optics: optics)
         return FusionCrop.intersection(FusionTransform(fit)) == nil ? nil : fit
     }
 }
@@ -274,6 +300,24 @@ enum FusionRenderer {
     private static let gpu = MetalFusion()
     private static let context = CIContext(options: [.cacheIntermediates: false, .workingColorSpace: FusionBitmap.colorSpace,
                                                      .outputColorSpace: FusionBitmap.colorSpace])
+    private static let opticalRegistration = CIWarpKernel(source: """
+        kernel vec2 registerThermal(vec2 origin, vec2 stepX, vec2 stepY, vec3 rowX, vec3 rowY,
+                                    vec2 perspective, vec2 sensorSize, float radial) {
+            vec2 at = destCoord();
+            vec2 rough = origin + stepX * at.x + stepY * at.y;
+            vec3 homogeneous = vec3(rough, 1.0);
+            float w = 1.0 + dot(perspective, rough);
+            if (w <= 0.12) return vec2(-2.0);
+            vec2 u = vec2(dot(rowX, homogeneous), dot(rowY, homogeneous)) / w;
+            vec2 sensor = u * (1.0 + radial * dot(u, u));
+            return vec2(sensorSize.x * (0.5 + sensor.x), sensorSize.y * 0.5 - sensorSize.x * sensor.y);
+        }
+        """)
+    private static let compareFilter = CIColorKernel(source: """
+        kernel vec4 compareThermal(__sample camera, __sample thermal) {
+            return vec4(mix(camera.rgb, unpremultiply(thermal).rgb, 0.50 * thermal.a), 1.0);
+        }
+        """)
     private static let colorFilter = CIColorKernel(source: """
         float heatDifference(vec4 a, vec4 b) {
             return min(a.a, b.a) > 0.85 ? b.r / b.a - a.r / a.a : 0.0;
@@ -298,10 +342,12 @@ enum FusionRenderer {
             float edge = smoothstep(0.045, 0.20, length(gradient)) * guided;
             float brightness = smoothstep(0.025, 0.17, baseLuma);
             float signalWeight = smoothstep(0.012, 0.068, max(light, baseLuma));
-            float gain = mix(2.05, 1.10, brightness) * signalWeight * mix(1.0, 0.48 + 0.52 * agreement * confidence, edge);
+            float conflict = guided * max(edge, 0.72 * smoothstep(0.55, 0.91, signal.g));
+            float coherence = mix(1.0, 0.18 + 0.82 * agreement * confidence, conflict);
+            float gain = mix(2.05, 1.10, brightness) * signalWeight * coherence;
             float residual = light - baseLuma;
             float detail = sign(residual) * min(0.21, max(0.0, abs(residual) - mix(0.011, 0.002, brightness)));
-            float target = local > 0.5 ? light : clamp(mix(paletteLuma, baseLuma, 0.21 * brightness) + detail * gain, 0.0, 1.0);
+            float target = local > 0.5 ? light : clamp(mix(paletteLuma, baseLuma, 0.21 * brightness * coherence) + detail * gain, 0.0, 1.0);
             vec3 chroma = color - vec3(paletteLuma);
             float positive = max(chroma.r, max(chroma.g, chroma.b));
             float negative = -min(chroma.r, min(chroma.g, chroma.b));
@@ -325,6 +371,14 @@ enum FusionRenderer {
         let signal = liveSignal(thermal, input: input, grayPolarity: grayPolarity)
         return fuse(rear: rear, thermal: thermal, signal: signal, calibration: calibration, crop: crop,
                     strength: strength, hotspot: hotspot, style: style, guided: suppressGhosts)
+    }
+
+    static func registrationPreview(rear: FusionFrame, thermal: FusionFrame, calibration: FusionCalibration,
+                                    crop: CGRect) -> CGImage? {
+        guard calibration.matches(rear: rear.size, thermal: thermal.size) else { return nil }
+        return renderWithCoreImage(rear: rear.image, thermal: thermal.osd?.cleanImage ?? thermal.image,
+                                   transform: FusionTransform(calibration), crop: crop, strength: 0.5,
+                                   style: .iron, guided: false, warp: nil, comparison: true)
     }
 
     static func fuse(rear: FusionFrame, thermal: FusionFrame, signal: ThermalSignal?, calibration: FusionCalibration,
@@ -490,7 +544,7 @@ enum FusionRenderer {
 
     private static func renderWithCoreImage(rear: CGImage, thermal: CGImage?, transform: FusionTransform,
                                             crop: CGRect, strength: Float, style: FusionColorStyle, guided: Bool,
-                                            warp: FusionLocalMap?) -> CGImage? {
+                                            warp: FusionLocalMap?, comparison: Bool = false) -> CGImage? {
         let bounds = CGRect(x: crop.minX, y: Double(rear.height) - crop.maxY, width: crop.width, height: crop.height)
         let size = FusionCrop.outputSize(for: transform.rear)
         let scale = CGAffineTransform(scaleX: Double(size.width) / crop.width, y: Double(size.height) / crop.height)
@@ -503,6 +557,10 @@ enum FusionRenderer {
             guard let field = mappedField(thermal, crop: crop, warp: warp) else { return nil }
             let upscale = CGAffineTransform(scaleX: output.width / Double(field.width), y: output.height / Double(field.height))
             data = CIImage(cgImage: field, options: [.colorSpace: NSNull()]).clampedToExtent().transformed(by: upscale)
+        } else if let optics = transform.optics {
+            let input = CIImage(cgImage: thermal, options: comparison ? nil : [.colorSpace: NSNull()])
+            guard let warped = opticalImage(input, with: optics, transform: transform, crop: crop, output: output) else { return nil }
+            data = warped.clampedToExtent()
         } else {
             func visiblePosition(_ x: Double, _ y: Double) -> CGPoint {
                 let p = transform.project(CGPoint(x: x * Double(transform.thermal.width) / Double(thermal.width),
@@ -512,8 +570,12 @@ enum FusionRenderer {
             let start = visiblePosition(0, 0), right = visiblePosition(1, 0), up = visiblePosition(0, 1)
             let registration = CGAffineTransform(a: right.x - start.x, b: right.y - start.y,
                                                  c: up.x - start.x, d: up.y - start.y, tx: start.x, ty: start.y)
-            data = CIImage(cgImage: thermal, options: [.colorSpace: NSNull()])
+            data = CIImage(cgImage: thermal, options: comparison ? nil : [.colorSpace: NSNull()])
                 .clampedToExtent().transformed(by: registration).transformed(by: placement)
+        }
+        if comparison {
+            guard let image = compareFilter?.apply(extent: output, arguments: [visible, data]) else { return nil }
+            return context.createCGImage(image, from: output)
         }
         func neighbors(_ image: CIImage, by distance: CGFloat) -> [Any] {
             [CGPoint(x: -distance, y: 0), CGPoint(x: distance, y: 0),
@@ -528,6 +590,20 @@ enum FusionRenderer {
         arguments += style.temperatureStops.map { CIVector(x: CGFloat($0.x), y: CGFloat($0.y), z: CGFloat($0.z)) }
         guard let fused = colorFilter?.apply(extent: output, arguments: arguments) else { return nil }
         return context.createCGImage(fused, from: output)
+    }
+
+    private static func opticalImage(_ source: CIImage, with optics: FusionOptics, transform: FusionTransform,
+                                     crop: CGRect, output: CGRect) -> CIImage? {
+        let origin = transform.affineSensor(CGPoint(x: crop.minX, y: crop.maxY))
+        let stepX = transform.affineSensor(CGPoint(x: crop.minX + crop.width / output.width, y: crop.maxY)) - origin
+        let stepY = transform.affineSensor(CGPoint(x: crop.minX, y: crop.maxY - crop.height / output.height)) - origin
+        func vector(_ value: SIMD2<Double>) -> CIVector { CIVector(x: value.x, y: value.y) }
+        let extent = source.extent
+        let h = optics.horizontal, v = optics.vertical
+        let args: [Any] = [vector(origin), vector(stepX), vector(stepY), CIVector(x: h.x, y: h.y, z: h.z),
+                           CIVector(x: v.x, y: v.y, z: v.z), vector(optics.perspective),
+                           CIVector(x: extent.width, y: extent.height), NSNumber(value: optics.radial)]
+        return opticalRegistration?.apply(extent: output, roiCallback: { _, _ in extent }, image: source, arguments: args)
     }
 
     private static func mappedField(_ heat: CGImage, crop: CGRect, warp: FusionLocalMap) -> CGImage? {
@@ -586,9 +662,9 @@ private final class MetalFusion: @unchecked Sendable {
         let scaleX = Double(thermal.width) / Double(transform.thermal.width)
         let scaleY = Double(thermal.height) / Double(transform.thermal.height)
         func basis(_ pose: FusionTransform) -> (SIMD4<Float>, SIMD2<Float>) {
-            let start = pose.unproject(crop.origin)
-            let right = pose.unproject(CGPoint(x: crop.minX + stepX, y: crop.minY))
-            let below = pose.unproject(CGPoint(x: crop.minX, y: crop.minY + stepY))
+            let start = pose.unprojectAffine(crop.origin)
+            let right = pose.unprojectAffine(CGPoint(x: crop.minX + stepX, y: crop.minY))
+            let below = pose.unprojectAffine(CGPoint(x: crop.minX, y: crop.minY + stepY))
             return (SIMD4(Float(start.x * scaleX), Float(start.y * scaleY),
                           Float((right.x - start.x) * scaleX), Float((right.y - start.y) * scaleY)),
                     SIMD2(Float((below.x - start.x) * scaleX), Float((below.y - start.y) * scaleY)))
@@ -599,16 +675,22 @@ private final class MetalFusion: @unchecked Sendable {
         let determinant = a * d - b * c
         guard abs(determinant) > 1e-8 else { return nil }
         let columns = Float(FusionLocalMap.columns), rows = Float(FusionLocalMap.rows)
+        let optics = transform.optics ?? .identity
+        let horizontal = SIMD3<Float>(optics.horizontal)
+        let vertical = SIMD3<Float>(optics.vertical)
         let geometry: [SIMD4<Float>] = [
             SIMD4(Float(crop.minX), Float(crop.minY), Float(stepX), Float(stepY)),
             base.0,
             SIMD4(Float(b), Float(d), strength, style == .highlight ? 1 : 0),
             SIMD4(Float(stepX * d / determinant), Float(-stepX * b / determinant),
                   Float(-stepY * c / determinant), Float(stepY * a / determinant)),
-            SIMD4(guided ? 1 : 0, Float(rear.width) / 640 * 2.8, warp == nil ? 0 : 1, 0),
+            SIMD4(guided ? 1 : 0, Float(rear.width) / 640 * 2.8, warp == nil ? 0 : 1, transform.optics == nil ? 0 : 1),
             near.0 - base.0,
             SIMD4(near.1.x - base.1.x, near.1.y - base.1.y, 0, 0),
-            SIMD4((columns - 1) / Float(rear.width), (rows - 1) / Float(rear.height), columns, rows)
+            SIMD4((columns - 1) / Float(rear.width), (rows - 1) / Float(rear.height), columns, rows),
+            SIMD4(horizontal.x, horizontal.y, horizontal.z, 0),
+            SIMD4(vertical.x, vertical.y, vertical.z, 0),
+            SIMD4(Float(optics.perspective.x), Float(optics.perspective.y), Float(optics.radial), 0)
         ] + style.temperatureStops.map { SIMD4($0.x, $0.y, $0.z, 0) }
         let destination = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: width,
                                                                    height: height, mipmapped: false)

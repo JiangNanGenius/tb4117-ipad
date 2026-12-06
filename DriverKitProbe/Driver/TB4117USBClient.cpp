@@ -156,6 +156,14 @@ kern_return_t TB4117USBClient::ExternalMethod(uint64_t selector,
             .checkScalarOutputCount = TB4117SnapshotResultCount,
             .checkStructureOutputSize = TB4117PayloadCapacity,
         },
+        {
+            .function = &TB4117USBClient::SendRegion,
+            .checkCompletionExists = false,
+            .checkScalarInputCount = 4,
+            .checkStructureInputSize = 0,
+            .checkScalarOutputCount = TB4117HotspotResultCount,
+            .checkStructureOutputSize = 0,
+        },
     };
     static_assert(sizeof(methods) / sizeof(methods[0]) == TB4117UserClientMethodCount);
     if (arguments == nullptr || selector >= TB4117UserClientMethodCount) {
@@ -235,6 +243,13 @@ kern_return_t TB4117USBClient::SendTemperatures(OSObject* target, void*, IOUserC
         return kIOReturnBadArgument;
     }
     return client->ivars->driver->ReadTemperatures(arguments->scalarInput[0], arguments->scalarOutput);
+}
+
+kern_return_t TB4117USBClient::SendRegion(OSObject* target, void*, IOUserClientMethodArguments* arguments) {
+    auto* client = OSDynamicCast(TB4117USBClient, target);
+    if (client == nullptr || client->ivars->driver == nullptr || arguments->scalarInput == nullptr ||
+        arguments->scalarOutput == nullptr) return kIOReturnBadArgument;
+    return client->ivars->driver->ReadRegion(arguments->scalarInput, arguments->scalarOutput);
 }
 
 kern_return_t TB4117USBClient::SendThermalChannel(OSObject* target, void*, IOUserClientMethodArguments* arguments) {
