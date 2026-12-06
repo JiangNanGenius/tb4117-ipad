@@ -246,6 +246,10 @@ static void verifyMeasurementControls() {
 }
 
 int main() {
+    assert(TB4117MinimumSettingProtocol(TB4117Palette, 0) == 7);
+    assert(TB4117MinimumSettingProtocol(TB4117Palette, 1) == 12);
+    assert(TB4117MinimumSettingProtocol(TB4117Emissivity, 0) == 12);
+    assert(TB4117MinimumSettingProtocol(TB4117MeasurementMode, 0) == 13);
     using namespace thermalxu;
     verifyMeasurementControls();
     uint8_t bytes[4]{};

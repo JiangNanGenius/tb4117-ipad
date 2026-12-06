@@ -12,8 +12,10 @@ struct FusionRegistrationTest {
         let pixel = turn.displayPixel(FusionPixel(x: 0, y: 0), in: sensorSize)
         precondition(ThermalPreviewFlip.horizontal.displayPixel(pixel, in: display) == FusionPixel(x: 319, y: 239))
         precondition(ThermalPreviewFlip.vertical.displayPixel(pixel, in: display) == FusionPixel(x: 0, y: 0))
-        let far = FusionCalibration.thirteenInchMount, near = FusionCalibration.thirteenInchNearMount
+        let far = FusionCalibration.thirteenInchLegacyFarMount, near = FusionCalibration.thirteenInchLegacyNearMount
         verifyManualAlignment(far: far, near: near)
+        verifyPhotographedPreset()
+        verifyFollowingJPEG()
         verifyRearFraming()
         verifyThermalPalettes()
         verifyAutomaticModulePalette()
@@ -227,8 +229,59 @@ struct FusionRegistrationTest {
         print("Point, line, area and all-frame radiometric statistics passed, including invalid samples")
     }
 
+    private static func verifyPhotographedPreset() {
+        // Coordinate pairs from the photographed 387×290 viewports, not the physical sensor.
+        let points: [(heatX: Double, heatY: Double, rearX: Double, rearY: Double)] = [
+            (245, 13.5, 279.9, 60.5), (241.5, 45, 265.9, 83.4), (70.9, 264, 144, 243),
+            (267, 245.1, 283.5, 225.3), (244, 248, 264, 230.8),
+            (262.1, 37.5, 294.7, 76.8), (253.8, 66.7, 275.9, 97.6), (83, 281, 152, 256),
+            (279, 264.9, 288.8, 241.8), (254.4, 268.7, 268.4, 247.7),
+            (275.6, 5.6, 303.8, 50.9), (260.6, 34, 280, 72.1), (103.4, 249.3, 169, 228.2),
+            (287.5, 228.5, 295.8, 213.6), (258, 231.6, 276, 218), (313, 233.3, 319, 220.1),
+            (55.3, 203, 134.8, 191),
+        ]
+        func errors(_ fit: FusionCalibration) -> [Double] {
+            let map = FusionTransform(fit)
+            return points.map { point in
+                let sensor = CGPoint(x: 120 - (point.heatY - 145) * 320 / 387,
+                                     y: 160 + (point.heatX - 193.5) * 320 / 387)
+                let rear = CGPoint(x: point.rearX * 640 / 387, y: 240 + (point.rearY - 145) * 640 / 387)
+                let fitted = map.project(sensor)
+                return hypot(fitted.x - rear.x, fitted.y - rear.y)
+            }.sorted()
+        }
+        func p90(_ values: [Double]) -> Double {
+            let i = Double(values.count - 1) * 0.9
+            let j = Int(i)
+            return values[j] + (values[j + 1] - values[j]) * (i - Double(j))
+        }
+        let current = p90(errors(FusionMountDistance.room.fit))
+        let previous = p90(errors(FusionCalibration.thirteenInchLegacyNearMount))
+        precondition(current < 13 && current < previous / 5)
+        for distance in FusionMountDistance.allCases {
+            let map = FusionTransform(distance.fit)
+            let crop = FusionCrop.intersection(map)!
+            precondition(FusionCrop.contains(crop, in: map))
+        }
+        print(String(format: "Photographed room P90 %.2f px, previous near preset %.2f px at 640 px width", current, previous))
+    }
+
+    private static func verifyFollowingJPEG() {
+        let first: [UInt8] = [0xff, 0xd8, 0xff, 0xda, 0, 2, 0x11, 0xff, 0xd9]
+        let second: [UInt8] = [0xff, 0xd8, 0xff, 0xda, 0, 2, 0x22, 0xff, 0xd9]
+        var assembler = UVCJPEGAssembler()
+        let firstRead: [UInt8] = [2, 0x80] + first + [2, 0x81] + Array(second.prefix(7))
+        precondition(firstRead.withUnsafeBytes { assembler.consume($0) } == Data(first))
+        precondition(assembler.followingJPEGStarts == 1 && assembler.framesWithPayloadTail == 0)
+        let secondRead: [UInt8] = [2, 0x81] + Array(second.suffix(2)) + [0, 0x37]
+        precondition(secondRead.withUnsafeBytes { assembler.consume($0) } == Data(second))
+        precondition(assembler.followingJPEGStarts == 1 && assembler.framesWithPayloadTail == 1)
+        precondition(assembler.firstPayloadTail == [0x37] && assembler.firstPayloadTailOffset == 1)
+        print("Adjacent UVC JPEG start remains decodable and is distinguished from an unknown trailer")
+    }
+
     private static func verifyManualAlignment(far: FusionCalibration, near: FusionCalibration) {
-        let room = FusionMountDistance.room.fit
+        let room = FusionCalibration.thirteenInchLegacyRoomMount
         let junction = CGPoint(x: 174.74, y: 188.63)
         let target = CGPoint(x: 416.37, y: 161.44)
         let position = FusionTransform(room).project(junction)
@@ -237,13 +290,15 @@ struct FusionRegistrationTest {
         precondition(oldPosition.x - target.x > 90, "The indoor pose must not reuse the foreground translation")
         let toe = FusionTransform(near).project(CGPoint(x: 65.38, y: 89.53))
         precondition(hypot(toe.x - 365.5, toe.y - 357.5) < 2)
-        precondition(FusionMountDistance.far.fit == far && FusionMountDistance.near.fit == near)
+        precondition(FusionMountDistance.far.previousFits.contains(far) && FusionMountDistance.near.previousFits.contains(near))
         let adjustment = FusionAdjustment(horizontal: -0.025, vertical: 0.0375, scale: 1, rotation: 0)
         var saved = FusionManualAdjustments()
         saved.save(adjustment, for: room, cameraID: "wide")
         let loaded = FusionManualAdjustments.parse(saved.code)
         precondition(loaded.correction(for: room, cameraID: "wide") == adjustment)
         precondition(loaded.correction(for: room, cameraID: "other") == FusionAdjustment())
+        precondition(FusionMountDistance.room.presetBase(using: loaded, cameraID: "wide") == room)
+        precondition(FusionMountDistance.room.presetBase(using: loaded, cameraID: "other") == FusionMountDistance.room.fit)
         precondition(loaded.correction(for: near, cameraID: "wide") == FusionAdjustment())
         let corrected = FusionTransform(loaded.correction(for: room, cameraID: "wide").applied(to: room))
         let overlap = FusionCrop.intersection(corrected)!

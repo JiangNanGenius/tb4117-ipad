@@ -193,12 +193,18 @@ TB4117UVCDescriptor TB4117CopyUVCDescriptor(uint32_t connection, uint32_t index)
         .guidLast = values[TB4117DescriptorGUIDLast]};
 }
 
-static uint32_t controlDriverStatus(uint32_t connection) {
+static uint32_t requireControlProtocol(uint32_t connection, uint32_t minimum, uint32_t* stage) {
     // An older extension can stay loaded across an IPA update. Reading this status
     // only copies driver state and cannot start the previous USB control handshake.
     const TB4117StreamInfo driver = TB4117CopyVideoStatus(connection);
     if (driver.hostStatus != 0) return driver.hostStatus;
-    return driver.protocolVersion >= TB4117ControlsProtocolMinimum ? 0 : (uint32_t)kIOReturnUnsupported;
+    if (driver.protocolVersion >= minimum) return 0;
+    if (stage != NULL) *stage = TB4117ControlOldDriver;
+    return (uint32_t)kIOReturnUnsupported;
+}
+
+static uint32_t controlDriverStatus(uint32_t connection) {
+    return requireControlProtocol(connection, TB4117ControlsProtocolMinimum, NULL);
 }
 
 static TB4117PayloadResult readPayload(uint32_t connection, uint32_t selector, void* bytes, size_t capacity) {
@@ -314,11 +320,10 @@ TB4117SettingResult TB4117WriteSetting(uint32_t connection, uint32_t setting, ui
 }
 
 TB4117ControlResult TB4117ProbeControl(uint32_t connection, uint32_t setting, int32_t value, uint32_t transport) {
-    TB4117ControlResult result = {.status = controlDriverStatus(connection), .deviceError = UINT32_MAX};
-    if (result.status != 0) {
-        if (result.status == (uint32_t)kIOReturnUnsupported) result.stage = TB4117ControlOldDriver;
-        return result;
-    }
+    TB4117ControlResult result = {.deviceError = UINT32_MAX};
+    const uint32_t minimum = TB4117MinimumSettingProtocol(setting, transport == TB4117ControlThermalLegacy && value == -1);
+    result.status = requireControlProtocol(connection, minimum, &result.stage);
+    if (result.status != 0) return result;
     const uint64_t command = transport ? ((uint64_t)transport << 32) | (uint32_t)value : UINT64_MAX;
     const uint64_t input[] = {setting, command};
     uint64_t output[TB4117ControlResultCount] = {0};
@@ -326,7 +331,6 @@ TB4117ControlResult TB4117ProbeControl(uint32_t connection, uint32_t setting, in
     const kern_return_t status = IOConnectCallScalarMethod(connection, TB4117CameraSettingDetailed, input, 2,
                                                           output, &count);
     if (status != KERN_SUCCESS || count != TB4117ControlResultCount) {
-        if (status == kIOReturnUnsupported) result.stage = TB4117ControlOldDriver;
         result.status = (uint32_t)(status != KERN_SUCCESS ? status : kIOReturnUnderrun);
         return result;
     }

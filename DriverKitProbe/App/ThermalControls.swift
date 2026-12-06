@@ -12,10 +12,6 @@ fileprivate enum CameraField: UInt32, CaseIterable, Sendable {
     static let thermometry: [Self] = [.thermometryEnabled, .emissivity, .temperatureRange] + overlays
 
     var needsSettingsBlock: Bool { self == .flip || self == .measurementMode || Self.thermometry.contains(self) }
-    var minimumDriver: UInt32 {
-        if self == .measurementMode { return UInt32(TB4117MeasurementProtocolMinimum) }
-        return UInt32(rawValue >= Self.thermometryEnabled.rawValue ? TB4117SettingsProtocolMinimum : TB4117ControlsProtocolMinimum)
-    }
 
     var title: String {
         switch self {
@@ -340,9 +336,7 @@ final class ThermalControlModel {
             var readings: [(CameraField, TB4117ControlResult)] = []
             if probe.status == 0 || Self.offersWriteOnlyControls(probe) {
                 for field in CameraField.allCases {
-                    let result = driver.protocolVersion < field.minimumDriver
-                        ? Self.driverUpdateError() : await Self.request(connection, field: field)
-                    readings.append((field, result))
+                    readings.append((field, await Self.request(connection, field: field)))
                 }
             }
             let attempts = probe.flags & UInt32(TB4117ChannelWireDetails) != 0 ? Self.controlAttempts(connection) : []
@@ -374,24 +368,15 @@ final class ThermalControlModel {
             let driver = TB4117Connect(&connection)
             defer { TB4117Close(connection) }
             guard driver.hostStatus == 0 else { return (queries.map { ($0, Self.connectionError(driver.hostStatus)) }, [], []) }
-            guard driver.protocolVersion >= UInt32(TB4117SettingsProtocolMinimum) else {
-                return (queries.map { ($0, Self.driverUpdateError()) }, [], [])
-            }
             var checked: [(CameraField, TB4117ControlResult)] = []
             for field in queries {
-                guard driver.protocolVersion >= field.minimumDriver else {
-                    checked.append((field, Self.driverUpdateError()))
-                    continue
-                }
                 let read = await Self.request(connection, field: field, value: -1, transport: UInt32(TB4117ControlThermalLegacy))
                 checked.append((field, read))
                 if read.status == 0xE00002D6 || read.status == 0xE00002C0 { break }
             }
             var readings: [(CameraField, TB4117ControlResult)] = []
             for field in fields {
-                let result = driver.protocolVersion < field.minimumDriver
-                    ? Self.driverUpdateError() : await Self.request(connection, field: field)
-                readings.append((field, result))
+                readings.append((field, await Self.request(connection, field: field)))
             }
             return (checked, readings, Self.controlAttempts(connection))
         } complete: { checked, readings, attempts in
@@ -402,7 +387,9 @@ final class ThermalControlModel {
                 self.notice = Notice(text: "\(title)已读回。", isError: false)
             } else if let (field, failure) = checked.first(where: { $0.1.status != 0 }) {
                 let progress = values.isEmpty ? "" : "已读回 \(values.count)/\(queries.count) 项 · "
-                self.notice = Notice(text: progress + Self.describe(field, failure), isError: values.isEmpty)
+                let sendOnly = readings.contains { $0.1.status == 0 && $0.1.writable == UInt32(TB4117WriteOnly) }
+                let detail = sendOnly ? "\(title)的部分当前值未读回，仍可发送兼容命令。" : Self.describe(field, failure)
+                self.notice = Notice(text: progress + detail, isError: values.isEmpty && !sendOnly)
             }
         }
     }
@@ -585,12 +572,6 @@ final class ThermalControlModel {
         result.status = status
         result.deviceError = UInt32.max
         return result
-    }
-
-    private nonisolated static func driverUpdateError() -> TB4117ControlResult {
-        var error = connectionError(0xE00002C7)
-        error.stage = UInt32(TB4117ControlOldDriver)
-        return error
     }
 
     private nonisolated static func channelError(_ status: UInt32) -> TB4117ChannelDiagnostics {

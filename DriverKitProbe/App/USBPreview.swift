@@ -387,8 +387,9 @@ enum USBPreview {
                 """
                 if !lastDimensions.isEmpty {
                     report += "\nJPEG 尺寸 \(lastDimensions)"
-                    report += " · 同包 JPEG 结束后非零尾部 \(assembler.framesWithPayloadTail) 帧 / 最长 \(assembler.largestPayloadTail) 字节"
+                    report += " · 同次读取含下一帧起始 \(assembler.followingJPEGStarts) 次"
                     if !assembler.firstPayloadTail.isEmpty {
+                        report += " · 未识别尾部 \(assembler.framesWithPayloadTail) 帧 / 最长 \(assembler.largestPayloadTail) 字节"
                         let bytes = assembler.firstPayloadTail.map { String(format: "%02X", $0) }.joined(separator: " ")
                         report += "\nJPEG 尾部样本 · EOI 后偏移 \(assembler.firstPayloadTailOffset) · \(bytes)"
                     }

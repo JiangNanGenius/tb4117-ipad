@@ -142,6 +142,14 @@ enum {
     TB4117SettingCount
 };
 
+static inline unsigned TB4117MinimumSettingProtocol(unsigned setting, int extendedLegacyRead) {
+    if (setting == TB4117MeasurementMode) return TB4117MeasurementProtocolMinimum;
+    if (extendedLegacyRead || (setting >= TB4117ThermometryEnabled && setting < TB4117SettingCount)) {
+        return TB4117SettingsProtocolMinimum;
+    }
+    return TB4117ControlsProtocolMinimum;
+}
+
 enum {
     TB4117ControlStatus = 0,
     TB4117ControlValue,

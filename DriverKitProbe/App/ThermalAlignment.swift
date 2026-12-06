@@ -5,6 +5,7 @@ struct ThermalAlignment: View {
     let session: ThermalSession
     let width: CGFloat
     let height: CGFloat
+    @Binding var mountDistance: FusionMountDistance
     let orientation: ThermalOrientation
     let uprightOSD: Bool
     let hardwareFlip: Int?
@@ -22,7 +23,6 @@ struct ThermalAlignment: View {
     @Environment(\.dynamicTypeSize) private var dynamicType
     @AppStorage("tb4117.fusionCalibration") private var saved = ""
     @AppStorage("tb4117.savedCalibrationFlip") private var savedCalibrationFlip: Int?
-    @AppStorage("tb4117.mountAlignmentDistance") private var mountDistance = FusionMountDistance.room
     @AppStorage("tb4117.fusionDistanceProfile") private var profileCode = ""
     @AppStorage("tb4117.manualFusionAdjustments") private var adjustmentCode = ""
     @AppStorage("tb4117.fusionColorStrength") private var strength = 0.65
@@ -332,7 +332,12 @@ struct ThermalAlignment: View {
                         fit.scale, fit.rotation, fit.x * 100, fit.y * 100))
                 .font(.system(.footnote, design: .monospaced)).foregroundStyle(ThermalTheme.muted).textSelection(.enabled)
             if let optics = fit.optics {
-                Text(optics.radial == 0 ? "横纵比例与透视已校准" : "横纵比例、透视与径向畸变已校准")
+                let correction = switch (optics.radial, optics.perspective) {
+                case (0, .zero): "横纵比例与画幅偏斜已校准"
+                case (0, _): "横纵比例与透视已校准"
+                default: "横纵比例、透视与径向畸变已校准"
+                }
+                Text(correction)
                     .font(.footnote).foregroundStyle(ThermalTheme.muted)
             }
             if let anchor = draftAnchor {

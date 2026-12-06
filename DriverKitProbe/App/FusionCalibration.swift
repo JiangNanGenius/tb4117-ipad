@@ -122,6 +122,8 @@ struct FusionManualAdjustments: Codable, Sendable {
 
     private var entries: [Entry] = []
 
+    var isEmpty: Bool { entries.isEmpty }
+
     func correction(for base: FusionCalibration, cameraID: String?) -> FusionAdjustment {
         let stored = entry(for: base, cameraID: cameraID)?.correction ?? .init()
         return stored.isValid ? stored : .init()
@@ -228,12 +230,19 @@ enum FusionMountDistance: String, CaseIterable {
         }
     }
 
-    var previousFit: FusionCalibration? {
+    var previousFits: [FusionCalibration] {
         switch self {
-        case .room: .thirteenInchPreviousRoomMount
-        case .near: .thirteenInchPreviousNearMount
-        case .far: nil
+        case .room: [.thirteenInchLegacyRoomMount, .thirteenInchPreviousRoomMount]
+        case .near: [.thirteenInchLegacyNearMount, .thirteenInchPreviousNearMount]
+        case .far: [.thirteenInchLegacyFarMount]
         }
+    }
+
+    func presetBase(using adjustments: FusionManualAdjustments, cameraID: String?) -> FusionCalibration {
+        ([fit] + previousFits).first { base in
+            adjustments.correction(for: base, cameraID: cameraID) != FusionAdjustment() ||
+                adjustments.fitted(for: base, cameraID: cameraID) != nil
+        } ?? fit
     }
 
     func fit(in profile: FusionDistanceProfile) -> FusionCalibration {
@@ -246,34 +255,45 @@ enum FusionMountDistance: String, CaseIterable {
 }
 
 struct FusionCalibration: Codable, Equatable, Sendable {
-    static let thirteenInchMount = FusionCalibration(
+    // Fit the curtain corner, ceiling light, bedside globe and chair in three paired 4:3 views.
+    // The relative affine correction is normalized to the thermal sensor width.
+    static let thirteenInchRoomMount = FusionCalibration(
         rear: FusionImageSize(width: 640, height: 480),
         thermal: FusionImageSize(width: 240, height: 320),
+        scale: 0.5345334, rotation: -88.20697, x: 0.1075520, y: 0.0251049, mirror: false,
+        optics: FusionOptics(horizontal: SIMD3(0.9779243, -0.0331167, 0), vertical: SIMD3(-0.0331167, 1.0236955, 0),
+                             perspective: .zero, radial: 0)
+    )
+
+    // Retain the approximate near-to-far parallax span around the measured indoor pose.
+    static let thirteenInchNearMount = FusionAdjustment(horizontal: 0.060, vertical: 0.016).applied(to: thirteenInchRoomMount)
+    static let thirteenInchMount = FusionAdjustment(horizontal: -0.024, vertical: -0.006).applied(to: thirteenInchRoomMount)
+
+    static let thirteenInchLegacyFarMount = FusionCalibration(
+        rear: thirteenInchRoomMount.rear, thermal: thirteenInchRoomMount.thermal,
         scale: 0.56780, rotation: -90.84, x: 0.15185, y: 0.03572, mirror: false
     )
 
-    static let thirteenInchNearMount = FusionCalibration(
-        rear: thirteenInchMount.rear, thermal: thirteenInchMount.thermal,
-        scale: thirteenInchMount.scale, rotation: thirteenInchMount.rotation,
+    static let thirteenInchLegacyNearMount = FusionCalibration(
+        rear: thirteenInchLegacyFarMount.rear, thermal: thirteenInchLegacyFarMount.thermal,
+        scale: thirteenInchLegacyFarMount.scale, rotation: thirteenInchLegacyFarMount.rotation,
         x: 0.23589, y: 0.05194, mirror: false
     )
 
-    // The curtain/ceiling intersection in the indoor reference is farther away than the previous
-    // foreground reference. Keep both image pairs as separate starting poses.
-    static let thirteenInchRoomMount = FusionCalibration(
-        rear: thirteenInchMount.rear, thermal: thirteenInchMount.thermal,
-        scale: thirteenInchMount.scale, rotation: thirteenInchMount.rotation,
+    static let thirteenInchLegacyRoomMount = FusionCalibration(
+        rear: thirteenInchLegacyFarMount.rear, thermal: thirteenInchLegacyFarMount.thermal,
+        scale: thirteenInchLegacyFarMount.scale, rotation: thirteenInchLegacyFarMount.rotation,
         x: 0.08475, y: 0.00774, mirror: false
     )
 
     static let thirteenInchPreviousRoomMount = FusionCalibration(
-        rear: thirteenInchMount.rear, thermal: thirteenInchMount.thermal,
-        scale: thirteenInchMount.scale, rotation: thirteenInchMount.rotation,
-        x: thirteenInchMount.x + 54.0 / 640, y: thirteenInchMount.y + 10.0 / 640, mirror: false
+        rear: thirteenInchLegacyFarMount.rear, thermal: thirteenInchLegacyFarMount.thermal,
+        scale: thirteenInchLegacyFarMount.scale, rotation: thirteenInchLegacyFarMount.rotation,
+        x: thirteenInchLegacyFarMount.x + 54.0 / 640, y: thirteenInchLegacyFarMount.y + 10.0 / 640, mirror: false
     )
     static let thirteenInchPreviousNearMount = FusionCalibration(
-        rear: thirteenInchMount.rear, thermal: thirteenInchMount.thermal,
-        scale: thirteenInchMount.scale, rotation: thirteenInchMount.rotation, x: 0.278, y: 0.058, mirror: false
+        rear: thirteenInchLegacyFarMount.rear, thermal: thirteenInchLegacyFarMount.thermal,
+        scale: thirteenInchLegacyFarMount.scale, rotation: thirteenInchLegacyFarMount.rotation, x: 0.278, y: 0.058, mirror: false
     )
 
     private let version = 1

@@ -43,6 +43,7 @@ struct ThermalCamera: View {
     @AppStorage("tb4117.fusionCalibration") private var savedCode = ""
     @AppStorage("tb4117.manualFusionAdjustments") private var adjustmentCode = ""
     @AppStorage("tb4117.mountAlignmentDistance") private var mountDistance = FusionMountDistance.room
+    @AppStorage("tb4117.mountPresetRevision") private var mountPresetRevision = 0
     @AppStorage("tb4117.automaticThermalLag") private var automaticLag: Int?
     @AppStorage("tb4117.manualThermalLag") private var manualLag: Int?
     @AppStorage("tb4117.fusionColorStrength") private var colorStrength = 0.65
@@ -194,10 +195,21 @@ struct ThermalCamera: View {
         let mask: UInt32
     }
 
+    private struct FramePresentation: Equatable {
+        let mode: CameraMode
+        let mountDistance: FusionMountDistance?
+        let useMountPreset: Bool
+    }
+
     private var active: Bool { running && scenePhase != .background }
     private var look: Look { Look(brightness: previewBrightness, contrast: previewContrast, zoom: zoom) }
     private var mode: CameraMode { calibrating ? .fused : preferredMode }
     private var presentingLive: Bool { active && temperatureMap == nil }
+    private var framePresentation: FramePresentation? {
+        guard presentingLive else { return nil }
+        return .init(mode: mode, mountDistance: mode == .fused ? mountDistance : nil,
+                     useMountPreset: mode == .fused && useMountPreset)
+    }
     private var wantsFusion: Bool { presentingLive && mode == .fused && session.phase == .live }
     private var rearRequest: Int? { active && (calibrating || mode == .rear || wantsFusion) ? rearRefresh : nil }
     private var temperaturePolling: TemperaturePolling? {
@@ -232,8 +244,8 @@ struct ThermalCamera: View {
         Group {
             if calibrating {
                 ScrollView {
-                    ThermalAlignment(session: session, width: width, height: height, orientation: orientation,
-                                     uprightOSD: uprightOSD, hardwareFlip: currentFlip, running: running,
+                    ThermalAlignment(session: session, width: width, height: height, mountDistance: $mountDistance,
+                                     orientation: orientation, uprightOSD: uprightOSD, hardwareFlip: currentFlip, running: running,
                                      interpretThermalInput: interpretThermalInput,
                                      pair: presentedPair, processed: output, latestRear: rearFrames.last,
                                      rearProblem: rearProblem, needsPermission: rearNeedsPermission,
@@ -279,7 +291,8 @@ struct ThermalCamera: View {
             resetAlignment()
             if mode != .rear, media.locked { media.finish(reason: "模组连接中断，已结束录像。") }
         }
-        .onChange(of: useMountPreset) { _, _ in
+        .onChange(of: useMountPreset, initial: true) { _, enabled in
+            if enabled { selectUpdatedPreset() }
             resetAlignment()
         }
         .onChange(of: mountDistance) { _, _ in
@@ -313,8 +326,8 @@ struct ThermalCamera: View {
                 changingRearTorch = false
             }
         }
-        .task(id: presentingLive ? mode : nil) {
-            if presentingLive { await presentFrames() } else { output = nil }
+        .task(id: framePresentation) {
+            if framePresentation != nil { await presentFrames() } else { output = nil }
         }
         .task(id: lagRequest) {
             if let request = lagRequest { await trackLag(request) }
@@ -916,6 +929,15 @@ struct ThermalCamera: View {
         clearTemperatureMap()
     }
 
+    private func selectUpdatedPreset() {
+        guard mountPresetRevision < 2 else { return }
+        if FusionCalibration.parse(savedCode) == nil, FusionDistanceProfile.parse(distanceProfileCode) == nil,
+           FusionManualAdjustments.parse(adjustmentCode).isEmpty {
+            mountDistance = .room
+        }
+        mountPresetRevision = 2
+    }
+
     private func clearTemperatureMap() {
         temperatureRequest = nil
         temperatureMap = nil
@@ -1072,23 +1094,16 @@ struct ThermalCamera: View {
             base = savedFit
             source = "已锁定的标点校准"
         } else if let mount, mount.matchingFraming(rear: rear.size, thermal: thermal.size) != nil {
-            let previous = mountDistance.previousFit
-            let savedCurrent = adjustments.correction(for: mount, cameraID: rear.cameraID)
-            if let previous, savedCurrent == FusionAdjustment(), adjustments.fitted(for: mount, cameraID: rear.cameraID) == nil,
-               adjustments.correction(for: previous, cameraID: rear.cameraID) != FusionAdjustment() ||
-                adjustments.fitted(for: previous, cameraID: rear.cameraID) != nil {
-                base = previous
-            } else {
-                base = mount
-            }
-            source = "13 英寸手工预置 · \(mountDistance.shortLabel)"
+            base = mountDistance.presetBase(using: adjustments, cameraID: rear.cameraID)
+            let preset = base == mount ? "13 英寸安装预置" : "13 英寸已保存的预置"
+            source = "\(preset) · \(mountDistance.shortLabel)"
         } else { return nil }
         let reference = adjustments.fitted(for: base, cameraID: rear.cameraID) ?? base
         let correction = adjustments.correction(for: base, cameraID: rear.cameraID)
         guard let fit = correction.applied(to: reference).matchingFraming(rear: rear.size, thermal: thermal.size) else { return nil }
         let previous = lastGeometry?.fit == fit ? lastGeometry?.coverage : nil
         guard let coverage = previous ?? FusionCrop.intersection(FusionTransform(fit)) else { return nil }
-        let lens = fit.optics == nil ? "" : (fit.optics?.radial == 0 ? " · 透视已校准" : " · 透视与镜头已校准")
+        let lens = fit.optics == nil ? "" : " · 画幅已校准"
         let label = source + lens + (correction == FusionAdjustment() ? "" : " · 微调已锁定")
         return FusionViewGeometry(base: base, reference: reference, fit: fit, coverage: coverage,
                                   crop: FusionCrop.zoomed(coverage, by: appliedLook.zoom), source: label)
@@ -1159,7 +1174,7 @@ struct ThermalCamera: View {
         var lastStatistics = ContinuousClock.now
         var residuals: [Double] = []
         var countedThermal: ContinuousClock.Instant?
-        var unmatched = 0
+        var matches: [Bool] = []
         var renderDrops = 0
         while !Task.isCancelled {
             let now = ContinuousClock.now
@@ -1173,7 +1188,10 @@ struct ThermalCamera: View {
             let requested = work(at: now, still: still, pair: pair)
             if mode == .fused, let stamp = recentThermal(now)?.arrival, stamp != countedThermal {
                 countedThermal = stamp
-                if requested == nil { unmatched += 1 }
+                if recentRear(now) != nil {
+                    matches.append(pair != nil)
+                    if matches.count > 120 { matches.removeFirst() }
+                }
             }
             if let (item, key) = requested, last != key {
                 let request = session.previewRequest
@@ -1206,7 +1224,9 @@ struct ThermalCamera: View {
                 let sorted = residuals.sorted()
                 let jitter = sorted.isEmpty ? "—" : String(format: "%.0f ms", sorted[(sorted.count - 1) * 9 / 10])
                 let setting = session.manualFusionLag != nil ? "手动同步 · \(baseLag) ms" : session.lagProgress.description
-                session.synchronizationReport = "\(setting) · 当前补偿 \(baseLag) ms · 配对残差 P90 \(jitter) · 未匹配 \(unmatched) · 渲染失败 \(renderDrops)"
+                let unmatched = matches.count { !$0 }
+                let matchReport = matches.isEmpty ? "等待双路取样" : "近 \(matches.count) 个取样帧中 \(unmatched) 个未配对"
+                session.synchronizationReport = "\(setting) · 当前补偿 \(baseLag) ms · 配对残差 P90 \(jitter) · \(matchReport) · 渲染失败 \(renderDrops)"
                 if let geometry = lastGeometry {
                     let crop = geometry.crop
                     let fit = geometry.fit

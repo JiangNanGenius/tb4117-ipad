@@ -28,6 +28,7 @@ struct UVCJPEGAssembler {
     private(set) var discardedFrames = 0
     private(set) var deviceErrorFlags = 0
     private(set) var timestampedPayloads = 0
+    private(set) var followingJPEGStarts = 0
     private(set) var framesWithPayloadTail = 0
     private(set) var largestPayloadTail = 0
     private(set) var firstPayloadTail: [UInt8] = []
@@ -65,6 +66,12 @@ struct UVCJPEGAssembler {
                 latest = complete
                 let tail = payload[(index + 1)...]
                 if let nonzero = tail.firstIndex(where: { $0 != 0 }) {
+                    // Some reads contain the next two-byte UVC header and JPEG start together.
+                    if tail.endIndex - nonzero >= 4, tail[nonzero] == 2, tail[nonzero + 1] & 0xfc == 0x80,
+                       tail[nonzero + 2] == 0xff, tail[nonzero + 3] == 0xd8 {
+                        followingJPEGStarts += 1
+                        continue
+                    }
                     framesWithPayloadTail += 1
                     largestPayloadTail = max(largestPayloadTail, tail.count)
                     if firstPayloadTail.isEmpty {
