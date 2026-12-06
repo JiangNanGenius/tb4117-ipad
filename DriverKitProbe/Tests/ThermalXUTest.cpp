@@ -114,6 +114,20 @@ static void verifyLegacyReads() {
             count = size;
             return 0;
         }) == -1 && actual == 0);
+    assert(getLegacy(3, 9, true, LegacySnapshotLengthRequest, output, 4, actual, -1,
+        [](uint8_t type, uint8_t request, uint16_t selector, uint8_t* bytes, uint16_t size, uint16_t& count) {
+            assert(request == 0x85 && selector == 0x0300);
+            if (type == 0x21) {
+                const uint8_t expected[] = {3, 0, 9, 1};
+                assert(size == sizeof(expected) && memcmp(bytes, expected, size) == 0);
+            } else {
+                const uint8_t reply[] = {3, 0, 9, 0, 1, 0x69, 0x4a};
+                assert(type == 0xa1 && size == sizeof(reply));
+                memcpy(bytes, reply, size);
+            }
+            count = size;
+            return 0;
+        }) == 0 && actual == 4 && output[1] == 1 && output[3] == 0x4a);
     const auto leapDate = uint64_t(2028) | (uint64_t(2) << 16) | (uint64_t(29) << 24) |
         (uint64_t(23) << 32) | (uint64_t(59) << 40) | (uint64_t(58) << 48);
     uint8_t clock[10]{};

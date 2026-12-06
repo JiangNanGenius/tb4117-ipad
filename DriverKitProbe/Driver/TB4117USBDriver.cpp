@@ -643,10 +643,10 @@ void recordThermalAttempt(TB4117USBDriver_IVars* state, uint8_t direction, uint8
 }
 
 kern_return_t traceLegacyControl(TB4117USBDriver_IVars* state, uint8_t direction, uint8_t request, uint16_t selector,
-                                 uint8_t* bytes, uint16_t size, uint16_t& transferred) {
+                                 uint8_t* bytes, uint16_t size, uint16_t& transferred, uint32_t timeout = 250) {
     ControlObservation observation;
     const auto status = transferControl(state, direction, request, selector, ThermalUnitIndex,
-                                        bytes, size, transferred, 250, &observation);
+                                        bytes, size, transferred, timeout, &observation);
     recordThermalAttempt(state, direction, request, selector, bytes, size, transferred, observation);
     return status;
 }
@@ -666,10 +666,11 @@ kern_return_t legacyInit(TB4117USBDriver_IVars* state) {
 }
 
 kern_return_t legacyGet(TB4117USBDriver_IVars* state, uint8_t group, uint8_t command, bool channel,
-                       uint8_t* bytes, uint16_t capacity, uint16_t& actual, uint8_t request = GetCurrent) {
+                       uint8_t* bytes, uint16_t capacity, uint16_t& actual, uint8_t request = GetCurrent,
+                       uint32_t timeout = 250) {
     return thermalxu::getLegacy(group, command, channel, request, bytes, capacity, actual, kIOReturnBadMedia,
-        [state](uint8_t type, uint8_t action, uint16_t selector, uint8_t* data, uint16_t size, uint16_t& count) {
-            return traceLegacyControl(state, type, action, selector, data, size, count);
+        [state, timeout](uint8_t type, uint8_t action, uint16_t selector, uint8_t* data, uint16_t size, uint16_t& count) {
+            return traceLegacyControl(state, type, action, selector, data, size, count, timeout);
         });
 }
 
@@ -1466,7 +1467,7 @@ kern_return_t TB4117USBDriver::CameraSetting(uint64_t setting, uint64_t request,
     return static_cast<kern_return_t>(static_cast<uint32_t>(result[TB4117ControlStatus]));
 }
 
-// Only the four system operations exposed by UHikCamera use this user-client method.
+// System maintenance uses a closed set of SDK commands.
 kern_return_t TB4117USBDriver::RunMaintenance(uint64_t action, uint64_t value, uint8_t* output,
                                               uint32_t* length, uint64_t* details) {
     *length = 0;
@@ -1546,12 +1547,13 @@ kern_return_t legacyTemperatureSnapshot(TB4117USBDriver_IVars* state, uint8_t* o
     trace = {TB4117SnapshotSelectCommand, SnapshotCommand};
     const auto init = legacyInit(state);
     if (init != kIOReturnSuccess) return init;
-    // Uvc10 asks for a four-byte big-endian length using request 0x21. The
+    // Uvc10 asks for a four-byte big-endian length using GET_LEN. The
     // following GET_CUR sequence consumes the same command in 509-byte chunks.
     uint8_t header[4]{};
     uint16_t received = 0;
     trace = {TB4117SnapshotReadHeader, sizeof(header)};
-    auto status = legacyGet(state, ThermalCommandGroup, SnapshotCommand, true, header, sizeof(header), received, 0x21);
+    auto status = legacyGet(state, ThermalCommandGroup, SnapshotCommand, true, header, sizeof(header),
+                            received, thermalxu::LegacySnapshotLengthRequest, 5000);
     if (status != kIOReturnSuccess) return status;
     if (received != sizeof(header)) return kIOReturnBadMedia;
     const uint32_t declared = (uint32_t(header[0]) << 24) | (uint32_t(header[1]) << 16) |

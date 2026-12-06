@@ -10,6 +10,7 @@ namespace thermalxu {
 constexpr uint8_t LegacyHeaderSize = 3;
 constexpr uint16_t LegacyPacketSize = 512;
 constexpr size_t LegacyBlockCapacity = 47;
+constexpr uint8_t LegacySnapshotLengthRequest = 0x85;
 
 enum class Version { incomplete, modern, unrecognized };
 
