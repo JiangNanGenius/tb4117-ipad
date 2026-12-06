@@ -66,10 +66,14 @@ struct LegacyBlock {
     uint8_t wireSize;
     uint8_t offset;
     uint8_t maximum;
+    uint8_t width = 1;
 };
 
 constexpr LegacyBlock legacyBlock(uint64_t setting) {
     switch (setting) {
+        case TB4117Brightness: return {2, 1, 2, 1, 100};
+        case TB4117Contrast: return {2, 2, 2, 1, 100};
+        case TB4117Palette: return {2, 5, 24, 5, 22};
         case TB4117Flip: return {2, 6, 29, 1, 3};
         case TB4117OverlayMax: return {3, 1, 47, 2, 1};
         case TB4117OverlayMin: return {3, 1, 47, 3, 1};
@@ -77,17 +81,32 @@ constexpr LegacyBlock legacyBlock(uint64_t setting) {
         case TB4117OverlayStream: return {3, 1, 47, 31, 1};
         case TB4117OverlayCenter: return {3, 1, 47, 44, 1};
         case TB4117StreamCoding: return {3, 5, 2, 1, 255};
+        case TB4117ThermometryEnabled: return {3, 1, 47, 1, 1};
+        case TB4117OverlayBackground: return {3, 1, 47, 45, 1};
+        case TB4117OverlayAlarmColor: return {3, 1, 47, 46, 1};
+        case TB4117Emissivity: return {3, 1, 47, 16, 100, 4};
+        case TB4117TemperatureRange: return {3, 1, 47, 6, 255};
         default: return {};
     }
 }
 
+inline uint32_t fieldValue(const uint8_t* bytes, uint8_t width) {
+    uint32_t value = bytes[0];
+    if (width == 4) value |= (uint32_t(bytes[1]) << 8) | (uint32_t(bytes[2]) << 16) | (uint32_t(bytes[3]) << 24);
+    return value;
+}
+
+inline void setFieldValue(uint8_t* bytes, uint8_t width, uint32_t value) {
+    for (uint8_t index = 0; index < width; ++index) bytes[index] = static_cast<uint8_t>(value >> (8 * index));
+}
+
 inline bool validatedBlock(LegacyBlock field, const uint8_t* bytes, uint16_t size) {
     if (size != field.wireSize && !(field.group == 3 && field.command == 1 && size == 32)) return false;
-    if (field.offset >= size || bytes[field.offset] > field.maximum) return false;
+    if (field.offset + field.width > size || fieldValue(bytes + field.offset, field.width) > field.maximum) return false;
+    if (field.group == 2 && field.command == 5 && !knownPalette(bytes[field.offset])) return false;
     if (field.group != 3 || field.command != 1) return true;
     // Empty or echoed settings cannot provide the unchanged measurement fields for a write.
-    const auto emissivity = uint32_t(bytes[16]) | (uint32_t(bytes[17]) << 8) |
-        (uint32_t(bytes[18]) << 16) | (uint32_t(bytes[19]) << 24);
+    const auto emissivity = fieldValue(bytes + 16, 4);
     return 1 <= emissivity && emissivity <= 100 &&
         bytes[1] <= 1 && bytes[2] <= 1 && bytes[3] <= 1 && bytes[4] <= 1 && bytes[31] <= 1 &&
         (size == 32 || bytes[44] <= 1);
@@ -96,12 +115,13 @@ inline bool validatedBlock(LegacyBlock field, const uint8_t* bytes, uint16_t siz
 inline bool editLegacyBlock(LegacyBlock field, const uint8_t* bytes, uint16_t size,
                             uint64_t value, uint8_t (&packet)[LegacyHeaderSize + LegacyBlockCapacity]) {
     if (size == 0 || size != field.wireSize || size > LegacyBlockCapacity ||
-        value > field.maximum || !validatedBlock(field, bytes, size)) return false;
+        value > field.maximum || (field.group == 3 && field.command == 1 && field.offset == 16 && value == 0) ||
+        !validatedBlock(field, bytes, size)) return false;
     const uint8_t header[] = {LegacyHeaderSize, 0x88, field.command};
     memcpy(packet, header, sizeof(header));
     memcpy(packet + LegacyHeaderSize, bytes, size);
     packet[LegacyHeaderSize] = 1;
-    packet[LegacyHeaderSize + field.offset] = static_cast<uint8_t>(value);
+    setFieldValue(packet + LegacyHeaderSize + field.offset, field.width, static_cast<uint32_t>(value));
     return true;
 }
 

@@ -36,6 +36,8 @@ struct TB4117USBDriver_IVars {
     uint8_t legacyFlip[29];
     uint8_t legacyThermometry[thermalxu::LegacyBlockCapacity];
     uint8_t legacyStream[2];
+    uint8_t legacyImageValues[3];
+    uint8_t legacyImageAvailable;
     uint16_t legacyFlipLength;
     uint16_t legacyThermometryLength;
     uint16_t legacyStreamLength;
@@ -581,6 +583,7 @@ struct CameraField {
     uint8_t offset;
     uint8_t wireSize;
     uint8_t limit;
+    uint8_t width = 1;
 };
 
 constexpr CameraField CameraFields[TB4117SettingCount] = {
@@ -596,6 +599,11 @@ constexpr CameraField CameraFields[TB4117SettingCount] = {
     {ThermalCommandGroup, 1, 31, 0, 1}, // byThermometryStreamOverlay
     {ThermalCommandGroup, 1, 44, 0, 1}, // byDisplayCenTempEnabled
     {ThermalCommandGroup, 5, 1, 2, 255}, // byVideoCodingType (read-only)
+    {ThermalCommandGroup, 1, 1, 0, 1}, // byEnabled
+    {ThermalCommandGroup, 1, 45, 0, 1}, // byBackcolorEnabled
+    {ThermalCommandGroup, 1, 46, 0, 1}, // byShowAlarmColorEnabled
+    {ThermalCommandGroup, 1, 16, 0, 100, 4}, // dwEmissivity (hundredths)
+    {ThermalCommandGroup, 1, 6, 0, 255}, // byTemperatureRange (read-only)
 };
 
 kern_return_t xu(TB4117USBDriver_IVars* state, uint8_t direction, uint8_t request,
@@ -1131,6 +1139,7 @@ void TB4117USBDriver::RunVideoSetup(unsigned startingIndex) {
             ivars->legacyFlipLength = 0;
             ivars->legacyThermometryLength = 0;
             ivars->legacyStreamLength = 0;
+            ivars->legacyImageAvailable = 0;
             ivars->videoControlValidated = false;
             ivars->thermalLengthRequest = 0;
             ivars->selectedThermalGroup = 0;
@@ -1207,15 +1216,16 @@ kern_return_t legacySharedSetting(TB4117USBDriver_IVars* state, uint64_t setting
         if (status != kIOReturnSuccess) return status;
     }
     if (!thermalxu::validatedBlock(field, bytes, size)) return kIOReturnNotReady;
-    out[TB4117ControlValue] = bytes[field.offset];
+    out[TB4117ControlValue] = thermalxu::fieldValue(bytes + field.offset, field.width);
+    out[TB4117ControlMinimum] = setting == TB4117Emissivity ? 1 : 0;
     out[TB4117ControlMaximum] = field.maximum;
     out[TB4117ControlIncrement] = 1;
-    out[TB4117ControlWritable] = setting != TB4117StreamCoding && size == field.wireSize;
+    out[TB4117ControlWritable] = setting != TB4117StreamCoding && setting != TB4117TemperatureRange && size == field.wireSize;
     out[TB4117ControlStage] = TB4117ControlComplete;
     if (request == TB4117_LEGACY_READ_CURRENT || request == UINT64_MAX) return kIOReturnSuccess;
     if (!out[TB4117ControlWritable]) return kIOReturnUnsupported;
-    if (request > field.maximum) return kIOReturnBadArgument;
-    if (bytes[field.offset] == request) return kIOReturnSuccess;
+    if (request < out[TB4117ControlMinimum] || request > field.maximum) return kIOReturnBadArgument;
+    if (out[TB4117ControlValue] == request) return kIOReturnSuccess;
 
     // Preserve the complete thermometry block, including its calibration fields.
     uint8_t packet[thermalxu::LegacyHeaderSize + thermalxu::LegacyBlockCapacity];
@@ -1234,7 +1244,7 @@ kern_return_t legacySharedSetting(TB4117USBDriver_IVars* state, uint64_t setting
         out[TB4117ControlDetail] = static_cast<uint32_t>(readback);
         return kIOReturnSuccess;
     }
-    out[TB4117ControlValue] = bytes[field.offset];
+    out[TB4117ControlValue] = thermalxu::fieldValue(bytes + field.offset, field.width);
     out[TB4117ControlStage] = out[TB4117ControlValue] == request ? TB4117ControlComplete : TB4117ControlReadback;
     return out[TB4117ControlValue] == request ? kIOReturnSuccess : kIOReturnIOError;
 }
@@ -1252,6 +1262,35 @@ kern_return_t legacyCameraSetting(TB4117USBDriver_IVars* state, uint64_t setting
     out[TB4117ControlMaximum] = layout.maximum;
     out[TB4117ControlIncrement] = 1;
     out[TB4117ControlStage] = TB4117ControlWriteOnlyAvailable;
+    const uint8_t imageBit = setting <= TB4117Palette ? static_cast<uint8_t>(1U << setting) : 0;
+    const auto readImageValue = [&]() -> kern_return_t {
+        if (imageBit == 0) return kIOReturnUnsupported;
+        state->legacyImageAvailable &= ~imageBit;
+        out[TB4117ControlStage] = TB4117ControlRead;
+        auto status = legacyInit(state);
+        if (status != kIOReturnSuccess) return status;
+        const auto field = thermalxu::legacyBlock(setting);
+        uint8_t bytes[24]{};
+        uint16_t size = 0;
+        status = legacyGet(state, field.group, field.command, true, bytes, field.wireSize, size);
+        out[TB4117ControlDetail] = size;
+        if (status != kIOReturnSuccess) return status;
+        if (!thermalxu::validatedBlock(field, bytes, size)) return kIOReturnBadMedia;
+        state->legacyImageValues[setting] = bytes[field.offset];
+        state->legacyImageAvailable |= imageBit;
+        out[TB4117ControlValue] = bytes[field.offset];
+        out[TB4117ControlWritable] = 1;
+        out[TB4117ControlStage] = TB4117ControlComplete;
+        return kIOReturnSuccess;
+    };
+    if (request == TB4117_LEGACY_READ_CURRENT) return readImageValue();
+    const bool confirmed = (state->legacyImageAvailable & imageBit) != 0;
+    if (confirmed) {
+        out[TB4117ControlValue] = state->legacyImageValues[setting];
+        out[TB4117ControlWritable] = 1;
+        out[TB4117ControlStage] = TB4117ControlComplete;
+        if (request == out[TB4117ControlValue]) return kIOReturnSuccess;
+    }
     if (request == UINT64_MAX) return kIOReturnSuccess;
 
     const auto send = [state, out](uint16_t selector, uint8_t* bytes, uint16_t size) -> kern_return_t {
@@ -1265,8 +1304,19 @@ kern_return_t legacyCameraSetting(TB4117USBDriver_IVars* state, uint64_t setting
     };
     const auto status = thermalxu::sendLegacySetting(state->legacyControlsInitialized, setting, request,
                                                      kIOReturnBadArgument, send);
-    if (status == kIOReturnSuccess) out[TB4117ControlStage] = TB4117ControlSent;
-    return status;
+    if (status != kIOReturnSuccess) return status;
+    if (confirmed) {
+        const auto readback = readImageValue();
+        if (readback == kIOReturnSuccess) {
+            if (out[TB4117ControlValue] == request) return kIOReturnSuccess;
+            out[TB4117ControlStage] = TB4117ControlReadback;
+            return kIOReturnIOError;
+        }
+        out[TB4117ControlDetail] = static_cast<uint32_t>(readback);
+    }
+    out[TB4117ControlWritable] = TB4117WriteOnly;
+    out[TB4117ControlStage] = TB4117ControlSent;
+    return kIOReturnSuccess;
 }
 
 kern_return_t decodeCameraField(uint64_t setting, CameraField field, const uint8_t* bytes,
@@ -1274,8 +1324,8 @@ kern_return_t decodeCameraField(uint64_t setting, CameraField field, const uint8
     out[TB4117ControlStage] = TB4117ControlLayout;
     const bool known = field.wireSize != 0 ? size == field.wireSize : size == 32 || size == 47;
     uint32_t value = 0;
-    if (known && field.offset < size) {
-        value = bytes[field.offset];
+    if (known && field.offset + field.width <= size) {
+        value = thermalxu::fieldValue(bytes + field.offset, field.width);
         out[TB4117ControlWritable] = 1;
     } else if (isExposure(setting) && (size == 4 || size == 5)) {
         // Five bytes carry the channel and a LE32 value. The four-byte response has no channel.
@@ -1284,13 +1334,17 @@ kern_return_t decodeCameraField(uint64_t setting, CameraField field, const uint8
     } else {
         return kIOReturnUnsupported;
     }
-    if (setting == TB4117StreamCoding) out[TB4117ControlWritable] = 0;
+    if (setting == TB4117StreamCoding || setting == TB4117TemperatureRange) out[TB4117ControlWritable] = 0;
     if (value > field.limit && setting != TB4117Palette) {
         out[TB4117ControlWritable] = 0;
         return kIOReturnUnsupported;
     }
     out[TB4117ControlValue] = value;
-    out[TB4117ControlMinimum] = setting == TB4117Palette ? 1 : 0;
+    out[TB4117ControlMinimum] = setting == TB4117Palette || setting == TB4117Emissivity ? 1 : 0;
+    if (value < out[TB4117ControlMinimum]) {
+        out[TB4117ControlWritable] = 0;
+        return kIOReturnUnsupported;
+    }
     out[TB4117ControlMaximum] = field.limit;
     out[TB4117ControlIncrement] = 1;
     return kIOReturnSuccess;
@@ -1349,7 +1403,7 @@ kern_return_t vendorSetting(TB4117USBDriver_IVars* state, uint64_t setting, uint
             out[TB4117ControlStage] = TB4117ControlWrite;
             bytes[0] = 1;
             if (isExposure(setting) && size == 5) uvc::writeLE32(bytes + field.offset, static_cast<uint32_t>(request));
-            else bytes[field.offset] = static_cast<uint8_t>(request);
+            else thermalxu::setFieldValue(bytes + field.offset, field.width, static_cast<uint32_t>(request));
             status = xu(state, ClassInterfaceOut, SetCurrent, field.group, bytes, size);
             if (status != kIOReturnSuccess) return status;
             const uint16_t writtenSize = size;
@@ -1535,6 +1589,7 @@ kern_return_t TB4117USBDriver::RunMaintenance(uint64_t action, uint64_t value, u
         ivars->legacyFlipLength = 0;
         ivars->legacyThermometryLength = 0;
         ivars->legacyStreamLength = 0;
+        ivars->legacyImageAvailable = 0;
         ivars->selectedThermalGroup = 0;
         ivars->selectedThermalCommand = 0;
     }

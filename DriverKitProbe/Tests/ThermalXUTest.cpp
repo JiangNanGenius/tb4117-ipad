@@ -96,6 +96,12 @@ static void verifyLegacyReads() {
                 assert(packet[LegacyHeaderSize + index] == (index == field.offset ? 1 : payload[index]));
             }
             assert(!editLegacyBlock(field, output, actual, 2, packet));
+            const auto epsilon = legacyBlock(TB4117Emissivity);
+            assert(epsilon.width == 4 && fieldValue(output + epsilon.offset, epsilon.width) == 97);
+            assert(editLegacyBlock(epsilon, output, actual, 85, packet));
+            assert(fieldValue(packet + LegacyHeaderSize + epsilon.offset, epsilon.width) == 85);
+            assert(packet[LegacyHeaderSize + 12] == 34 && packet[LegacyHeaderSize + 31] == 1);
+            assert(!editLegacyBlock(epsilon, output, actual, 0, packet));
         }
     }
     output[16] = 0;
@@ -137,6 +143,36 @@ static void verifyLegacyReads() {
     printf("Legacy read packet bounds, guarded OSD writes and clock encoding passed\n");
 }
 
+static void verifyImageReadback() {
+    using namespace thermalxu;
+    const auto bright = legacyBlock(TB4117Brightness);
+    uint8_t output[24]{};
+    uint16_t actual = 0;
+    assert(getLegacy(bright.group, bright.command, true, 0x81, output, bright.wireSize, actual, -1,
+        [](uint8_t type, uint8_t request, uint16_t selector, uint8_t* bytes, uint16_t size, uint16_t& count) {
+            assert(request == 0x81 && selector == 0x0200);
+            if (type == 0x21) {
+                const uint8_t command[] = {3, 0, 1, 1};
+                assert(size == sizeof(command) && memcmp(bytes, command, size) == 0);
+            } else {
+                const uint8_t reply[] = {3, 0, 1, 0, 62};
+                assert(type == 0xa1 && size == sizeof(reply));
+                memcpy(bytes, reply, size);
+            }
+            count = size;
+            return 0;
+        }) == 0);
+    assert(validatedBlock(bright, output, actual) && output[bright.offset] == 62);
+    output[bright.offset] = 101;
+    assert(!validatedBlock(bright, output, actual));
+    const auto palette = legacyBlock(TB4117Palette);
+    output[palette.offset] = 2;
+    assert(validatedBlock(palette, output, sizeof(output)));
+    output[palette.offset] = 9;
+    assert(!validatedBlock(palette, output, sizeof(output)));
+    printf("Legacy brightness readback and palette validation passed\n");
+}
+
 int main() {
     using namespace thermalxu;
     uint8_t bytes[4]{};
@@ -169,6 +205,7 @@ int main() {
     assert(knownPalette(1) && knownPalette(2) && knownPalette(22) && !knownPalette(3) && !knownPalette(23));
     verifyLegacyWrites();
     verifyLegacyReads();
+    verifyImageReadback();
     // Two valid extension units, followed by a truncated control bitmap and a video interface.
     const uint8_t descriptors[] = {
         9, 4, 0, 0, 0, 14, 1, 0, 0,

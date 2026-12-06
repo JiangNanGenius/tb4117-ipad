@@ -79,6 +79,8 @@ struct ThermalCamera: View {
     @State private var showGallery = false
     @State private var rearFeed: RearCameraFeed?
     @State private var rearCapabilities: RearCameraFeed.Capabilities?
+    @State private var rearTorch = false
+    @State private var changingRearTorch = false
     @State private var focusMark: CGPoint?
     @State private var focusTime: ContinuousClock.Instant?
     @State private var readings: USBPreview.TemperatureReadings?
@@ -301,7 +303,14 @@ struct ThermalCamera: View {
         .onDisappear { media.finish() }
         .task(id: rearRequest) {
             if rearRequest != nil { await receiveRear() }
-            else { rearFrames = []; rearProblem = nil; rearFeed = nil; rearCapabilities = nil }
+            else {
+                rearFrames = []
+                rearProblem = nil
+                rearFeed = nil
+                rearCapabilities = nil
+                rearTorch = false
+                changingRearTorch = false
+            }
         }
         .task(id: presentingLive ? mode : nil) {
             if presentingLive { await presentFrames() } else { output = nil }
@@ -564,10 +573,24 @@ struct ThermalCamera: View {
                     else if rearProblem != nil { Button("重试后摄") { rearRefresh += 1 } }
                     else { Button("后摄校准", action: onCalibration).disabled(media.locked) }
                 }
-            } else if wantsFusion, currentOutput(now) != nil, !media.locked {
-                Text(session.manualFusionLag == nil ? session.lagProgress.description : "手动同步 · \(baseLag) ms")
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .font(.footnote.monospacedDigit()).foregroundStyle(ThermalTheme.muted)
+            } else if wantsFusion, let output = currentOutput(now), !media.locked {
+                HStack(spacing: 8) {
+                    Text(session.manualFusionLag == nil ? session.lagProgress.description : "手动同步 · \(baseLag) ms")
+                        .font(.footnote.monospacedDigit()).foregroundStyle(ThermalTheme.muted)
+                    Spacer(minLength: 6)
+                    Text(output.size.label).font(.caption.monospacedDigit()).foregroundStyle(ThermalTheme.muted)
+                        .accessibilityLabel("融合成片 \(output.size.label)")
+                    if applicableProfile != nil || (useMountPreset && savedFit == nil) {
+                        Menu {
+                            Picker("拍摄距离", selection: $mountDistance) {
+                                ForEach(FusionMountDistance.allCases, id: \.self) { Text($0.shortLabel).tag($0) }
+                            }
+                        } label: {
+                            Label(mountDistance.shortLabel, systemImage: "scope").font(.footnote)
+                        }
+                        .accessibilityLabel("拍摄距离 \(mountDistance.shortLabel)")
+                    }
+                }
             }
 
             ViewThatFits(in: .horizontal) {
@@ -761,6 +784,10 @@ struct ThermalCamera: View {
                 }
                 if rearCapabilities?.focus == true {
                     Text("点按取景画面可对焦或测光。").font(.footnote).foregroundStyle(ThermalTheme.muted)
+                }
+                if rearCapabilities?.torch == true {
+                    Toggle("后摄补光", isOn: Binding(get: { rearTorch }, set: toggleRearTorch))
+                        .disabled(changingRearTorch)
                 }
             }
             if mode != .rear {
@@ -962,6 +989,8 @@ struct ThermalCamera: View {
         rearProblem = nil
         rearNeedsPermission = false
         rearCapabilities = nil
+        rearTorch = false
+        changingRearTorch = false
         let allowed = await RearCameraFeed.requestAccess()
         guard !Task.isCancelled else { return }
         if !allowed {
@@ -983,12 +1012,23 @@ struct ThermalCamera: View {
                 if rearProblem != nil { rearProblem = nil }
                 rearFrames.append(frame)
                 rearFrames.removeAll { $0.arrival.duration(to: frame.arrival) > .seconds(FusionLagEstimator.rearHistorySeconds) }
-                if rearFrames.count > 44 { rearFrames.removeFirst(rearFrames.count - 44) }
+                if rearFrames.count > 34 { rearFrames.removeFirst(rearFrames.count - 34) }
             case .failure(let detail), .waiting(let detail):
                 rearFrames = []
                 rearProblem = detail
                 rearCapabilities = nil
             }
+        }
+    }
+
+    private func toggleRearTorch(_ enabled: Bool) {
+        guard let feed = rearFeed, !changingRearTorch else { return }
+        changingRearTorch = true
+        Task {
+            let torch = await feed.setTorch(enabled)
+            guard rearFeed === feed else { return }
+            rearTorch = torch
+            changingRearTorch = false
         }
     }
 
@@ -1019,23 +1059,27 @@ struct ThermalCamera: View {
         guard !deviceControls.geometryUnconfirmed else { return nil }
         let base: FusionCalibration
         let source: String
-        if let profile = applicableProfile {
-            if profile.matches(rear: rear.size, thermal: thermal.size, cameraID: rear.cameraID) {
-                base = mountDistance.fit(in: profile)
-                source = "手动双距离 · \(mountDistance.shortLabel)"
-            } else if let mount, mount.matches(rear: rear.size, thermal: thermal.size) {
-                base = mount
-                source = "13 英寸手工预置 · \(mountDistance.shortLabel)"
-            } else { return nil }
-        } else if let savedFit, savedFit.matches(rear: rear.size, thermal: thermal.size) {
+        if let profile = applicableProfile,
+           profile.matches(rear: rear.size, thermal: thermal.size, cameraID: rear.cameraID) {
+            base = mountDistance.fit(in: profile)
+            source = "手动双距离 · \(mountDistance.shortLabel)"
+        } else if applicableProfile == nil, let savedFit,
+                  savedFit.matchingFraming(rear: rear.size, thermal: thermal.size) != nil {
             base = savedFit
             source = "已锁定的标点校准"
-        } else if let mount, mount.matches(rear: rear.size, thermal: thermal.size) {
-            base = mount
+        } else if let mount, mount.matchingFraming(rear: rear.size, thermal: thermal.size) != nil {
+            let previous = mountDistance.previousFit
+            let savedCurrent = adjustments.correction(for: mount, cameraID: rear.cameraID)
+            if let previous, savedCurrent == FusionAdjustment(),
+               adjustments.correction(for: previous, cameraID: rear.cameraID) != FusionAdjustment() {
+                base = previous
+            } else {
+                base = mount
+            }
             source = "13 英寸手工预置 · \(mountDistance.shortLabel)"
         } else { return nil }
         let correction = adjustments.correction(for: base, cameraID: rear.cameraID)
-        let fit = correction.applied(to: base)
+        guard let fit = correction.applied(to: base).matchingFraming(rear: rear.size, thermal: thermal.size) else { return nil }
         let previous = lastGeometry?.fit == fit ? lastGeometry?.coverage : nil
         guard let coverage = FusionCrop.fitted(to: fit, retaining: previous) else { return nil }
         let label = correction == FusionAdjustment() ? source : source + " · 微调已锁定"
@@ -1155,6 +1199,9 @@ struct ThermalCamera: View {
                     session.spatialReport = String(format: "空间对齐 · %@ · X %+.2f%% Y %+.2f%% · 比例 %.3f× 旋转 %+.2f° · 裁切 %.0f×%.0f",
                                                    geometry.source, fit.x * 100, fit.y * 100, fit.scale, fit.rotation,
                                                    crop.width, crop.height)
+                    if let output, output.mode == .fused {
+                        session.spatialReport += "\n融合分辨率 · 后摄 \(fit.rear.label) · 热像 \(fit.thermal.label) · 成片 \(output.size.label)"
+                    }
                 }
                 lastStatistics = now
             }

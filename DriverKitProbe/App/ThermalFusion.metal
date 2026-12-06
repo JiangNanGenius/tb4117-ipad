@@ -53,6 +53,26 @@ static float heatDifference(float4 a, float4 b) {
     return min(a.a, b.a) > 0.85f ? b.r / b.a - a.r / a.a : 0.f;
 }
 
+static float4 cubicField(texture2d<float, access::sample> thermal, float2 t) {
+    const float2 base = floor(t - 0.5f) + 0.5f;
+    const float2 f = t - base;
+    const float2 squared = f * f;
+    const float2 a = f * (-0.5f + f * (1.f - 0.5f * f));
+    const float2 b = 1.f + squared * (-2.5f + 1.5f * f);
+    const float2 c = f * (0.5f + f * (2.f - 1.5f * f));
+    const float2 d = squared * (-0.5f + 0.5f * f);
+    const float2 center = base + c / (b + c);
+    const float2 offsets[] = {base - 1.f, center, base + 2.f};
+    const float2 weights[] = {a, b + c, d};
+    float4 result(0.f);
+    for (int y = 0; y < 3; ++y) {
+        for (int x = 0; x < 3; ++x) {
+            result += thermal.sample(linearPixels, float2(offsets[x].x, offsets[y].y)) * weights[x].x * weights[y].y;
+        }
+    }
+    return result;
+}
+
 static float3 colorWithLuma(float3 color, float originalLuma, float newLuma) {
     const float3 chroma = color - originalLuma;
     const float positive = max(chroma.x, max(chroma.y, chroma.z));
@@ -81,15 +101,16 @@ kernel void renderThermalColor(texture2d<float, access::sample> visible [[textur
     const float3 camera = visible.sample(linearPixels, v).rgb;
     const float light = dot(camera, luminance);
     const float4 linear = thermal.sample(linearPixels, t);
-    const float2 x(2.5f, 0.f), y(0.f, 2.5f);
+    const float2 x(g.guidance.y, 0.f), y(0.f, g.guidance.y);
     const float left = dot(visible.sample(linearPixels, v - x).rgb, luminance);
     const float right = dot(visible.sample(linearPixels, v + x).rgb, luminance);
     const float top = dot(visible.sample(linearPixels, v - y).rgb, luminance);
     const float bottom = dot(visible.sample(linearPixels, v + y).rgb, luminance);
     const float baseLuma = (left + right + top + bottom) * 0.25f;
     const float2 tx(1.f, 0.f), ty(0.f, 1.f);
-    const float2 heatGradient(heatDifference(thermal.sample(linearPixels, t - tx), thermal.sample(linearPixels, t + tx)),
-                              heatDifference(thermal.sample(linearPixels, t - ty), thermal.sample(linearPixels, t + ty)));
+    const float4 heatLeft = thermal.sample(linearPixels, t - tx), heatRight = thermal.sample(linearPixels, t + tx);
+    const float4 heatTop = thermal.sample(linearPixels, t - ty), heatBottom = thermal.sample(linearPixels, t + ty);
+    const float2 heatGradient(heatDifference(heatLeft, heatRight), heatDifference(heatTop, heatBottom));
     const float2 imageGradient(right - left, bottom - top);
     // A thermal transition and a visible contour must agree locally before sharpening the heat field.
     const float2 guideGradient(dot(float2(g.fieldToVisible.x, g.fieldToVisible.z), imageGradient),
@@ -98,9 +119,23 @@ kernel void renderThermalColor(texture2d<float, access::sample> visible [[textur
     const float orientation = abs(dot(heatGradient, guideGradient)) /
                               max(length(heatGradient) * length(guideGradient), 0.0001f);
     const float agreement = smoothstep(0.77f, 0.96f, orientation) * smoothstep(0.035f, 0.21f, length(imageGradient));
-    const float steering = heatEdge * agreement * confidence * 0.58f;
+    float4 reconstructed = linear;
+    if (min(min(heatLeft.a, heatRight.a), min(heatTop.a, heatBottom.a)) > 0.96f && linear.a > 0.96f) {
+        // Filter faint sensor/JPEG noise in flat areas and constrain cubic interpolation at thermal edges.
+        const float2 neighbors = (heatLeft.rg + heatRight.rg + heatTop.rg + heatBottom.rg) * 0.25f;
+        reconstructed.rg = mix(linear.rg, neighbors, 0.24f * (1.f - heatEdge));
+        if (heatEdge > 0.06f) {
+            const float4 sharp = cubicField(thermal, t);
+            const float2 low = min(linear.rg, min(min(heatLeft.rg, heatRight.rg), min(heatTop.rg, heatBottom.rg)));
+            const float2 high = max(linear.rg, max(max(heatLeft.rg, heatRight.rg), max(heatTop.rg, heatBottom.rg)));
+            if (abs(sharp.a - linear.a) < 0.04f) {
+                reconstructed.rg = mix(reconstructed.rg, clamp(sharp.rg, low, high), heatEdge * 0.87f);
+            }
+        }
+    }
+    const float steering = heatEdge * agreement * confidence * 0.40f;
     const float4 field = g.guidance.x > 0.5f && steering > 0.02f ?
-        mix(linear, guidedField(visible, thermal, v, t, light, g), steering) : linear;
+        mix(reconstructed, guidedField(visible, thermal, v, t, light, g), steering) : reconstructed;
     const float2 signal = field.rg / max(field.a, 0.00001f);
     const float band = saturate(signal.x) * 4.f;
     const int stop = min(3, int(band));
@@ -108,9 +143,13 @@ kernel void renderThermalColor(texture2d<float, access::sample> visible [[textur
     const float paletteLuma = dot(color, luminance);
     const float strength = g.thermalDownAndStyle.z;
     const bool highlight = g.thermalDownAndStyle.w > 0.5f;
-    const float detail = clamp(light - baseLuma, -0.19f, 0.19f);
-    const float detailGain = g.guidance.x > 0.5f ? mix(1.f, 0.42f + 0.58f * agreement * confidence, heatEdge) : 1.f;
-    const float target = highlight ? light : saturate(mix(baseLuma, paletteLuma, 0.72f) + detail * detailGain);
+    const float brightness = smoothstep(0.025f, 0.17f, baseLuma);
+    const float signalWeight = smoothstep(0.012f, 0.068f, max(light, baseLuma));
+    const float residual = light - baseLuma;
+    const float detail = sign(residual) * min(0.21f, max(0.f, abs(residual) - mix(0.011f, 0.002f, brightness)));
+    const float colocated = g.guidance.x > 0.5f ? mix(1.f, 0.48f + 0.52f * agreement * confidence, heatEdge) : 1.f;
+    const float detailGain = mix(2.05f, 1.10f, brightness) * signalWeight * colocated;
+    const float target = highlight ? light : saturate(mix(paletteLuma, baseLuma, 0.21f * brightness) + detail * detailGain);
     const float amount = field.a * (highlight ? strength * smoothstep(0.32f, 0.85f, signal.y) :
                                      smoothstep(0.f, 0.82f, strength));
     output.write(float4(saturate(mix(camera, colorWithLuma(color, paletteLuma, target), amount)), 1.f), index);

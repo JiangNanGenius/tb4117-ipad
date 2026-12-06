@@ -14,6 +14,7 @@ struct FusionRegistrationTest {
         precondition(ThermalPreviewFlip.vertical.displayPixel(pixel, in: display) == FusionPixel(x: 0, y: 0))
         let far = FusionCalibration.thirteenInchMount, near = FusionCalibration.thirteenInchNearMount
         verifyManualAlignment(far: far, near: near)
+        verifyRearFraming()
         verifyThermalPalettes()
         let range = FusionRegistrationRange(far: far, near: near, fallbackDepth: 0)!
         let crop = FusionCrop.fitted(to: range, retaining: nil)!
@@ -100,9 +101,14 @@ struct FusionRegistrationTest {
 
     private static func verifyManualAlignment(far: FusionCalibration, near: FusionCalibration) {
         let room = FusionMountDistance.room.fit
-        let toe = CGPoint(x: 65.38, y: 89.53)
-        let position = FusionTransform(room).project(toe)
-        precondition(hypot(position.x - 365.5, position.y - 357.5) < 2)
+        let junction = CGPoint(x: 174.74, y: 188.63)
+        let target = CGPoint(x: 416.37, y: 161.44)
+        let position = FusionTransform(room).project(junction)
+        precondition(hypot(position.x - target.x, position.y - target.y) < 2)
+        let oldPosition = FusionTransform(FusionCalibration.thirteenInchPreviousRoomMount).project(junction)
+        precondition(oldPosition.x - target.x > 90, "The indoor pose must not reuse the foreground translation")
+        let toe = FusionTransform(near).project(CGPoint(x: 65.38, y: 89.53))
+        precondition(hypot(toe.x - 365.5, toe.y - 357.5) < 2)
         precondition(FusionMountDistance.far.fit == far && FusionMountDistance.near.fit == near)
         let adjustment = FusionAdjustment(horizontal: -0.025, vertical: 0.0375, scale: 1, rotation: 0)
         var saved = FusionManualAdjustments()
@@ -114,8 +120,8 @@ struct FusionRegistrationTest {
         let corrected = FusionTransform(loaded.correction(for: room, cameraID: "wide").applied(to: room))
         let overlap = FusionCrop.intersection(corrected)!
         let focus = corrected.project(CGPoint(x: 118.5, y: 163.5))
-        precondition(abs((corrected.project(toe).x - position.x) + 16) < 0.0001)
-        precondition(abs((corrected.project(toe).y - position.y) - 18) < 0.0001)
+        precondition(abs((corrected.project(junction).x - position.x) + 16) < 0.0001)
+        precondition(abs((corrected.project(junction).y - position.y) - 18) < 0.0001)
         for zoom in [1.0, 2.0] {
             let crop = FusionCrop.zoomed(overlap, by: zoom)
             let tap = CGPoint(x: (focus.x - crop.minX) / crop.width, y: (focus.y - crop.minY) / crop.height)
@@ -125,6 +131,34 @@ struct FusionRegistrationTest {
         saved.save(.init(), for: room, cameraID: "wide")
         precondition(FusionManualAdjustments.parse(saved.code).correction(for: room, cameraID: "wide") == FusionAdjustment())
         print("Screenshot preset, saved distance/lens offsets and measurement through the crop passed")
+    }
+
+    private static func verifyRearFraming() {
+        let base = FusionMountDistance.room.fit
+        let hd = FusionImageSize(width: 1440, height: 1080)
+        let reference = base.rear
+        let framing = RearCameraFraming.matching(reference, fieldOfView: 65, source: hd, sourceFieldOfView: 65)
+        precondition(framing == .unchanged)
+        let wide = FusionImageSize(width: 1920, height: 1080)
+        precondition(RearCameraFraming.matching(reference, fieldOfView: 65, source: wide, sourceFieldOfView: 65) == nil)
+        let widerFOV = 2 * atan(tan(65 * Double.pi / 360) * 4 / 3) * 180 / Double.pi
+        let cropped = RearCameraFraming.matching(reference, fieldOfView: 65, source: wide, sourceFieldOfView: widerFOV)!
+        let bounds = cropped.rect(in: CGRect(x: 0, y: 0, width: 1920, height: 1080))
+        precondition(abs(bounds.width - 1440) < 0.001 && abs(bounds.height - 1080) < 0.001)
+        precondition(abs(cropped.sourcePoint(CGPoint(x: 0, y: 0)).x - 0.125) < 0.001)
+        let big = base.matchingFraming(rear: hd, thermal: base.thermal)!
+        precondition(base.matchingFraming(rear: wide, thermal: base.thermal) == nil)
+        let sensor = CGPoint(x: 177.5, y: 188.5)
+        let first = FusionTransform(base).project(sensor)
+        let next = FusionTransform(big).project(sensor)
+        precondition(abs(first.x / 640 - next.x / 1440) < 0.00001 && abs(first.y / 480 - next.y / 1080) < 0.00001)
+        let corrected = FusionAdjustment(horizontal: 0.02, vertical: 0.01, scale: 1.024, rotation: 0.5)
+        let normalized = FusionAdjustment.between(base: base, target: corrected.applied(to: big))!
+        precondition(abs(normalized.horizontal - corrected.horizontal) < 0.00001)
+        precondition(abs(normalized.vertical - corrected.vertical) < 0.00001)
+        precondition(FusionCrop.outputSize(for: hd) == FusionImageSize(width: 1280, height: 960))
+        precondition(FusionCrop.outputSize(for: reference) == FusionImageSize(width: 960, height: 720))
+        print("Matching rear-camera FOV, HD crop, focus coordinates and resolution migration passed")
     }
 
     private static func verifyThermalPalettes() {

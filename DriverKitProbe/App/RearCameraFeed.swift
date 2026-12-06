@@ -27,9 +27,12 @@ enum CaptureClock {
 }
 
 final class RearCameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
+    private static let maximumWidth = 1440
+
     struct Capabilities: Equatable, Sendable {
         let focus: Bool
         let exposure: ClosedRange<Float>?
+        let torch: Bool
     }
 
     enum Update: Sendable {
@@ -47,7 +50,9 @@ final class RearCameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     private var observers: [NSObjectProtocol] = []
     private var lastFrame: ContinuousClock.Instant?
     private var camera: AVCaptureDevice?
-    private var capabilities = Capabilities(focus: false, exposure: nil)
+    private var framing = RearCameraFraming.unchanged
+    private var usesMatchedFormat = false
+    private var capabilities = Capabilities(focus: false, exposure: nil, torch: false)
 
     private init(_ continuation: AsyncStream<Update>.Continuation, minimumInterval: Duration) {
         self.continuation = continuation
@@ -75,12 +80,13 @@ final class RearCameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         queue.async {
             guard let camera = self.camera, (try? camera.lockForConfiguration()) != nil else { return }
             defer { camera.unlockForConfiguration() }
+            let sensorPoint = self.framing.sourcePoint(point)
             if camera.isFocusPointOfInterestSupported && camera.isFocusModeSupported(.autoFocus) {
-                camera.focusPointOfInterest = point
+                camera.focusPointOfInterest = sensorPoint
                 camera.focusMode = .autoFocus
             }
             if camera.isExposurePointOfInterestSupported && camera.isExposureModeSupported(.continuousAutoExposure) {
-                camera.exposurePointOfInterest = point
+                camera.exposurePointOfInterest = sensorPoint
                 camera.exposureMode = .continuousAutoExposure
             }
         }
@@ -92,6 +98,25 @@ final class RearCameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
                   (try? camera.lockForConfiguration()) != nil else { return }
             defer { camera.unlockForConfiguration() }
             camera.setExposureTargetBias(min(range.upperBound, max(range.lowerBound, bias)), completionHandler: nil)
+        }
+    }
+
+    func setTorch(_ enabled: Bool) async -> Bool {
+        await withCheckedContinuation { result in
+            queue.async {
+                guard let camera = self.camera, camera.hasTorch,
+                      (try? camera.lockForConfiguration()) != nil else {
+                    result.resume(returning: false)
+                    return
+                }
+                defer { camera.unlockForConfiguration() }
+                if enabled {
+                    if camera.isTorchAvailable && camera.isTorchModeSupported(.on) { try? camera.setTorchModeOn(level: 0.3) }
+                } else if camera.isTorchModeSupported(.off) {
+                    camera.torchMode = .off
+                }
+                result.resume(returning: camera.torchMode == .on)
+            }
         }
     }
 
@@ -107,7 +132,7 @@ final class RearCameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             let range = camera.minExposureTargetBias...camera.maxExposureTargetBias
             capabilities = Capabilities(focus: (camera.isFocusPointOfInterestSupported && camera.isFocusModeSupported(.autoFocus)) ||
                 (camera.isExposurePointOfInterestSupported && camera.isExposureModeSupported(.continuousAutoExposure)),
-                exposure: range.lowerBound < range.upperBound ? range : nil)
+                exposure: range.lowerBound < range.upperBound ? range : nil, torch: camera.hasTorch)
         } catch {
             fail(error.localizedDescription)
             return
@@ -140,8 +165,10 @@ final class RearCameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         output.alwaysDiscardsLateVideoFrames = true
         output.setSampleBufferDelegate(self, queue: queue)
         session.beginConfiguration()
-        defer { session.commitConfiguration() }
-        guard session.canAddInput(input) else { throw SetupError.unavailable }
+        guard session.canAddInput(input) else {
+            session.commitConfiguration()
+            throw SetupError.unavailable
+        }
         session.addInput(input)
 
         if session.canSetSessionPreset(.vga640x480) {
@@ -150,7 +177,10 @@ final class RearCameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         if session.isMultitaskingCameraAccessSupported {
             session.isMultitaskingCameraAccessEnabled = true
         }
-        guard session.canAddOutput(output) else { throw SetupError.unavailable }
+        guard session.canAddOutput(output) else {
+            session.commitConfiguration()
+            throw SetupError.unavailable
+        }
         session.addOutput(output)
         if let connection = output.connection(with: .video) {
             // Keep the sensor orientation fixed when the window rotates.
@@ -161,6 +191,55 @@ final class RearCameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             }
             if connection.isVideoStabilizationSupported { connection.preferredVideoStabilizationMode = .off }
         }
+        session.commitConfiguration()
+        preferMatchedHighResolution(camera, output: output)
+    }
+
+    private func preferMatchedHighResolution(_ camera: AVCaptureDevice, output: AVCaptureVideoDataOutput) {
+        let baseline = camera.activeFormat
+        let reference = Self.size(of: baseline)
+        let original = FusionImageSize(width: 640, height: 480)
+        let geometricCorrection = camera.isGeometricDistortionCorrectionEnabled
+        func fieldOfView(_ format: AVCaptureDevice.Format) -> Double {
+            Double(geometricCorrection ? format.geometricDistortionCorrectedVideoFieldOfView : format.videoFieldOfView)
+        }
+        let baselineFOV = fieldOfView(baseline)
+        let matches = camera.formats.compactMap { format -> (format: AVCaptureDevice.Format, framing: RearCameraFraming,
+                                                            quality: Int, pixels: Int, fps: Int32, minimumFPS: Double)? in
+            let size = Self.size(of: format)
+            guard reference.hasSameAspect(as: original), size.width >= 1200,
+                  !format.unsupportedCaptureOutputClasses.contains(where: { $0 == AVCaptureVideoDataOutput.self }),
+                  let normal = RearCameraFraming.matching(reference, fieldOfView: baselineFOV, source: size,
+                                                         sourceFieldOfView: fieldOfView(format)) else { return nil }
+            let effectiveWidth = Int(Double(size.width) * normal.widthFraction)
+            guard effectiveWidth >= 1200,
+                  let range = format.videoSupportedFrameRateRanges.first(where: { $0.minFrameRate <= 25 && $0.maxFrameRate >= 25 })
+            else { return nil }
+            let fps: Int32 = range.maxFrameRate >= 30 ? 30 : 25
+            return (format, normal, min(effectiveWidth, Self.maximumWidth), size.width * size.height,
+                    fps, range.minFrameRate)
+        }
+        session.beginConfiguration()
+        defer { session.commitConfiguration() }
+        guard (try? camera.lockForConfiguration()) != nil else { return }
+        defer { camera.unlockForConfiguration() }
+        if let best = matches.max(by: { ($0.quality, -$0.pixels) < ($1.quality, -$1.pixels) }) {
+            camera.activeFormat = best.format
+            let interval = CMTime(value: 1, timescale: best.fps)
+            camera.activeVideoMinFrameDuration = interval
+            camera.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: best.minimumFPS <= 24 ? 24 : 25)
+            output.automaticallyConfiguresOutputBufferDimensions = false
+            output.deliversPreviewSizedOutputBuffers = false
+            output.videoSettings = [:]
+            framing = best.framing
+            usesMatchedFormat = true
+        }
+        if camera.isLowLightBoostSupported { camera.automaticallyEnablesLowLightBoostWhenAvailable = true }
+    }
+
+    private static func size(of format: AVCaptureDevice.Format) -> FusionImageSize {
+        let dimensions = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+        return FusionImageSize(width: Int(dimensions.width), height: Int(dimensions.height))
     }
 
     private func fail(_ message: String) {
@@ -186,12 +265,22 @@ final class RearCameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         let time = captured.isNumeric && abs(captured.seconds - hostArrival) < 2 ? captured.seconds : hostArrival
         if let lastFrame, lastFrame.duration(to: arrival) < minimumInterval { return }
         let source = CIImage(cvPixelBuffer: pixels)
-        // Limit conversion cost if the camera falls back to a larger preset.
-        let maxSide = max(source.extent.width, source.extent.height)
+        let bounds = framing.rect(in: source.extent)
+        let maxSide = max(bounds.width, bounds.height)
         guard maxSide > 0 else { return }
-        let shrink = min(1, 800 / maxSide)
-        let resized = source.transformed(by: CGAffineTransform(scaleX: shrink, y: shrink))
-        guard let image = context.createCGImage(resized, from: resized.extent.integral) else { return }
+        let size: CGSize
+        if usesMatchedFormat {
+            let width = min(Self.maximumWidth, Int(bounds.width)) / 8 * 8
+            size = CGSize(width: width, height: width * 3 / 4)
+        } else {
+            let shrink = min(1, Double(Self.maximumWidth) / maxSide)
+            size = CGSize(width: floor(bounds.width * shrink), height: floor(bounds.height * shrink))
+        }
+        guard size.width > 0, size.height > 0 else { return }
+        let aligned = source.cropped(to: bounds)
+            .transformed(by: CGAffineTransform(translationX: -bounds.minX, y: -bounds.minY))
+            .transformed(by: CGAffineTransform(scaleX: size.width / bounds.width, y: size.height / bounds.height))
+        guard let image = context.createCGImage(aligned, from: CGRect(origin: .zero, size: size)) else { return }
         lastFrame = arrival
         continuation?.yield(.frame(FusionFrame(image: image, arrival: arrival, sourceTime: time, cameraID: camera?.uniqueID), capabilities))
     }

@@ -8,11 +8,43 @@ struct FusionImageSize: Codable, Equatable, Sendable {
 
     fileprivate var isValid: Bool { (1...8192).contains(width) && (1...8192).contains(height) }
 
+    func hasSameAspect(as other: Self) -> Bool {
+        isValid && other.isValid && width * other.height == height * other.width
+    }
+
     fileprivate func centered(_ pixel: FusionPixel) -> SIMD2<Double>? {
         guard isValid, (0..<width).contains(pixel.x), (0..<height).contains(pixel.y) else { return nil }
         let units = Double(width)
         return SIMD2((Double(pixel.x) + 0.5 - units / 2) / units,
                      (Double(pixel.y) + 0.5 - Double(height) / 2) / units)
+    }
+}
+
+struct RearCameraFraming: Equatable, Sendable {
+    let widthFraction: Double
+    let heightFraction: Double
+
+    static let unchanged = Self(widthFraction: 1, heightFraction: 1)
+
+    static func matching(_ reference: FusionImageSize, fieldOfView: Double, source: FusionImageSize,
+                         sourceFieldOfView: Double) -> Self? {
+        guard reference.isValid, source.isValid, (10...140).contains(fieldOfView),
+              (10...140).contains(sourceFieldOfView) else { return nil }
+        let width = tan(fieldOfView * .pi / 360) / tan(sourceFieldOfView * .pi / 360)
+        let height = Double(source.width) * width * Double(reference.height) / Double(reference.width * source.height)
+        // Small format/FOV rounding at the boundary is safe; a sensor crop cannot reveal a wider field.
+        guard width <= 1.005, height <= 1.005 else { return nil }
+        return Self(widthFraction: min(1, width), heightFraction: min(1, height))
+    }
+
+    func rect(in source: CGRect) -> CGRect {
+        let width = source.width * widthFraction, height = source.height * heightFraction
+        return CGRect(x: source.midX - width / 2, y: source.midY - height / 2, width: width, height: height)
+    }
+
+    func sourcePoint(_ displayed: CGPoint) -> CGPoint {
+        CGPoint(x: (1 - widthFraction) / 2 + displayed.x * widthFraction,
+                y: (1 - heightFraction) / 2 + displayed.y * heightFraction)
     }
 }
 
@@ -56,6 +88,16 @@ struct FusionAdjustment: Codable, Equatable, Sendable {
     var isValid: Bool {
         (-0.2...0.2).contains(horizontal) && (-0.2...0.2).contains(vertical) &&
             (0.8...1.2).contains(scale) && (-8...8).contains(rotation)
+    }
+
+    static func between(base: FusionCalibration, target: FusionCalibration) -> Self? {
+        guard base.thermal == target.thermal, base.rear.hasSameAspect(as: target.rear),
+              base.mirror == target.mirror else { return nil }
+        let aspect = Double(base.rear.height) / Double(base.rear.width)
+        let angle = (target.rotation - base.rotation + 540).truncatingRemainder(dividingBy: 360) - 180
+        let delta = Self(horizontal: target.x - base.x, vertical: (target.y - base.y) / aspect,
+                         scale: target.scale / base.scale, rotation: angle)
+        return delta.isValid ? delta : nil
     }
 
     func applied(to calibration: FusionCalibration) -> FusionCalibration {
@@ -163,6 +205,14 @@ enum FusionMountDistance: String, CaseIterable {
         }
     }
 
+    var previousFit: FusionCalibration? {
+        switch self {
+        case .room: .thirteenInchPreviousRoomMount
+        case .near: .thirteenInchPreviousNearMount
+        case .far: nil
+        }
+    }
+
     func fit(in profile: FusionDistanceProfile) -> FusionCalibration {
         switch self {
         case .near: profile.near.fit
@@ -179,18 +229,28 @@ struct FusionCalibration: Codable, Equatable, Sendable {
         scale: 0.56780, rotation: -90.84, x: 0.15185, y: 0.03572, mirror: false
     )
 
-    // Same mount geometry with the foreground translation measured from the paired close-range references.
     static let thirteenInchNearMount = FusionCalibration(
         rear: thirteenInchMount.rear, thermal: thirteenInchMount.thermal,
-        scale: thirteenInchMount.scale, rotation: thirteenInchMount.rotation, x: 0.278, y: 0.058, mirror: false
+        scale: thirteenInchMount.scale, rotation: thirteenInchMount.rotation,
+        x: 0.23589, y: 0.05194, mirror: false
     )
 
-    // In the latest paired 13-inch reference, the toe is 54 pixels right and
-    // 10 pixels down from its far-preset projection in the 640×480 rear image.
+    // The curtain/ceiling intersection in the indoor reference is farther away than the previous
+    // foreground reference. Keep both image pairs as separate starting poses.
     static let thirteenInchRoomMount = FusionCalibration(
         rear: thirteenInchMount.rear, thermal: thirteenInchMount.thermal,
         scale: thirteenInchMount.scale, rotation: thirteenInchMount.rotation,
+        x: 0.08475, y: 0.00774, mirror: false
+    )
+
+    static let thirteenInchPreviousRoomMount = FusionCalibration(
+        rear: thirteenInchMount.rear, thermal: thirteenInchMount.thermal,
+        scale: thirteenInchMount.scale, rotation: thirteenInchMount.rotation,
         x: thirteenInchMount.x + 54.0 / 640, y: thirteenInchMount.y + 10.0 / 640, mirror: false
+    )
+    static let thirteenInchPreviousNearMount = FusionCalibration(
+        rear: thirteenInchMount.rear, thermal: thirteenInchMount.thermal,
+        scale: thirteenInchMount.scale, rotation: thirteenInchMount.rotation, x: 0.278, y: 0.058, mirror: false
     )
 
     private let version = 1
@@ -249,6 +309,12 @@ struct FusionCalibration: Codable, Equatable, Sendable {
 
     func matches(rear: FusionImageSize, thermal: FusionImageSize) -> Bool {
         self.rear == rear && self.thermal == thermal
+    }
+
+    func matchingFraming(rear: FusionImageSize, thermal: FusionImageSize) -> Self? {
+        guard self.thermal == thermal, self.rear.hasSameAspect(as: rear) else { return nil }
+        if self.rear == rear { return self }
+        return Self(rear: rear, thermal: thermal, scale: scale, rotation: rotation, x: x, y: y, mirror: mirror)
     }
 
     static func matchesThirteenInchDisplay(width: Int, height: Int) -> Bool {
@@ -332,7 +398,7 @@ struct FusionDistanceProfile: Equatable, Codable, Sendable {
     var rearCameraID: String? = nil
 
     func matches(rear: FusionImageSize, thermal: FusionImageSize, cameraID: String?) -> Bool {
-        usable && far.fit.matches(rear: rear, thermal: thermal) && (rearCameraID == nil || rearCameraID == cameraID)
+        usable && far.fit.matchingFraming(rear: rear, thermal: thermal) != nil && (rearCameraID == nil || rearCameraID == cameraID)
     }
 
     var usable: Bool {

@@ -25,7 +25,8 @@ enum {
     TB4117LinkRecoveryProtocolMinimum = 8,
     TB4117DescriptorProtocolMinimum = 9,
     TB4117MaintenanceProtocolMinimum = 11,
-    TB4117DriverProtocolVersion = 11,
+    TB4117SettingsProtocolMinimum = 12,
+    TB4117DriverProtocolVersion = 12,
     TB4117PayloadCapacity = 65536,
     TB4117ThermalCapacity = 512 * 1024,
     TB4117VideoProfileCount = 6
@@ -130,6 +131,11 @@ enum {
     TB4117OverlayStream,
     TB4117OverlayCenter,
     TB4117StreamCoding,
+    TB4117ThermometryEnabled,
+    TB4117OverlayBackground,
+    TB4117OverlayAlarmColor,
+    TB4117Emissivity,
+    TB4117TemperatureRange,
     TB4117SettingCount
 };
 

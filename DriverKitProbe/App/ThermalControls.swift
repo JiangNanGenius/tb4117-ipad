@@ -4,10 +4,15 @@ import SwiftUI
 fileprivate enum CameraField: UInt32, CaseIterable, Sendable {
     case brightness, contrast, palette, flip, overlayMax, overlayMin, overlayAverage, overlayStream, overlayCenter
     case manualCorrection, backgroundCorrection, streamCoding
+    case thermometryEnabled, overlayBackground, overlayAlarmColor, emissivity, temperatureRange
 
-    static let overlays: [Self] = [.overlayStream, .overlayCenter, .overlayMax, .overlayMin, .overlayAverage]
+    static let imageValues: [Self] = [.brightness, .contrast, .palette]
+    static let overlays: [Self] = [.overlayStream, .overlayCenter, .overlayMax, .overlayMin, .overlayAverage,
+                                   .overlayBackground, .overlayAlarmColor]
+    static let thermometry: [Self] = [.thermometryEnabled, .emissivity, .temperatureRange] + overlays
 
-    var needsSettingsBlock: Bool { self == .flip || Self.overlays.contains(self) }
+    var needsSettingsBlock: Bool { self == .flip || Self.thermometry.contains(self) }
+    var needsNewDriver: Bool { rawValue >= Self.thermometryEnabled.rawValue }
 
     var title: String {
         switch self {
@@ -23,6 +28,11 @@ fileprivate enum CameraField: UInt32, CaseIterable, Sendable {
         case .manualCorrection: "手动校正"
         case .backgroundCorrection: "背景校正"
         case .streamCoding: "模组码流编码编号"
+        case .thermometryEnabled: "启用模组测温"
+        case .overlayBackground: "测温叠字背景"
+        case .overlayAlarmColor: "温度报警颜色"
+        case .emissivity: "发射率"
+        case .temperatureRange: "测温范围编号"
         }
     }
 
@@ -40,6 +50,11 @@ fileprivate enum CameraField: UInt32, CaseIterable, Sendable {
         case .manualCorrection: UInt32(TB4117CalibrateManually)
         case .backgroundCorrection: UInt32(TB4117CalibrateBackground)
         case .streamCoding: UInt32(TB4117StreamCoding)
+        case .thermometryEnabled: UInt32(TB4117ThermometryEnabled)
+        case .overlayBackground: UInt32(TB4117OverlayBackground)
+        case .overlayAlarmColor: UInt32(TB4117OverlayAlarmColor)
+        case .emissivity: UInt32(TB4117Emissivity)
+        case .temperatureRange: UInt32(TB4117TemperatureRange)
         }
     }
 }
@@ -232,7 +247,8 @@ final class ThermalControlModel {
             var readings: [(CameraField, TB4117ControlResult)] = []
             if probe.status == 0 || Self.offersWriteOnlyControls(probe) {
                 for field in CameraField.allCases {
-                    let result = await Self.request(connection, field: field)
+                    let result = field.needsNewDriver && driver.protocolVersion < UInt32(TB4117SettingsProtocolMinimum)
+                        ? Self.driverUpdateError() : await Self.request(connection, field: field)
                     readings.append((field, result))
                 }
             }
@@ -247,27 +263,45 @@ final class ThermalControlModel {
     }
 
     fileprivate func readLegacyGroup(_ field: CameraField) {
+        let thermometry = field == .thermometryEnabled
+        readLegacy([field], refreshing: thermometry ? CameraField.thermometry : [field],
+                   title: thermometry ? "模组测温设置" : field.title)
+    }
+
+    fileprivate func readLegacyImage() {
+        readLegacy(CameraField.imageValues, refreshing: CameraField.imageValues, title: "模组亮度、对比度和伪彩")
+    }
+
+    private func readLegacy(_ queries: [CameraField], refreshing fields: [CameraField], title: String) {
         guard offersWriteOnlyControls else { return }
-        let fields: [CameraField] = field == .overlayMax ? CameraField.overlays : [field]
-        perform("正在读取模组\(field == .overlayMax ? "测温叠字" : field.title)…") {
-            () async -> (TB4117ControlResult, [(CameraField, TB4117ControlResult)], [String]) in
+        perform("正在读取\(title)…") {
+            () async -> ([(CameraField, TB4117ControlResult)], [(CameraField, TB4117ControlResult)], [String]) in
             var connection: UInt32 = 0
             let driver = TB4117Connect(&connection)
             defer { TB4117Close(connection) }
-            guard driver.hostStatus == 0 else { return (Self.connectionError(driver.hostStatus), [], []) }
-            guard driver.protocolVersion >= UInt32(TB4117MaintenanceProtocolMinimum) else {
-                var error = Self.connectionError(0xE00002C7)
-                error.stage = UInt32(TB4117ControlOldDriver)
-                return (error, [], [])
+            guard driver.hostStatus == 0 else { return (queries.map { ($0, Self.connectionError(driver.hostStatus)) }, [], []) }
+            guard driver.protocolVersion >= UInt32(TB4117SettingsProtocolMinimum) else {
+                return (queries.map { ($0, Self.driverUpdateError()) }, [], [])
             }
-            let read = await Self.request(connection, field: field, value: -1, transport: UInt32(TB4117ControlThermalLegacy))
+            var checked: [(CameraField, TB4117ControlResult)] = []
+            for field in queries {
+                let read = await Self.request(connection, field: field, value: -1, transport: UInt32(TB4117ControlThermalLegacy))
+                checked.append((field, read))
+                if read.status == 0xE00002D6 || read.status == 0xE00002C0 { break }
+            }
             var readings: [(CameraField, TB4117ControlResult)] = []
             for field in fields { readings.append((field, await Self.request(connection, field: field))) }
-            return (read, readings, Self.controlAttempts(connection))
-        } complete: { read, readings, attempts in
+            return (checked, readings, Self.controlAttempts(connection))
+        } complete: { checked, readings, attempts in
             if !attempts.isEmpty { self.channelAttempts = attempts }
             for (field, result) in readings { self.store(field, result) }
-            self.notice = Notice(text: read.status == 0 ? "模组设置已读回。" : Self.describe(field, read), isError: read.status != 0)
+            let values = checked.filter { $0.1.status == 0 }
+            if values.count == queries.count {
+                self.notice = Notice(text: "\(title)已读回。", isError: false)
+            } else if let (field, failure) = checked.first(where: { $0.1.status != 0 }) {
+                let progress = values.isEmpty ? "" : "已读回 \(values.count)/\(queries.count) 项 · "
+                self.notice = Notice(text: progress + Self.describe(field, failure), isError: values.isEmpty)
+            }
         }
     }
 
@@ -381,7 +415,8 @@ final class ThermalControlModel {
                 self.store(field, result)
                 if sent { self.sentValues[field] = value }
                 else { self.sentValues.removeValue(forKey: field) }
-            } else if transport == UInt32(TB4117ControlThermalLegacy), field.needsSettingsBlock {
+            } else if transport == UInt32(TB4117ControlThermalLegacy),
+                      field.needsSettingsBlock || result.stage == UInt32(TB4117ControlReadback) {
                 if result.stage == UInt32(TB4117ControlReadback) {
                     var actual = result
                     actual.status = 0
@@ -431,6 +466,12 @@ final class ThermalControlModel {
         result.status = status
         result.deviceError = UInt32.max
         return result
+    }
+
+    private nonisolated static func driverUpdateError() -> TB4117ControlResult {
+        var error = connectionError(0xE00002C7)
+        error.stage = UInt32(TB4117ControlOldDriver)
+        return error
     }
 
     private nonisolated static func channelError(_ status: UInt32) -> TB4117ChannelDiagnostics {
@@ -539,52 +580,41 @@ struct ThermalControls: View {
     let onDisplaySettings: () -> Void
     let onDiagnostics: () -> Void
     @State private var maintenanceConfirmation: ModuleMaintenance?
+    @State private var panel = Panel.image
+
+    private enum Panel: String, CaseIterable {
+        case image = "画面"
+        case thermometry = "测温"
+        case maintenance = "维护"
+    }
 
     private var canEdit: Bool { deviceReady && !busy && !recording && model.operation == nil }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    ThermalPanelTitle(title: "模组调参", symbol: "slider.horizontal.3")
-                    Spacer()
-                    Button(model.channel == nil ? "检测控制" : "重新检测", systemImage: "arrow.clockwise", action: model.load)
-                        .buttonStyle(ThermalActionStyle()).disabled(!canEdit)
-                }
-                if let frame = thermalPreview { originalPreview(frame.image) }
-                controlStatus
-                palette
-                exposure(.brightness)
-                exposure(.contrast)
-                flip
-                if model.offersWriteOnlyControls, editable(.flip) == nil {
-                    Button("读取模组翻转", systemImage: "arrow.clockwise") { model.readLegacyGroup(.flip) }
-                        .buttonStyle(ThermalActionStyle()).disabled(!canEdit)
-                }
-                thermalOSDControls
-                DisclosureGroup("模组校正") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        correction(.manualCorrection)
-                        correction(.backgroundCorrection)
-                    }
-                    .padding(.top, 8)
-                }
-                maintenancePanel
-                DisclosureGroup("连接与码流") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        unavailable(.streamCoding)
-                        if model.offersWriteOnlyControls {
-                            Button("读取码流编码", systemImage: "arrow.clockwise") { model.readLegacyGroup(.streamCoding) }
-                                .buttonStyle(ThermalActionStyle()).disabled(!canEdit)
-                        }
-                        Button("查看 USB 诊断", systemImage: "terminal", action: onDiagnostics)
-                            .buttonStyle(ThermalActionStyle()).disabled(recording)
-                    }
-                    .padding(.top, 8)
-                }
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                ThermalPanelTitle(title: "模组调参", symbol: "slider.horizontal.3")
+                Spacer()
+                Button(model.channel == nil ? "检测控制" : "重新检测", systemImage: "arrow.clockwise", action: model.load)
+                    .buttonStyle(ThermalActionStyle()).disabled(!canEdit)
             }
-            .padding(18)
+            Picker("模组设置分类", selection: $panel) {
+                ForEach(Panel.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            controlStatus
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    switch panel {
+                    case .image: imagePanel
+                    case .thermometry: thermometryPanel
+                    case .maintenance: maintenancePanel
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
+        .padding(18)
         .frame(idealWidth: 410, minHeight: 300, idealHeight: 475)
         .background(ThermalTheme.canvas)
         .scrollDismissesKeyboard(.interactively)
@@ -603,46 +633,69 @@ struct ThermalControls: View {
         }
     }
 
-    private var thermalOSDControls: some View {
-        DisclosureGroup("模组测温叠字") {
-            VStack(alignment: .leading, spacing: 8) {
-                if model.offersWriteOnlyControls {
-                    Button("读取模组测温设置", systemImage: "arrow.clockwise") { model.readLegacyGroup(.overlayMax) }
-                        .buttonStyle(ThermalActionStyle()).disabled(!canEdit)
-                }
-                ForEach(CameraField.overlays, id: \.self) { field in overlay(field) }
-                Button("本机温度显示与叠字", systemImage: "thermometer.medium", action: onDisplaySettings)
-                    .buttonStyle(ThermalActionStyle())
-            }
-            .padding(.top, 8)
+    @ViewBuilder
+    private var imagePanel: some View {
+        if let frame = thermalPreview { originalPreview(frame.image) }
+        if model.offersWriteOnlyControls {
+            Button("读回亮度、对比度和伪彩", systemImage: "arrow.clockwise", action: model.readLegacyImage)
+                .buttonStyle(ThermalActionStyle()).disabled(!canEdit)
         }
+        palette
+        exposure(.brightness)
+        exposure(.contrast)
+        flip
+        if model.offersWriteOnlyControls {
+            Button("读回模组翻转", systemImage: "arrow.clockwise") { model.readLegacyGroup(.flip) }
+                .buttonStyle(ThermalActionStyle()).disabled(!canEdit)
+        }
+        Divider()
+        correction(.manualCorrection)
+        correction(.backgroundCorrection)
+    }
+
+    @ViewBuilder
+    private var thermometryPanel: some View {
+        if model.offersWriteOnlyControls {
+            Button("读回模组测温设置", systemImage: "arrow.clockwise") { model.readLegacyGroup(.thermometryEnabled) }
+                .buttonStyle(ThermalActionStyle()).disabled(!canEdit)
+        }
+        overlay(.thermometryEnabled)
+        exposure(.emissivity)
+        unavailable(.temperatureRange)
+        Divider()
+        ForEach(CameraField.overlays, id: \.self) { field in overlay(field) }
+        Button("本机温度显示与叠字", systemImage: "thermometer.medium", action: onDisplaySettings)
+            .buttonStyle(ThermalActionStyle())
     }
 
     private var maintenancePanel: some View {
-        DisclosureGroup("设备维护") {
-            VStack(alignment: .leading, spacing: 9) {
-                Button("读取设备信息", systemImage: "info.circle") { model.maintain(.info, preview: previewRequest) }
-                if let info = model.moduleInfo {
-                    ForEach(info.entries) { item in
-                        LabeledContent(item.title, value: item.value)
-                            .font(.footnote).textSelection(.enabled)
-                    }
+        VStack(alignment: .leading, spacing: 9) {
+            Button("读取设备信息", systemImage: "info.circle") { model.maintain(.info, preview: previewRequest) }
+                .disabled(!canEdit)
+            if let info = model.moduleInfo {
+                ForEach(info.entries) { item in
+                    LabeledContent(item.title, value: item.value).font(.footnote).textSelection(.enabled)
                 }
-                if let time = model.moduleClock {
-                    LabeledContent("模组时间", value: time.formatted(date: .abbreviated, time: .standard))
-                        .font(.footnote)
-                }
-                ViewThatFits(in: .horizontal) {
-                    HStack { clockButtons }
-                    VStack(alignment: .leading) { clockButtons }
-                }
-                Button("重启模组", systemImage: "power") { maintenanceConfirmation = .reboot }
-                Button("恢复模组默认设置", systemImage: "arrow.counterclockwise") { maintenanceConfirmation = .restore }
             }
-            .buttonStyle(ThermalActionStyle())
+            if let time = model.moduleClock {
+                LabeledContent("模组时间", value: time.formatted(date: .abbreviated, time: .standard)).font(.footnote)
+            }
+            ViewThatFits(in: .horizontal) {
+                HStack { clockButtons }
+                VStack(alignment: .leading) { clockButtons }
+            }
             .disabled(!canEdit)
-            .padding(.top, 9)
+            Button("重启模组", systemImage: "power") { maintenanceConfirmation = .reboot }.disabled(!canEdit)
+            Button("恢复模组默认设置", systemImage: "arrow.counterclockwise") { maintenanceConfirmation = .restore }
+                .disabled(!canEdit)
+            Divider()
+            unavailable(.streamCoding)
+            if model.offersWriteOnlyControls {
+                Button("读回码流编码", systemImage: "arrow.clockwise") { model.readLegacyGroup(.streamCoding) }.disabled(!canEdit)
+            }
+            Button("查看 USB 诊断", systemImage: "terminal", action: onDiagnostics).disabled(recording)
         }
+        .buttonStyle(ThermalActionStyle())
     }
 
     @ViewBuilder
@@ -689,7 +742,7 @@ struct ThermalControls: View {
             let value = read.writable == UInt32(TB4117WriteOnly) ? nil : read.value
             DeviceSlider(title: field.title, value: value, lastSent: model.sentValues[field],
                          minimum: read.minimum, maximum: read.maximum, step: read.increment,
-                         enabled: canEdit) { model.write(field, value: $0) }
+                         enabled: canEdit, displayInHundredths: field == .emissivity) { model.write(field, value: $0) }
         } else { unavailable(field) }
     }
 
@@ -784,7 +837,10 @@ struct ThermalControls: View {
         HStack(alignment: .firstTextBaseline) {
             Text(field.title)
             Spacer(minLength: 10)
-            Text(model.statusLabel(field)).font(.caption).foregroundStyle(ThermalTheme.muted)
+            let value = model.values[field]
+            let label = field == .emissivity && value?.status == 0 && value?.writable == 0
+                ? "模组只读 · \((Double(value?.value ?? 0) / 100).formatted(.number.precision(.fractionLength(2))))" : model.statusLabel(field)
+            Text(label).font(.caption).foregroundStyle(ThermalTheme.muted)
                 .multilineTextAlignment(.trailing)
         }
     }
@@ -798,6 +854,7 @@ private struct DeviceSlider: View {
     let maximum: Int32
     let step: UInt32
     let enabled: Bool
+    let displayInHundredths: Bool
     let onCommit: (Int32) -> Void
     @State private var staged = 0.0
     private var initialValue: Int32 { value ?? lastSent ?? minimum + (maximum - minimum) / 2 }
@@ -811,7 +868,8 @@ private struct DeviceSlider: View {
                     Text(lastSent.map { "上次发送 \($0)" } ?? "待设定")
                         .font(.caption).foregroundStyle(ThermalTheme.muted)
                 }
-                Text(Int(staged).formatted()).monospacedDigit().foregroundStyle(ThermalTheme.accent)
+                Text(displayInHundredths ? (staged / 100).formatted(.number.precision(.fractionLength(2))) : Int(staged).formatted())
+                    .monospacedDigit().foregroundStyle(ThermalTheme.accent)
             }
             HStack {
                 Slider(value: $staged, in: Double(minimum)...Double(maximum), step: Double(step)) {

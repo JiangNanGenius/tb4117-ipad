@@ -42,9 +42,12 @@ struct FusionTransform {
 }
 
 enum FusionCrop {
-    static let width = 960
-    static let height = 720
     private static let inset = 2.0
+
+    static func outputSize(for rear: FusionImageSize) -> FusionImageSize {
+        let width = rear.width >= 1200 ? 1280 : 960
+        return .init(width: width, height: width * 3 / 4)
+    }
 
     static func zoomed(_ crop: CGRect, by factor: Double) -> CGRect {
         let divisor = factor.isFinite ? min(3, max(1, factor)) : 1
@@ -293,9 +296,12 @@ enum FusionRenderer {
             float orientation = abs(dot(gradient, details)) / max(length(gradient) * length(details), 0.0001);
             float agreement = smoothstep(0.77, 0.96, orientation) * smoothstep(0.035, 0.21, length(details));
             float edge = smoothstep(0.045, 0.20, length(gradient)) * guided;
-            float gain = mix(1.0, 0.42 + 0.58 * agreement * confidence, edge);
-            float detail = clamp(light - baseLuma, -0.19, 0.19);
-            float target = local > 0.5 ? light : clamp(mix(baseLuma, paletteLuma, 0.72) + detail * gain, 0.0, 1.0);
+            float brightness = smoothstep(0.025, 0.17, baseLuma);
+            float signalWeight = smoothstep(0.012, 0.068, max(light, baseLuma));
+            float gain = mix(2.05, 1.10, brightness) * signalWeight * mix(1.0, 0.48 + 0.52 * agreement * confidence, edge);
+            float residual = light - baseLuma;
+            float detail = sign(residual) * min(0.21, max(0.0, abs(residual) - mix(0.011, 0.002, brightness)));
+            float target = local > 0.5 ? light : clamp(mix(paletteLuma, baseLuma, 0.21 * brightness) + detail * gain, 0.0, 1.0);
             vec3 chroma = color - vec3(paletteLuma);
             float positive = max(chroma.r, max(chroma.g, chroma.b));
             float negative = -min(chroma.r, min(chroma.g, chroma.b));
@@ -486,9 +492,10 @@ enum FusionRenderer {
                                             crop: CGRect, strength: Float, style: FusionColorStyle, guided: Bool,
                                             warp: FusionLocalMap?) -> CGImage? {
         let bounds = CGRect(x: crop.minX, y: Double(rear.height) - crop.maxY, width: crop.width, height: crop.height)
-        let scale = CGAffineTransform(scaleX: Double(FusionCrop.width) / crop.width, y: Double(FusionCrop.height) / crop.height)
+        let size = FusionCrop.outputSize(for: transform.rear)
+        let scale = CGAffineTransform(scaleX: Double(size.width) / crop.width, y: Double(size.height) / crop.height)
         let placement = CGAffineTransform(translationX: -bounds.minX, y: -bounds.minY).concatenating(scale)
-        let output = CGRect(x: 0, y: 0, width: FusionCrop.width, height: FusionCrop.height)
+        let output = CGRect(x: 0, y: 0, width: size.width, height: size.height)
         let visible = CIImage(cgImage: rear).clampedToExtent().transformed(by: placement)
         guard let thermal, strength > 0 else { return context.createCGImage(visible, from: output) }
         let data: CIImage
@@ -514,7 +521,7 @@ enum FusionRenderer {
                 image.transformed(by: CGAffineTransform(translationX: $0.x, y: $0.y)) as Any
             }
         }
-        var arguments: [Any] = [visible] + neighbors(visible, by: 2.5 * scale.a)
+        var arguments: [Any] = [visible] + neighbors(visible, by: 2.8 * Double(rear.width) / 640 * scale.a)
         arguments += [data] + neighbors(data, by: transform.magnification * scale.a)
         arguments += [NSNumber(value: strength), NSNumber(value: style == .highlight ? 1 : 0),
                       NSNumber(value: warp == nil ? 0 : 1), NSNumber(value: guided ? 1 : 0)]
@@ -573,7 +580,8 @@ private final class MetalFusion: @unchecked Sendable {
 
     func render(rear: CGImage, thermal: CGImage, transform: FusionTransform, crop: CGRect,
                 strength: Float, style: FusionColorStyle, guided: Bool, warp: FusionLocalMap?) -> CGImage? {
-        let width = FusionCrop.width, height = FusionCrop.height
+        let size = FusionCrop.outputSize(for: transform.rear)
+        let width = size.width, height = size.height
         let stepX = crop.width / Double(width), stepY = crop.height / Double(height)
         let scaleX = Double(thermal.width) / Double(transform.thermal.width)
         let scaleY = Double(thermal.height) / Double(transform.thermal.height)
@@ -597,7 +605,7 @@ private final class MetalFusion: @unchecked Sendable {
             SIMD4(Float(b), Float(d), strength, style == .highlight ? 1 : 0),
             SIMD4(Float(stepX * d / determinant), Float(-stepX * b / determinant),
                   Float(-stepY * c / determinant), Float(stepY * a / determinant)),
-            SIMD4(guided ? 1 : 0, 0, warp == nil ? 0 : 1, 0),
+            SIMD4(guided ? 1 : 0, Float(rear.width) / 640 * 2.8, warp == nil ? 0 : 1, 0),
             near.0 - base.0,
             SIMD4(near.1.x - base.1.x, near.1.y - base.1.y, 0, 0),
             SIMD4((columns - 1) / Float(rear.width), (rows - 1) / Float(rear.height), columns, rows)
