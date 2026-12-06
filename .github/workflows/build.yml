@@ -4,6 +4,11 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      handoff_certificate:
+        description: Base64 DER public certificate to encrypt an unsigned DriverKit build
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -59,3 +64,32 @@ jobs:
           dext="$app/SystemExtensions/com.jiangnangenius.tb4117usbprobe.driver.dext"
           test -d "$dext"
           xcrun lipo "$dext/com.jiangnangenius.tb4117usbprobe.driver" -verify_arch arm64
+      - name: Encrypt the unsigned build for local signing
+        if: github.repository == 'JiangNanGenius/tb4117-ipad' && github.ref == 'refs/heads/driverkit-thermal' && github.event_name == 'workflow_dispatch' && inputs.handoff_certificate != ''
+        shell: bash
+        env:
+          HANDOFF_CERTIFICATE: ${{ inputs.handoff_certificate }}
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/tb4117-driverkit-build/Build/Products/Debug-iphoneos/TB4117USBProbe.app"
+          handoff="$RUNNER_TEMP/tb4117-build-handoff"
+          mkdir -p "$handoff/payload"
+          ditto "$app" "$handoff/payload/TB4117USBProbe.app"
+          unexpected="$(find "$handoff/payload" \( -name _CodeSignature -o -name '*.mobileprovision' -o -name '*.provisionprofile' \) -print -quit)"
+          test -z "$unexpected"
+          printf '%s\n' "$GITHUB_SHA" > "$handoff/payload/source-sha"
+          tar -C "$handoff/payload" -czf "$handoff/unsigned.tar.gz" TB4117USBProbe.app source-sha
+          printf '%s' "$HANDOFF_CERTIFICATE" | base64 --decode > "$handoff/recipient.cer"
+          openssl_bin="$(brew --prefix openssl@3)/bin/openssl"
+          "$openssl_bin" x509 -inform DER -in "$handoff/recipient.cer" -out "$handoff/recipient.pem"
+          "$openssl_bin" cms -encrypt -binary -aes-256-gcm -outform DER \
+            -recip "$handoff/recipient.pem" -keyopt rsa_padding_mode:oaep -keyopt rsa_oaep_md:sha256 \
+            -in "$handoff/unsigned.tar.gz" -out "$handoff/tb4117-unsigned-build.cms"
+      - name: Upload the encrypted handoff
+        if: github.repository == 'JiangNanGenius/tb4117-ipad' && github.ref == 'refs/heads/driverkit-thermal' && github.event_name == 'workflow_dispatch' && inputs.handoff_certificate != ''
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ runner.temp }}/tb4117-build-handoff/tb4117-unsigned-build.cms
+          archive: false
+          if-no-files-found: error
+          retention-days: 1
