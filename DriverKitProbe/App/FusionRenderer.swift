@@ -272,24 +272,37 @@ enum FusionRenderer {
     private static let context = CIContext(options: [.cacheIntermediates: false, .workingColorSpace: FusionBitmap.colorSpace,
                                                      .outputColorSpace: FusionBitmap.colorSpace])
     private static let colorFilter = CIColorKernel(source: """
+        float heatDifference(vec4 a, vec4 b) {
+            return min(a.a, b.a) > 0.85 ? b.r / b.a - a.r / a.a : 0.0;
+        }
         kernel vec4 thermalColor(__sample camera, __sample left, __sample right, __sample top, __sample bottom,
-                                 __sample fieldValue, float strength, float local, float useMap, float baseline,
+                                 __sample fieldValue, __sample heatLeft, __sample heatRight, __sample heatTop,
+                                 __sample heatBottom, float strength, float local, float useMap, float guided,
                                  vec3 c0, vec3 c1, vec3 c2, vec3 c3, vec3 c4) {
             vec3 weights = vec3(0.2126, 0.7152, 0.0722);
             vec3 signal = unpremultiply(fieldValue).rgb;
             float band = clamp(signal.r, 0.0, 1.0) * 4.0;
             vec3 color = band < 1.0 ? mix(c0, c1, band) : (band < 2.0 ? mix(c1, c2, band - 1.0) :
                          (band < 3.0 ? mix(c2, c3, band - 2.0) : mix(c3, c4, band - 3.0)));
-            float confidence = mix(baseline, signal.b, useMap);
-            float detail = clamp(dot(camera.rgb - (left.rgb + right.rgb + top.rgb + bottom.rgb) * 0.25, weights), -0.15, 0.15);
-            float amount = fieldValue.a * smoothstep(0.0, 0.24, strength);
-            if (local > 0.5) {
-                color += vec3(dot(camera.rgb - color, weights));
-                amount = fieldValue.a * strength * smoothstep(0.12, 0.88, signal.g);
-            } else {
-                color += vec3(detail * confidence * (0.55 + strength * 0.65));
-            }
-            return vec4(mix(camera.rgb, clamp(color, 0.0, 1.0), amount), 1.0);
+            float light = dot(camera.rgb, weights);
+            float paletteLuma = dot(color, weights);
+            float baseLuma = dot((left.rgb + right.rgb + top.rgb + bottom.rgb) * 0.25, weights);
+            vec2 details = vec2(dot(right.rgb - left.rgb, weights), dot(bottom.rgb - top.rgb, weights));
+            vec2 gradient = vec2(heatDifference(heatLeft, heatRight), heatDifference(heatTop, heatBottom));
+            float confidence = mix(1.0, signal.b, useMap);
+            float orientation = abs(dot(gradient, details)) / max(length(gradient) * length(details), 0.0001);
+            float agreement = smoothstep(0.77, 0.96, orientation) * smoothstep(0.035, 0.21, length(details));
+            float edge = smoothstep(0.045, 0.20, length(gradient)) * guided;
+            float gain = mix(1.0, 0.42 + 0.58 * agreement * confidence, edge);
+            float detail = clamp(light - baseLuma, -0.19, 0.19);
+            float target = local > 0.5 ? light : clamp(mix(baseLuma, paletteLuma, 0.72) + detail * gain, 0.0, 1.0);
+            vec3 chroma = color - vec3(paletteLuma);
+            float positive = max(chroma.r, max(chroma.g, chroma.b));
+            float negative = -min(chroma.r, min(chroma.g, chroma.b));
+            float gamut = min(1.0, min((1.0 - target) / max(positive, 0.0001), target / max(negative, 0.0001)));
+            float amount = fieldValue.a * (local > 0.5 ? strength * smoothstep(0.32, 0.85, signal.g) :
+                                          smoothstep(0.0, 0.82, strength));
+            return vec4(clamp(mix(camera.rgb, vec3(target) + chroma * gamut, amount), 0.0, 1.0), 1.0);
         }
         """)
 
@@ -495,14 +508,16 @@ enum FusionRenderer {
             data = CIImage(cgImage: thermal, options: [.colorSpace: NSNull()])
                 .clampedToExtent().transformed(by: registration).transformed(by: placement)
         }
-        let distance = 3.0 * scale.a
-        let nearby = [CGPoint(x: -distance, y: 0), CGPoint(x: distance, y: 0),
-                      CGPoint(x: 0, y: -distance), CGPoint(x: 0, y: distance)].map {
-            visible.transformed(by: CGAffineTransform(translationX: $0.x, y: $0.y))
+        func neighbors(_ image: CIImage, by distance: CGFloat) -> [Any] {
+            [CGPoint(x: -distance, y: 0), CGPoint(x: distance, y: 0),
+             CGPoint(x: 0, y: -distance), CGPoint(x: 0, y: distance)].map {
+                image.transformed(by: CGAffineTransform(translationX: $0.x, y: $0.y)) as Any
+            }
         }
-        var arguments: [Any] = [visible] + nearby.map { $0 as Any }
-        arguments += [data, NSNumber(value: strength), NSNumber(value: style == .highlight ? 1 : 0),
-                      NSNumber(value: warp == nil ? 0 : 1), NSNumber(value: guided ? 0.45 : 0)]
+        var arguments: [Any] = [visible] + neighbors(visible, by: 2.5 * scale.a)
+        arguments += [data] + neighbors(data, by: transform.magnification * scale.a)
+        arguments += [NSNumber(value: strength), NSNumber(value: style == .highlight ? 1 : 0),
+                      NSNumber(value: warp == nil ? 0 : 1), NSNumber(value: guided ? 1 : 0)]
         arguments += style.temperatureStops.map { CIVector(x: CGFloat($0.x), y: CGFloat($0.y), z: CGFloat($0.z)) }
         guard let fused = colorFilter?.apply(extent: output, arguments: arguments) else { return nil }
         return context.createCGImage(fused, from: output)
@@ -582,7 +597,7 @@ private final class MetalFusion: @unchecked Sendable {
             SIMD4(Float(b), Float(d), strength, style == .highlight ? 1 : 0),
             SIMD4(Float(stepX * d / determinant), Float(-stepX * b / determinant),
                   Float(-stepY * c / determinant), Float(stepY * a / determinant)),
-            SIMD4(guided ? 1 : 0, guided ? 0.45 : 0, warp == nil ? 0 : 1, 0),
+            SIMD4(guided ? 1 : 0, 0, warp == nil ? 0 : 1, 0),
             near.0 - base.0,
             SIMD4(near.1.x - base.1.x, near.1.y - base.1.y, 0, 0),
             SIMD4((columns - 1) / Float(rear.width), (rows - 1) / Float(rear.height), columns, rows)

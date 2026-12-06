@@ -148,6 +148,14 @@ kern_return_t TB4117USBClient::ExternalMethod(uint64_t selector,
             .checkScalarOutputCount = TB4117DescriptorResultCount,
             .checkStructureOutputSize = 0,
         },
+        {
+            .function = &TB4117USBClient::SendPayload,
+            .checkCompletionExists = false,
+            .checkScalarInputCount = 2,
+            .checkStructureInputSize = 0,
+            .checkScalarOutputCount = TB4117SnapshotResultCount,
+            .checkStructureOutputSize = TB4117PayloadCapacity,
+        },
     };
     static_assert(sizeof(methods) / sizeof(methods[0]) == TB4117UserClientMethodCount);
     if (arguments == nullptr || selector >= TB4117UserClientMethodCount) {
@@ -249,8 +257,10 @@ kern_return_t TB4117USBClient::SendPayload(OSObject* target, void*,
     auto* client = OSDynamicCast(TB4117USBClient, target);
     auto* descriptor = arguments->structureOutputDescriptor;
     const auto capacity = arguments->structureOutputMaximumSize;
+    const bool maintenance = arguments->selector == TB4117RunMaintenance;
     if (client == nullptr || client->ivars->driver == nullptr || descriptor == nullptr ||
         (capacity != TB4117PayloadCapacity && capacity != TB4117ThermalCapacity) ||
+        (maintenance && (arguments->scalarInput == nullptr || capacity != TB4117PayloadCapacity)) ||
         arguments->scalarOutput == nullptr) {
         return kIOReturnBadArgument;
     }
@@ -262,7 +272,7 @@ kern_return_t TB4117USBClient::SendPayload(OSObject* target, void*,
     }
     const auto address = map->GetAddress();
     uint32_t length = 0;
-    const bool detailed = arguments->selector == TB4117CaptureThermalDetailed;
+    const bool detailed = maintenance || arguments->selector == TB4117CaptureThermalDetailed;
     status = kIOReturnNoSpace;
     auto* details = detailed ? arguments->scalarOutput : nullptr;
     if (details != nullptr) {
@@ -272,7 +282,9 @@ kern_return_t TB4117USBClient::SendPayload(OSObject* target, void*,
     }
     if (address && map->GetLength() >= capacity) {
         auto* output = reinterpret_cast<uint8_t*>(address);
-        status = capacity == TB4117ThermalCapacity ?
+        status = maintenance ? client->ivars->driver->RunMaintenance(arguments->scalarInput[0], arguments->scalarInput[1],
+                                                                      output, &length, details) :
+            capacity == TB4117ThermalCapacity ?
             client->ivars->driver->CaptureThermal(output, &length, details) :
             client->ivars->driver->ReadPayload(output, &length);
     }

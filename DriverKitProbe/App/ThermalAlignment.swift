@@ -25,8 +25,10 @@ struct ThermalAlignment: View {
     @AppStorage("tb4117.savedCalibrationFlip") private var savedCalibrationFlip: Int?
     @AppStorage("tb4117.mountAlignmentDistance") private var mountDistance = FusionMountDistance.room
     @AppStorage("tb4117.fusionDistanceProfile") private var profileCode = ""
+    @AppStorage("tb4117.manualFusionAdjustments") private var adjustmentCode = ""
     @AppStorage("tb4117.fusionColorStrength") private var strength = 0.65
     @AppStorage("tb4117.fusionColorStyle") private var style = FusionColorStyle.iron
+    @AppStorage("tb4117.cameraZoom") private var zoom = 1.0
     @AppStorage("tb4117.manualThermalLag") private var manualLag: Int?
     @State private var frozen: FrozenPair?
     @State private var takingSnapshot = false
@@ -35,6 +37,8 @@ struct ThermalAlignment: View {
     @State private var draft: FusionCalibration?
     @State private var draftAnchor: FusionDistanceProfile.Anchor?
     @State private var draftImage: CGImage?
+    @State private var fineTuning: FusionAdjustment?
+    @State private var checkError: Double?
     @State private var stage: DistanceStage?
     @State private var nearAnchor: FusionDistanceProfile.Anchor?
     @State private var calibrationCameraID: String?
@@ -68,9 +72,14 @@ struct ThermalAlignment: View {
     private var rear: FusionFrame? { frozen?.rear ?? pair?.rear ?? latestRear }
     private var thermal: FusionFrame? { frozen?.thermal ?? pair?.thermal ?? session.fusionFrame }
     private var geometry: FusionViewGeometry? { frozen.map(\.geometry) ?? pair?.geometry }
-    private var activeFit: FusionCalibration? { draft ?? geometry?.fit }
+    private var fineFit: FusionCalibration? {
+        guard let fineTuning, let base = frozen?.geometry?.base else { return nil }
+        return fineTuning.applied(to: base)
+    }
+    private var previewFit: FusionCalibration? { draft ?? fineFit }
+    private var activeFit: FusionCalibration? { previewFit ?? geometry?.fit }
     private var overlay: CGImage? {
-        if draft != nil { return draftImage }
+        if previewFit != nil { return draftImage }
         if let frozen { return frozen.image }
         guard let pair, let processed, processed.arrival == pair.thermal.arrival else { return nil }
         return processed.image
@@ -88,6 +97,10 @@ struct ThermalAlignment: View {
             } else {
                 Text("将模组固定在 iPad 后摄旁，朝向同一个静止目标。")
                     .font(.subheadline).foregroundStyle(ThermalTheme.muted)
+                Picker("对齐距离", selection: $mountDistance) {
+                    ForEach(FusionMountDistance.allCases, id: \.self) { Text($0.shortLabel).tag($0) }
+                }
+                .pickerStyle(.segmented).frame(maxWidth: 320).disabled(frozen != nil)
             }
             Text(pairLabel).font(.footnote.monospacedDigit()).foregroundStyle(ThermalTheme.muted)
             if overlay != nil || showOverlay {
@@ -99,7 +112,8 @@ struct ThermalAlignment: View {
                 .accessibilityIdentifier("alignment.display")
             }
             if showOverlay { overlayPanel } else { sourcePanels }
-            if frozen != nil { calibrationActions }
+            if let base = frozen?.geometry?.base, fineTuning != nil { fineTuningPanel(base) }
+            else if frozen != nil { calibrationActions }
             if let fit = activeFit { parameters(fit) }
             synchronizationPanel
             if let notice { ThermalNotice(message: notice.message, isError: notice.failed) }
@@ -107,7 +121,7 @@ struct ThermalAlignment: View {
         .task(id: takingSnapshot) {
             if takingSnapshot { await freezeSnapshot() }
         }
-        .task(id: draft) { await renderDraft() }
+        .task(id: previewFit) { await renderDraft() }
         .sheet(isPresented: $importing) { importSheet }
     }
 
@@ -140,7 +154,7 @@ struct ThermalAlignment: View {
         let layout = wide ? AnyLayout(HStackLayout(alignment: .top, spacing: 12)) :
             AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
         let panelHeight = min(310, max(180, height * (wide ? 0.43 : 0.28)))
-        let maxPoints = stage == nil ? 2 : 4
+        let maxPoints = stage == nil ? 2 : 6
         return layout {
             AlignmentSource(title: "iPad 后摄", symbol: "camera", frame: rear, height: panelHeight,
                             status: rearProblem ?? "等待后摄画面。", orientation: .original, uprightOSD: false,
@@ -179,7 +193,7 @@ struct ThermalAlignment: View {
     private var calibrationActions: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(stage == nil ? "在两张图点同一个位置可修正偏移，各点两个位置可校准比例和角度。" :
-                    "按相同顺序在两张图上各点四个分散的位置，再检查成片和标点误差。")
+                    "按相同顺序标四个分散的位置。可再标一至两个位置，供校准后检查。")
                 .font(.subheadline).foregroundStyle(ThermalTheme.muted)
             Toggle("镜像热像", isOn: $mirror)
                 .disabled(stage == .far)
@@ -188,6 +202,15 @@ struct ThermalAlignment: View {
                 VStack(alignment: .leading, spacing: 9) { solveButton; resetButton; reportButton }
             }
             if stage == nil {
+                if let base = frozen?.geometry?.base, let frozen {
+                    Button("微调位置", systemImage: "slider.horizontal.3") {
+                        clearDraft()
+                        fineTuning = FusionManualAdjustments.parse(adjustmentCode).correction(for: base, cameraID: frozen.rear.cameraID)
+                        showOverlay = true
+                    }
+                    .buttonStyle(ThermalActionStyle())
+                    .accessibilityIdentifier("alignment.fine-tune")
+                }
                 Button("导入校准参数", systemImage: "doc.on.clipboard") {
                     importCode = ""
                     importing = true
@@ -201,9 +224,52 @@ struct ThermalAlignment: View {
     private var solveButton: some View {
         let countsAgree = rearPoints.count == thermalPoints.count
         let single = stage == nil && rearPoints.count == 1 && activeFit?.mirror == mirror
-        let multiple = rearPoints.count == (stage == nil ? 2 : 4)
+        let multiple = stage == nil ? rearPoints.count == 2 : (4...6).contains(rearPoints.count)
         return Button(single ? "按单点对齐" : "计算校准", systemImage: "scope", action: solve)
             .buttonStyle(ThermalActionStyle(prominent: true)).disabled(!countsAgree || !(single || multiple))
+    }
+
+    private func fineTuningPanel(_ base: FusionCalibration) -> some View {
+        let width = Double(base.rear.width), height = Double(base.rear.height)
+        return VStack(alignment: .leading, spacing: 11) {
+            ThermalPanelTitle(title: "微调位置", symbol: "slider.horizontal.3")
+            tuningSlider("横移", key: \.horizontal, range: -0.2...0.2, step: 1 / width, units: width, digits: 0, suffix: " px")
+            tuningSlider("纵移", key: \.vertical, range: -0.2...0.2, step: 1 / height, units: height, digits: 0, suffix: " px")
+            tuningSlider("比例", key: \.scale, range: 0.8...1.2, step: 0.002, units: 100, digits: 1, suffix: "%")
+            tuningSlider("旋转", key: \.rotation, range: -8...8, step: 0.1, units: 1, digits: 1, suffix: "°")
+            HStack {
+                Button("锁定微调", systemImage: "lock", action: saveFineTuning)
+                    .buttonStyle(ThermalActionStyle(prominent: true))
+                    .disabled(fineFit.flatMap { FusionCrop.intersection(FusionTransform($0)) } == nil)
+                Button("恢复初值") { fineTuning = FusionAdjustment() }
+                Button("取消") { fineTuning = nil; showOverlay = false }
+            }
+            .buttonStyle(ThermalActionStyle())
+        }
+        .padding(14)
+        .thermalPanel()
+    }
+
+    private func tuningSlider(_ title: String, key: WritableKeyPath<FusionAdjustment, Double>, range: ClosedRange<Double>,
+                              step: Double, units: Double, digits: Int, suffix: String) -> some View {
+        let value = Binding(
+            get: { (fineTuning ?? FusionAdjustment())[keyPath: key] },
+            set: { fineTuning?[keyPath: key] = $0 }
+        )
+        return VStack(alignment: .leading, spacing: 4) {
+            LabeledContent(title, value: (value.wrappedValue * units).formatted(.number.precision(.fractionLength(digits))) + suffix)
+                .font(.subheadline.monospacedDigit())
+            Slider(value: value, in: range, step: step) { Text(title) }
+        }
+    }
+
+    private func saveFineTuning() {
+        guard let frozen, let base = frozen.geometry?.base, let fineTuning else { return }
+        var adjustments = FusionManualAdjustments.parse(adjustmentCode)
+        adjustments.save(fineTuning, for: base, cameraID: frozen.rear.cameraID)
+        adjustmentCode = adjustments.code
+        resumeLive()
+        notice = ("已锁定本档的微调。", false)
     }
 
     private var resetButton: some View {
@@ -231,7 +297,7 @@ struct ThermalAlignment: View {
     private func parameters(_ fit: FusionCalibration) -> some View {
         VStack(alignment: .leading, spacing: 9) {
             ThermalPanelTitle(title: "对齐参数", symbol: "slider.horizontal.3")
-            Text(draft == nil ? (geometry?.source ?? "当前校准") : "校准预览")
+            Text(previewFit == nil ? (geometry?.source ?? "当前校准") : "校准预览")
                 .font(.subheadline).foregroundStyle(ThermalTheme.accent)
             Text(String(format: "比例 %.3f× · 旋转 %+.2f° · X %+.2f%% · Y %+.2f%%",
                         fit.scale, fit.rotation, fit.x * 100, fit.y * 100))
@@ -239,6 +305,11 @@ struct ThermalAlignment: View {
             if let anchor = draftAnchor {
                 Text(String(format: "标点均方根误差 %.1f 后摄像素", anchor.errorPixels))
                     .font(.footnote.monospacedDigit())
+            }
+            if let checkError {
+                Text(String(format: "校验点 P90 %.1f 后摄像素", checkError))
+                    .font(.footnote.monospacedDigit())
+                    .foregroundStyle(checkError <= 10 ? ThermalTheme.green : ThermalTheme.red)
             }
             if draft != nil {
                 Button(stage == .near ? "确认近处" : (stage == .far ? "保存双距离" : "保存校准"),
@@ -317,6 +388,8 @@ struct ThermalAlignment: View {
         draft = nil
         draftAnchor = nil
         draftImage = nil
+        fineTuning = nil
+        checkError = nil
         showOverlay = false
         notice = nil
     }
@@ -335,14 +408,25 @@ struct ThermalAlignment: View {
 
     private func solve() {
         guard let frozen else { return }
+        checkError = nil
         if stage == nil, rearPoints.count == 1, thermalPoints.count == 1, let baseline = activeFit, baseline.mirror == mirror {
             draftAnchor = nil
             draft = baseline.aligning(rearPixel: rearPoints[0], thermalPixel: thermalPoints[0])
         } else {
+            let used = stage == nil ? 2 : 4
             let result = FusionCalibration.measurement(rear: frozen.rear.size, thermal: frozen.thermal.size,
-                                                       rearPoints: rearPoints, thermalPoints: thermalPoints, mirror: mirror)
+                                                       rearPoints: Array(rearPoints.prefix(used)),
+                                                       thermalPoints: Array(thermalPoints.prefix(used)), mirror: mirror)
             draftAnchor = result
             draft = result?.fit
+            if let fit = result?.fit, rearPoints.count > used {
+                let transform = FusionTransform(fit)
+                let errors = zip(rearPoints.dropFirst(used), thermalPoints.dropFirst(used)).map { rearPoint, thermalPoint in
+                    let projected = transform.project(CGPoint(x: Double(thermalPoint.x) + 0.5, y: Double(thermalPoint.y) + 0.5))
+                    return hypot(projected.x - (Double(rearPoint.x) + 0.5), projected.y - (Double(rearPoint.y) + 0.5))
+                }.sorted()
+                checkError = errors[min(errors.count - 1, Int(ceil(Double(errors.count) * 0.9)) - 1)]
+            }
         }
         guard draft != nil else {
             notice = ("标点太集中或参数超出范围，请重选分散的共同位置。", true)
@@ -353,10 +437,11 @@ struct ThermalAlignment: View {
     }
 
     private func renderDraft() async {
-        guard let frozen, let draft, let crop = FusionCrop.intersection(FusionTransform(draft)) else {
+        guard let frozen, let draft = previewFit, let overlap = FusionCrop.intersection(FusionTransform(draft)) else {
             draftImage = nil
             return
         }
+        let crop = FusionCrop.zoomed(overlap, by: zoom)
         let color = style, amount = Float(strength), input = thermalInput, polarity = grayPolarity
         let image = await Task.detached(priority: .userInitiated) {
             if let data = frozen.measurement {
@@ -367,7 +452,7 @@ struct ThermalAlignment: View {
                                          crop: crop, strength: amount, style: color, grayPolarity: polarity,
                                          input: input, suppressGhosts: true)
         }.value
-        guard !Task.isCancelled, self.draft == draft else { return }
+        guard !Task.isCancelled, previewFit == draft else { return }
         draftImage = image
     }
 
@@ -395,12 +480,13 @@ struct ThermalAlignment: View {
             profileCode = code
         }
         guard let code = draft.code else { return }
+        if stage == nil { profileCode = "" }
         savedCalibrationFlip = hardwareFlip
         saved = code
         mountDistance = .room
         let paired = stage != nil
         cancelProfile()
-        notice = (paired ? "已保存近处和远处校准，实时画面会自动微调。" : "已保存校准，实时画面会自动微调。", false)
+        notice = (paired ? "已锁定近处与远处的手动校准。" : "已锁定手动校准。", false)
     }
 
     private func applyCode() {

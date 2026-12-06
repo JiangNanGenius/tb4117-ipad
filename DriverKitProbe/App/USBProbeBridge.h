@@ -130,6 +130,7 @@ typedef struct {
     uint32_t status;
     uint32_t usbStatus;
     uint64_t bytes;
+    uint64_t moreBytes;
     uint16_t selector;
     uint16_t requested;
     uint16_t received;
@@ -154,6 +155,8 @@ TB4117TemperatureResult TB4117QueryTemperatures(uint32_t connection, uint32_t ma
 TB4117ChannelDiagnostics TB4117CheckThermalChannel(uint32_t connection, uint32_t retry);
 TB4117ControlAttempt TB4117ReadControlAttempt(uint32_t connection, uint32_t index);
 TB4117SnapshotResult TB4117ReadThermal(uint32_t connection, void* bytes, size_t capacity);
+TB4117SnapshotResult TB4117DeviceMaintenance(uint32_t connection, uint32_t action, uint64_t value,
+                                            void* bytes, size_t capacity);
 TB4117PayloadResult TB4117ReadPayload(uint32_t connection, void* bytes, size_t capacity);
 void TB4117Close(uint32_t connection);
 

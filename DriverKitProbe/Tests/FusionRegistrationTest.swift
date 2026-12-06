@@ -13,6 +13,8 @@ struct FusionRegistrationTest {
         precondition(ThermalPreviewFlip.horizontal.displayPixel(pixel, in: display) == FusionPixel(x: 319, y: 239))
         precondition(ThermalPreviewFlip.vertical.displayPixel(pixel, in: display) == FusionPixel(x: 0, y: 0))
         let far = FusionCalibration.thirteenInchMount, near = FusionCalibration.thirteenInchNearMount
+        verifyManualAlignment(far: far, near: near)
+        verifyThermalPalettes()
         let range = FusionRegistrationRange(far: far, near: near, fallbackDepth: 0)!
         let crop = FusionCrop.fitted(to: range, retaining: nil)!
         precondition(FusionCrop.contains(crop, in: FusionTransform(near)) && FusionCrop.contains(crop, in: FusionTransform(far)))
@@ -94,6 +96,55 @@ struct FusionRegistrationTest {
         let existing = FusionDistanceProfile(near: stored.near, far: stored.far)
         precondition(FusionDistanceProfile.parse(existing.code!)?.matches(rear: far.rear, thermal: far.thermal, cameraID: "wide") == true)
         print("Stable crop, low texture, temporal confirmation, sensor coordinates and saved calibration passed")
+    }
+
+    private static func verifyManualAlignment(far: FusionCalibration, near: FusionCalibration) {
+        let room = FusionMountDistance.room.fit
+        let toe = CGPoint(x: 65.38, y: 89.53)
+        let position = FusionTransform(room).project(toe)
+        precondition(hypot(position.x - 365.5, position.y - 357.5) < 2)
+        precondition(FusionMountDistance.far.fit == far && FusionMountDistance.near.fit == near)
+        let adjustment = FusionAdjustment(horizontal: -0.025, vertical: 0.0375, scale: 1, rotation: 0)
+        var saved = FusionManualAdjustments()
+        saved.save(adjustment, for: room, cameraID: "wide")
+        let loaded = FusionManualAdjustments.parse(saved.code)
+        precondition(loaded.correction(for: room, cameraID: "wide") == adjustment)
+        precondition(loaded.correction(for: room, cameraID: "other") == FusionAdjustment())
+        precondition(loaded.correction(for: near, cameraID: "wide") == FusionAdjustment())
+        let corrected = FusionTransform(loaded.correction(for: room, cameraID: "wide").applied(to: room))
+        let overlap = FusionCrop.intersection(corrected)!
+        let focus = corrected.project(CGPoint(x: 118.5, y: 163.5))
+        precondition(abs((corrected.project(toe).x - position.x) + 16) < 0.0001)
+        precondition(abs((corrected.project(toe).y - position.y) - 18) < 0.0001)
+        for zoom in [1.0, 2.0] {
+            let crop = FusionCrop.zoomed(overlap, by: zoom)
+            let tap = CGPoint(x: (focus.x - crop.minX) / crop.width, y: (focus.y - crop.minY) / crop.height)
+            precondition(FusionCrop.sensorPixel(at: tap, crop: crop, transform: corrected, size: room.thermal) ==
+                         FusionPixel(x: 118, y: 163))
+        }
+        saved.save(.init(), for: room, cameraID: "wide")
+        precondition(FusionManualAdjustments.parse(saved.code).correction(for: room, cameraID: "wide") == FusionAdjustment())
+        print("Screenshot preset, saved distance/lens offsets and measurement through the crop passed")
+    }
+
+    private static func verifyThermalPalettes() {
+        let grayscale = (0..<64).flatMap { index -> [UInt8] in
+            let gray = UInt8(index * 4)
+            return [gray, gray, gray, 255]
+        }
+        precondition(ThermalSignal.decode(grayscale, width: 8, height: 8) == nil)
+        let white = ThermalSignal.decode(grayscale, width: 8, height: 8, input: .whiteHot)!
+        let reversed = stride(from: 0, to: grayscale.count, by: 4).flatMap { index -> [UInt8] in
+            let gray = 255 - grayscale[index]
+            return [gray, gray, gray, 255]
+        }
+        let black = ThermalSignal.decode(reversed, width: 8, height: 8, input: .blackHot)!
+        precondition(white.levels == black.levels)
+        precondition(white.fieldBytes() == black.fieldBytes())
+        let paletteSample: [UInt8] = [124, 16, 149, 255]
+        let redBlue = Array(repeating: paletteSample, count: 64).flatMap { $0 }
+        precondition(ThermalSignal.decode(redBlue, width: 8, height: 8, input: .whiteHot)?.source == .iron)
+        print("White/black input yields the same scalar field and confirmed iron colors survive an unverified switch")
     }
 
     private static func verifyContinuousRegistration(_ range: FusionRegistrationRange, crop: CGRect) {

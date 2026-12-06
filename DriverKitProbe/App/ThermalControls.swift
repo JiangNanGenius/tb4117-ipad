@@ -7,6 +7,8 @@ fileprivate enum CameraField: UInt32, CaseIterable, Sendable {
 
     static let overlays: [Self] = [.overlayStream, .overlayCenter, .overlayMax, .overlayMin, .overlayAverage]
 
+    var needsSettingsBlock: Bool { self == .flip || Self.overlays.contains(self) }
+
     var title: String {
         switch self {
         case .brightness: "亮度"
@@ -72,6 +74,52 @@ private struct PaletteOption: Identifiable {
     ]
 }
 
+fileprivate enum ModuleMaintenance: String, Identifiable, Sendable {
+    case info = "读取设备信息"
+    case clock = "读取模组时间"
+    case sync = "同步 iPad 时间"
+    case reboot = "重启模组"
+    case restore = "恢复模组默认设置"
+
+    var id: Self { self }
+    var selector: UInt32 {
+        switch self {
+        case .info: UInt32(TB4117MaintenanceReadInfo)
+        case .clock: UInt32(TB4117MaintenanceReadClock)
+        case .sync: UInt32(TB4117MaintenanceWriteClock)
+        case .reboot: UInt32(TB4117MaintenanceReboot)
+        case .restore: UInt32(TB4117MaintenanceRestoreDefaults)
+        }
+    }
+}
+
+fileprivate struct ModuleInfo: Sendable {
+    struct Item: Identifiable, Sendable {
+        let title: String
+        let value: String
+        var id: String { title }
+    }
+
+    let entries: [Item]
+
+    init?(_ reply: Data) {
+        guard reply.count == 484 else { return nil }
+        let bytes = [UInt8](reply)
+        let fields = [("固件版本", 0, 64), ("编码版本", 64, 64), ("硬件版本", 128, 64),
+                      ("设备类型", 192, 64), ("序列号", 260, 64), ("硬件子版本", 324, 64),
+                      ("模组 ID", 388, 32), ("设备 ID", 420, 64)]
+        let strings = fields.compactMap { title, start, length -> Item? in
+            let value = bytes[start..<(start + length)].prefix { $0 != 0 }
+            guard let text = String(bytes: value, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !text.isEmpty, !text.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return nil }
+            return Item(title: title, value: text)
+        }
+        guard !strings.isEmpty else { return nil }
+        let protocolVersion = bytes[256..<260].enumerated().reduce(UInt32(0)) { $0 | (UInt32($1.element) << ($1.offset * 8)) }
+        entries = strings + [Item(title: "模组协议版本", value: protocolVersion.formatted())]
+    }
+}
+
 @MainActor
 @Observable
 final class ThermalControlModel {
@@ -87,11 +135,22 @@ final class ThermalControlModel {
     private(set) var flipValue: Int?
     private(set) var geometryUnconfirmed = false
     private(set) var channel: TB4117ChannelDiagnostics?
+    fileprivate private(set) var moduleInfo: ModuleInfo?
+    fileprivate private(set) var moduleClock: Date?
     private var channelAttempts: [String] = []
     private var lastWriteReport: String?
+    private var maintenanceReport: String?
+    private var restartFrom: UUID?
     @ObservationIgnored private var generation = UUID()
 
     var offersWriteOnlyControls: Bool { Self.offersWriteOnlyControls(channel) }
+
+    func requestWhiteHot() -> Bool {
+        guard operation == nil, let palette = values[.palette], palette.status == 0,
+              palette.writable != 0, palette.transport != 0 else { return false }
+        write(.palette, value: 1)
+        return true
+    }
 
     private nonisolated static func offersWriteOnlyControls(_ channel: TB4117ChannelDiagnostics?) -> Bool {
         (channel?.flags ?? 0) & UInt32(TB4117ChannelLegacyWriteCandidate) != 0
@@ -104,7 +163,7 @@ final class ThermalControlModel {
     }
 
     var report: String {
-        guard let channel else { return "模组控制 · 等待手动读取" }
+        guard let channel else { return maintenanceReport ?? "模组控制 · 等待手动读取" }
         if channel.stage == UInt32(TB4117SnapshotLegacy) {
             return "模组控制 · 请拔插 TB‑4117 以加载新版驱动"
         }
@@ -114,7 +173,7 @@ final class ThermalControlModel {
             let route = channel.flags & UInt32(TB4117ChannelInterfaceTransport) != 0 ? "控制接口" : "设备端点"
             let attempted = channel.flags & UInt32(TB4117ChannelTriedInterface) != 0 ? " · 已尝试控制接口" : ""
             let stage = channel.stage == UInt32(TB4117SnapshotCheckVersion) ? "GET_CUR" : "GET_LEN"
-            let strategy = offersWriteOnlyControls ? "Uvc10 兼容写入待实测" : (channel.status == 0 ? "Uvc20" : "待识别")
+            let strategy = offersWriteOnlyControls ? "Uvc10 兼容控制" : (channel.status == 0 ? "Uvc20" : "待识别")
             lines.append(String(format: "模组控制 %@ · %@ · %@%@ · wIndex 0x%04X · %@ sel4 · 请求 %u 回包 %u 声明 %u · 版本 0x%08X · 首次 0x%08X 最终 0x%08X",
                                 strategy, declared, route, attempted, channel.index, stage, channel.requested, channel.received,
                                 channel.length, channel.version, channel.firstStatus, channel.status))
@@ -137,6 +196,7 @@ final class ThermalControlModel {
             values[field].map { Self.describe(field, $0) }
         })
         if let lastWriteReport { lines.append(lastWriteReport) }
+        if let maintenanceReport { lines.append(maintenanceReport) }
         return lines.joined(separator: "\n")
     }
 
@@ -145,12 +205,21 @@ final class ThermalControlModel {
         values = [:]
         sentValues = [:]
         operation = nil
-        notice = nil
+        if restartFrom == nil { notice = nil; maintenanceReport = nil }
         flipValue = nil
         geometryUnconfirmed = false
         channel = nil
         channelAttempts = []
         lastWriteReport = nil
+        moduleInfo = nil
+        moduleClock = nil
+    }
+
+    func observePreview(_ preview: UUID?) {
+        guard let previous = restartFrom, let preview, preview != previous else { return }
+        restartFrom = nil
+        maintenanceReport = "模组已重新出图，可重新读取设置。"
+        notice = Notice(text: maintenanceReport ?? "", isError: false)
     }
 
     func load() {
@@ -177,6 +246,119 @@ final class ThermalControlModel {
         }
     }
 
+    fileprivate func readLegacyGroup(_ field: CameraField) {
+        guard offersWriteOnlyControls else { return }
+        let fields: [CameraField] = field == .overlayMax ? CameraField.overlays : [field]
+        perform("正在读取模组\(field == .overlayMax ? "测温叠字" : field.title)…") {
+            () async -> (TB4117ControlResult, [(CameraField, TB4117ControlResult)], [String]) in
+            var connection: UInt32 = 0
+            let driver = TB4117Connect(&connection)
+            defer { TB4117Close(connection) }
+            guard driver.hostStatus == 0 else { return (Self.connectionError(driver.hostStatus), [], []) }
+            guard driver.protocolVersion >= UInt32(TB4117MaintenanceProtocolMinimum) else {
+                var error = Self.connectionError(0xE00002C7)
+                error.stage = UInt32(TB4117ControlOldDriver)
+                return (error, [], [])
+            }
+            let read = await Self.request(connection, field: field, value: -1, transport: UInt32(TB4117ControlThermalLegacy))
+            var readings: [(CameraField, TB4117ControlResult)] = []
+            for field in fields { readings.append((field, await Self.request(connection, field: field))) }
+            return (read, readings, Self.controlAttempts(connection))
+        } complete: { read, readings, attempts in
+            if !attempts.isEmpty { self.channelAttempts = attempts }
+            for (field, result) in readings { self.store(field, result) }
+            self.notice = Notice(text: read.status == 0 ? "模组设置已读回。" : Self.describe(field, read), isError: read.status != 0)
+        }
+    }
+
+    fileprivate func maintain(_ action: ModuleMaintenance, preview: UUID?) {
+        let recentClock = moduleClock
+        let now = Date.now
+        perform("\(action.rawValue)…") { () async -> (TB4117SnapshotResult, Data, [String]) in
+            var connection: UInt32 = 0
+            let driver = TB4117Connect(&connection)
+            defer { TB4117Close(connection) }
+            guard driver.hostStatus == 0 else {
+                var result = TB4117SnapshotResult()
+                result.status = driver.hostStatus
+                return (result, Data(), [])
+            }
+            let value = action == .sync ? Self.clockWord(now) : 0
+            var outcome = Self.maintenance(connection, action, value)
+            if outcome.0.status == 0, action == .sync, recentClock != nil {
+                let verified = Self.maintenance(connection, .clock, 0)
+                if verified.0.status == 0 { outcome.1 = verified.1 }
+            }
+            return (outcome.0, outcome.1, Self.controlAttempts(connection))
+        } complete: { result, bytes, attempts in
+            if !attempts.isEmpty { self.channelAttempts = attempts }
+            let restarting = action == .reboot || action == .restore
+            let awaitingDevice = restarting && (result.status == 0 ||
+                (result.stage == UInt32(TB4117SnapshotSendRequest) && result.status == 0xE00002C0))
+            var text = "\(action.rawValue) · \(String(format: "USB 0x%08X", result.status))"
+            var error = result.status != 0 && !awaitingDevice
+            if awaitingDevice {
+                self.restartFrom = preview
+                self.geometryUnconfirmed = true
+                self.moduleClock = nil
+                self.values = [:]
+                self.sentValues = [:]
+                text = "\(action.rawValue)请求已发起，等待模组重新出图。"
+            } else if result.status == 0 {
+                switch action {
+                case .info:
+                    self.moduleInfo = ModuleInfo(bytes)
+                    error = self.moduleInfo == nil
+                    text = error ? "模组返回的设备信息无法解析。" : "设备信息已读回。"
+                case .clock:
+                    self.moduleClock = Self.date(bytes)
+                    error = self.moduleClock == nil
+                    text = error ? "模组返回的时间无法解析。" : "模组时间已读回。"
+                case .sync:
+                    self.moduleClock = Self.date(bytes)
+                    if let clock = self.moduleClock, abs(clock.timeIntervalSince(now)) <= 5 {
+                        text = "时间已同步并读回。"
+                    } else {
+                        text = self.moduleClock == nil ? "同步时间命令已发送。" : "模组回传的时间与 iPad 不一致。"
+                        error = self.moduleClock != nil
+                    }
+                case .reboot, .restore: break
+                }
+            }
+            self.maintenanceReport = text
+            self.notice = Notice(text: text, isError: error)
+        }
+    }
+
+    private nonisolated static func maintenance(_ connection: UInt32, _ action: ModuleMaintenance,
+                                                _ value: UInt64) -> (TB4117SnapshotResult, Data) {
+        var bytes = Data(count: Int(TB4117PayloadCapacity))
+        let result = bytes.withUnsafeMutableBytes {
+            TB4117DeviceMaintenance(connection, action.selector, value, $0.baseAddress, $0.count)
+        }
+        return (result, Data(bytes.prefix(Int(result.length))))
+    }
+
+    private nonisolated static func clockWord(_ date: Date) -> UInt64 {
+        let parts = Calendar(identifier: .gregorian).dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
+        let fields = [parts.year, parts.month, parts.day, parts.hour, parts.minute, parts.second]
+        let shifts = [0, 16, 24, 32, 40, 48]
+        return zip(fields, shifts).reduce(UInt64(0)) { $0 | (UInt64($1.0 ?? 0) << $1.1) }
+    }
+
+    private static func date(_ reply: Data) -> Date? {
+        guard reply.count == 10 else { return nil }
+        let bytes = [UInt8](reply)
+        let components = DateComponents(year: Int(bytes[0]) | Int(bytes[1]) << 8, month: Int(bytes[2]),
+                                        day: Int(bytes[3]), hour: Int(bytes[4]), minute: Int(bytes[5]), second: Int(bytes[6]))
+        let calendar = Calendar(identifier: .gregorian)
+        guard let date = calendar.date(from: components) else { return nil }
+        let decoded = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
+        guard decoded.year == components.year, decoded.month == components.month, decoded.day == components.day,
+              decoded.hour == components.hour, decoded.minute == components.minute, decoded.second == components.second else { return nil }
+        return date
+    }
+
     fileprivate func write(_ field: CameraField, value: Int32) {
         guard operation == nil, let read = values[field], read.status == 0,
               read.writable != 0, read.transport != 0 else { return }
@@ -199,6 +381,18 @@ final class ThermalControlModel {
                 self.store(field, result)
                 if sent { self.sentValues[field] = value }
                 else { self.sentValues.removeValue(forKey: field) }
+            } else if transport == UInt32(TB4117ControlThermalLegacy), field.needsSettingsBlock {
+                if result.stage == UInt32(TB4117ControlReadback) {
+                    var actual = result
+                    actual.status = 0
+                    actual.stage = UInt32(TB4117ControlComplete)
+                    self.store(field, actual)
+                } else {
+                    self.values[field] = result
+                }
+                if field == .flip, result.stage < UInt32(TB4117ControlWrite) {
+                    self.geometryUnconfirmed = previousGeometryUncertainty
+                }
             } else if field == .flip, result.stage < UInt32(TB4117ControlWrite) {
                 self.geometryUnconfirmed = previousGeometryUncertainty
             }
@@ -263,8 +457,11 @@ final class ThermalControlModel {
             default: "出帧后"
             }
             let input = wire.type & 0x80 != 0
-            let size = min(8, Int(input ? min(wire.received, wire.requested) : wire.requested))
-            let data = (0..<size).map { String(format: "%02X", UInt8(truncatingIfNeeded: wire.bytes >> ($0 * 8))) }.joined(separator: " ")
+            let size = min(input ? 8 : 16, Int(input ? min(wire.received, wire.requested) : wire.requested))
+            let data = (0..<size).map { index in
+                let word = index < 8 ? wire.bytes : wire.moreBytes
+                return String(format: "%02X", UInt8(truncatingIfNeeded: word >> (index % 8 * 8)))
+            }.joined(separator: " ")
             let reply = input && wire.received > 0 && wire.updated == 0 ? " · 缓冲未更新" : ""
             lines.append(String(format: "%@ · %@ · %02X/%02X %@ %u/%u · %@%@ · USB 0x%08X",
                                 phase, wire.viaInterface != 0 ? "VC" : "EP0", wire.type, wire.request,
@@ -337,8 +534,11 @@ struct ThermalControls: View {
     let recording: Bool
     let thermalPreview: FusionFrame?
     let orientation: ThermalOrientation
+    let previewRequest: UUID?
     let onOriginalThermal: () -> Void
+    let onDisplaySettings: () -> Void
     let onDiagnostics: () -> Void
+    @State private var maintenanceConfirmation: ModuleMaintenance?
 
     private var canEdit: Bool { deviceReady && !busy && !recording && model.operation == nil }
 
@@ -356,13 +556,12 @@ struct ThermalControls: View {
                 palette
                 exposure(.brightness)
                 exposure(.contrast)
-                if editable(.flip) != nil { flip }
-                DisclosureGroup("模组测温叠字") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(CameraField.overlays, id: \.self) { field in overlay(field) }
-                    }
-                    .padding(.top, 8)
+                flip
+                if model.offersWriteOnlyControls, editable(.flip) == nil {
+                    Button("读取模组翻转", systemImage: "arrow.clockwise") { model.readLegacyGroup(.flip) }
+                        .buttonStyle(ThermalActionStyle()).disabled(!canEdit)
                 }
+                thermalOSDControls
                 DisclosureGroup("模组校正") {
                     VStack(alignment: .leading, spacing: 8) {
                         correction(.manualCorrection)
@@ -370,9 +569,14 @@ struct ThermalControls: View {
                     }
                     .padding(.top, 8)
                 }
-                DisclosureGroup("连接信息") {
+                maintenancePanel
+                DisclosureGroup("连接与码流") {
                     VStack(alignment: .leading, spacing: 8) {
                         unavailable(.streamCoding)
+                        if model.offersWriteOnlyControls {
+                            Button("读取码流编码", systemImage: "arrow.clockwise") { model.readLegacyGroup(.streamCoding) }
+                                .buttonStyle(ThermalActionStyle()).disabled(!canEdit)
+                        }
                         Button("查看 USB 诊断", systemImage: "terminal", action: onDiagnostics)
                             .buttonStyle(ThermalActionStyle()).disabled(recording)
                     }
@@ -384,6 +588,67 @@ struct ThermalControls: View {
         .frame(idealWidth: 410, minHeight: 300, idealHeight: 475)
         .background(ThermalTheme.canvas)
         .scrollDismissesKeyboard(.interactively)
+        .confirmationDialog("确认模组操作", isPresented: Binding(
+            get: { maintenanceConfirmation != nil },
+            set: { if !$0 { maintenanceConfirmation = nil } }
+        ), titleVisibility: .visible, presenting: maintenanceConfirmation) { action in
+            Button(action.rawValue, role: action == .restore ? .destructive : nil) {
+                maintenanceConfirmation = nil
+                guard canEdit else { return }
+                model.maintain(action, preview: previewRequest)
+            }
+            Button("取消", role: .cancel) { maintenanceConfirmation = nil }
+        } message: { action in
+            Text(action == .restore ? "模组内的自定义设置将被清除。" : "重启期间热像会短暂中断。")
+        }
+    }
+
+    private var thermalOSDControls: some View {
+        DisclosureGroup("模组测温叠字") {
+            VStack(alignment: .leading, spacing: 8) {
+                if model.offersWriteOnlyControls {
+                    Button("读取模组测温设置", systemImage: "arrow.clockwise") { model.readLegacyGroup(.overlayMax) }
+                        .buttonStyle(ThermalActionStyle()).disabled(!canEdit)
+                }
+                ForEach(CameraField.overlays, id: \.self) { field in overlay(field) }
+                Button("本机温度显示与叠字", systemImage: "thermometer.medium", action: onDisplaySettings)
+                    .buttonStyle(ThermalActionStyle())
+            }
+            .padding(.top, 8)
+        }
+    }
+
+    private var maintenancePanel: some View {
+        DisclosureGroup("设备维护") {
+            VStack(alignment: .leading, spacing: 9) {
+                Button("读取设备信息", systemImage: "info.circle") { model.maintain(.info, preview: previewRequest) }
+                if let info = model.moduleInfo {
+                    ForEach(info.entries) { item in
+                        LabeledContent(item.title, value: item.value)
+                            .font(.footnote).textSelection(.enabled)
+                    }
+                }
+                if let time = model.moduleClock {
+                    LabeledContent("模组时间", value: time.formatted(date: .abbreviated, time: .standard))
+                        .font(.footnote)
+                }
+                ViewThatFits(in: .horizontal) {
+                    HStack { clockButtons }
+                    VStack(alignment: .leading) { clockButtons }
+                }
+                Button("重启模组", systemImage: "power") { maintenanceConfirmation = .reboot }
+                Button("恢复模组默认设置", systemImage: "arrow.counterclockwise") { maintenanceConfirmation = .restore }
+            }
+            .buttonStyle(ThermalActionStyle())
+            .disabled(!canEdit)
+            .padding(.top, 9)
+        }
+    }
+
+    @ViewBuilder
+    private var clockButtons: some View {
+        Button("读取模组时间", systemImage: "clock") { model.maintain(.clock, preview: previewRequest) }
+        Button("同步 iPad 时间", systemImage: "clock.arrow.circlepath") { model.maintain(.sync, preview: previewRequest) }
     }
 
     private func originalPreview(_ image: CGImage) -> some View {
@@ -510,6 +775,8 @@ struct ThermalControls: View {
 
     private func editable(_ field: CameraField) -> TB4117ControlResult? {
         guard let reading = model.values[field], reading.status == 0, reading.writable != 0 else { return nil }
+        if field.needsSettingsBlock, reading.transport == UInt32(TB4117ControlThermalLegacy),
+           reading.writable == UInt32(TB4117WriteOnly) { return nil }
         return reading
     }
 

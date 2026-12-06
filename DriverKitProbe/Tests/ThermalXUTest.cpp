@@ -54,6 +54,75 @@ static void verifyLegacyWrites() {
     printf("Legacy initialization, white/black/white, exposure and shutter packets passed\n");
 }
 
+static void verifyLegacyReads() {
+    using namespace thermalxu;
+    auto field = legacyBlock(TB4117OverlayCenter);
+    uint8_t payload[LegacyBlockCapacity]{};
+    payload[2] = 1;
+    payload[12] = 34;
+    payload[16] = 97;
+    payload[31] = 1;
+    uint8_t output[LegacyBlockCapacity]{};
+    uint16_t actual = 0;
+    const uint16_t replyLengths[] = {32, sizeof(payload)};
+    for (const uint16_t length : replyLengths) {
+        unsigned transfers = 0;
+        auto exchange = [&](uint8_t type, uint8_t request, uint16_t selector, uint8_t* bytes,
+                            uint16_t size, uint16_t& count) -> int32_t {
+            assert(request == 0x81 && selector == 0x0300);
+            if (transfers++ == 0) {
+                const uint8_t expected[] = {3, 0, 1, 1};
+                assert(type == 0x21 && size == sizeof(expected) && memcmp(bytes, expected, size) == 0);
+                count = size;
+            } else {
+                assert(type == 0xa1 && size == sizeof(payload) + LegacyHeaderSize);
+                const uint8_t header[] = {3, 0, 1};
+                memcpy(bytes, header, sizeof(header));
+                memcpy(bytes + sizeof(header), payload, length);
+                count = sizeof(header) + length;
+            }
+            return 0;
+        };
+        assert(getLegacy(3, 1, true, 0x81, output, sizeof(output), actual, -1, exchange) == 0);
+        assert(transfers == 2 && actual == length && memcmp(payload, output, length) == 0);
+        assert(validatedBlock(legacyBlock(TB4117OverlayMax), output, actual));
+        assert(validatedBlock(field, output, actual) == (length == sizeof(payload)));
+        uint8_t packet[LegacyHeaderSize + LegacyBlockCapacity]{};
+        assert(editLegacyBlock(field, output, actual, 1, packet) == (length == sizeof(payload)));
+        if (length == sizeof(payload)) {
+            const uint8_t header[] = {3, 0x88, 1, 1};
+            assert(memcmp(packet, header, sizeof(header)) == 0);
+            for (size_t index = 1; index < sizeof(payload); ++index) {
+                assert(packet[LegacyHeaderSize + index] == (index == field.offset ? 1 : payload[index]));
+            }
+            assert(!editLegacyBlock(field, output, actual, 2, packet));
+        }
+    }
+    output[16] = 0;
+    assert(!validatedBlock(field, output, sizeof(output)));
+    assert(getLegacy(1, 5, false, 0x81, output, 10, actual, -1,
+        [](uint8_t type, uint8_t request, uint16_t selector, uint8_t* bytes, uint16_t size, uint16_t& count) {
+            assert(request == 0x81 && selector == 0x0100);
+            if (type == 0x21) {
+                const uint8_t expected[] = {3, 0, 5};
+                assert(size == sizeof(expected) && memcmp(bytes, expected, size) == 0);
+            } else {
+                assert(type == 0xa1);
+                // A real but zero-filled reply is not a validated device clock.
+                memset(bytes, 0, size);
+            }
+            count = size;
+            return 0;
+        }) == -1 && actual == 0);
+    const auto leapDate = uint64_t(2028) | (uint64_t(2) << 16) | (uint64_t(29) << 24) |
+        (uint64_t(23) << 32) | (uint64_t(59) << 40) | (uint64_t(58) << 48);
+    uint8_t clock[10]{};
+    const uint8_t expectedClock[] = {0xec, 0x07, 2, 29, 23, 59, 58, 0, 0, 0};
+    assert(encodeClock(leapDate, clock) && memcmp(clock, expectedClock, sizeof(clock)) == 0);
+    assert(!encodeClock(leapDate - 1, clock));
+    printf("Legacy read packet bounds, guarded OSD writes and clock encoding passed\n");
+}
+
 int main() {
     using namespace thermalxu;
     uint8_t bytes[4]{};
@@ -85,6 +154,7 @@ int main() {
 
     assert(knownPalette(1) && knownPalette(2) && knownPalette(22) && !knownPalette(3) && !knownPalette(23));
     verifyLegacyWrites();
+    verifyLegacyReads();
     // Two valid extension units, followed by a truncated control bitmap and a video interface.
     const uint8_t descriptors[] = {
         9, 4, 0, 0, 0, 14, 1, 0, 0,

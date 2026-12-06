@@ -19,6 +19,7 @@ public:
     kern_return_t CameraSetting(uint64_t setting, uint64_t request, uint64_t* value) LOCALONLY;
     void ReadWriteCameraSetting(uint64_t setting, uint64_t request, uint64_t* output) LOCALONLY;
     kern_return_t CaptureThermal(uint8_t* output, uint32_t* length, uint64_t* details) LOCALONLY;
+    kern_return_t RunMaintenance(uint64_t action, uint64_t value, uint8_t* output, uint32_t* length, uint64_t* details) LOCALONLY;
     kern_return_t ReadHotspot(uint64_t* output) LOCALONLY;
     kern_return_t ReadTemperatures(uint64_t mask, uint64_t* output) LOCALONLY;
     void ProbeThermalChannel(bool retry, uint64_t* output) LOCALONLY;

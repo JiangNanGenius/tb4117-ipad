@@ -136,6 +136,9 @@ struct ThermalWorkspace: View {
         .task(id: session.previewRequest) {
             if let request = session.previewRequest { await session.runPreview(request) }
         }
+        .onChange(of: session.phase) { _, phase in
+            if phase == .live { controls.observePreview(session.previewRequest) }
+        }
         .task(id: scenePhase == .active && thermalEnabled) {
             if scenePhase == .active && thermalEnabled { await followUSBDevice() }
         }

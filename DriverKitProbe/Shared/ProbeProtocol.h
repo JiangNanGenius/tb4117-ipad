@@ -18,12 +18,14 @@ enum {
     TB4117ProbeThermalAttempt = 10,
     TB4117ResetVideoLink = 11,
     TB4117ReadUVCDescriptor = 12,
+    TB4117RunMaintenance = 13,
     TB4117UserClientMethodCount,
     TB4117StreamProtocolMinimum = 2,
     TB4117ControlsProtocolMinimum = 7,
     TB4117LinkRecoveryProtocolMinimum = 8,
     TB4117DescriptorProtocolMinimum = 9,
-    TB4117DriverProtocolVersion = 10,
+    TB4117MaintenanceProtocolMinimum = 11,
+    TB4117DriverProtocolVersion = 11,
     TB4117PayloadCapacity = 65536,
     TB4117ThermalCapacity = 512 * 1024,
     TB4117VideoProfileCount = 6
@@ -71,6 +73,7 @@ enum {
     TB4117AttemptRequest = 0,
     TB4117AttemptWire,
     TB4117AttemptBytes,
+    TB4117AttemptMoreBytes,
     TB4117AttemptResultCount,
     TB4117AttemptCapacity = 24
 };
@@ -79,6 +82,17 @@ enum {
     TB4117AttemptBeforeCommit = 1,
     TB4117AttemptAfterCommit,
     TB4117AttemptStreaming
+};
+
+#define TB4117_LEGACY_READ_CURRENT UINT32_MAX
+
+enum {
+    TB4117MaintenanceReadInfo,
+    TB4117MaintenanceReadClock,
+    TB4117MaintenanceWriteClock,
+    TB4117MaintenanceReboot,
+    TB4117MaintenanceRestoreDefaults,
+    TB4117MaintenanceCommandCount
 };
 
 enum {

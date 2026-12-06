@@ -97,7 +97,7 @@ struct ThermalSignal: Sendable {
             }
             return ThermalSignal(source: polarity < 0 ? .blackHot : .whiteHot, levels: levels, valid: valid)
         }
-        guard !nearlyGray, input != .whiteHot, input != .blackHot else { return nil }
+        guard !nearlyGray else { return nil }
         let selected = distances[0] <= distances[1] ? 0 : 1
         guard matched[selected] * 100 >= samples * (input == .iron ? 58 : 79) else { return nil }
         let table = tables[selected]

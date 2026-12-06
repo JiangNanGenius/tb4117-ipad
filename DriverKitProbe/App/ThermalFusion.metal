@@ -33,7 +33,6 @@ static float4 guidedField(texture2d<float, access::sample> visible, texture2d<fl
     const float2 fraction = t - base;
     float4 value = float4(0.f);
     float total = 0.f;
-    float low = 1.f, high = 0.f;
     for (int y = 0; y <= 1; ++y) {
         for (int x = 0; x <= 1; ++x) {
             const float2 p = base + float2(x, y);
@@ -41,21 +40,25 @@ static float4 guidedField(texture2d<float, access::sample> visible, texture2d<fl
             const float2 guide = v + float2(dot(g.fieldToVisible.xy, offset), dot(g.fieldToVisible.zw, offset));
             const float difference = dot(visible.sample(linearPixels, guide).rgb, luminance) - light;
             const float blend = (x ? fraction.x : 1.f - fraction.x) * (y ? fraction.y : 1.f - fraction.y);
-            const float weight = blend / (1.f + 24.f * difference * difference);
+            const float weight = blend / (1.f + 32.f * difference * difference);
             const float4 sampleValue = thermal.sample(linearPixels, p);
             value += weight * sampleValue;
             total += weight;
-            if (sampleValue.a > 0.8f) {
-                const float level = sampleValue.r / sampleValue.a;
-                low = min(low, level);
-                high = max(high, level);
-            }
         }
     }
-    const float4 linear = thermal.sample(linearPixels, t);
-    // Camera texture steers interpolation where the thermal samples already contain a transition.
-    const float edge = smoothstep(0.025f, 0.14f, high - low);
-    return mix(linear, value / max(total, 0.00001f), edge * 0.82f);
+    return value / max(total, 0.00001f);
+}
+
+static float heatDifference(float4 a, float4 b) {
+    return min(a.a, b.a) > 0.85f ? b.r / b.a - a.r / a.a : 0.f;
+}
+
+static float3 colorWithLuma(float3 color, float originalLuma, float newLuma) {
+    const float3 chroma = color - originalLuma;
+    const float positive = max(chroma.x, max(chroma.y, chroma.z));
+    const float negative = -min(chroma.x, min(chroma.y, chroma.z));
+    const float gamut = min(1.f, min((1.f - newLuma) / max(positive, 0.0001f), newLuma / max(negative, 0.0001f)));
+    return newLuma + chroma * gamut;
 }
 
 kernel void renderThermalColor(texture2d<float, access::sample> visible [[texture(0)]],
@@ -69,33 +72,46 @@ kernel void renderThermalColor(texture2d<float, access::sample> visible [[textur
     const float2 v = g.visibleOriginAndStep.xy + pixel * g.visibleOriginAndStep.zw;
     float2 t = g.thermalOriginAndRight.xy + pixel.x * g.thermalOriginAndRight.zw +
                pixel.y * g.thermalDownAndStyle.xy;
-    float detailConfidence = g.guidance.y;
+    float confidence = 1.f;
     if (g.guidance.z > 0.5f) {
         const float2 local = registration(v, g, knots);
         t += local.x * (g.nearOffsetAndRight.xy + pixel.x * g.nearOffsetAndRight.zw + pixel.y * g.nearDown.xy);
-        detailConfidence = local.y;
+        confidence = local.y;
     }
     const float3 camera = visible.sample(linearPixels, v).rgb;
     const float light = dot(camera, luminance);
     const float4 linear = thermal.sample(linearPixels, t);
-    const float detailWeight = detailConfidence * smoothstep(0.15f, 0.45f, detailConfidence);
-    const float4 field = g.guidance.x > 0.5f && detailWeight > 0.f ?
-        mix(linear, guidedField(visible, thermal, v, t, light, g), detailWeight) : linear;
+    const float2 x(2.5f, 0.f), y(0.f, 2.5f);
+    const float left = dot(visible.sample(linearPixels, v - x).rgb, luminance);
+    const float right = dot(visible.sample(linearPixels, v + x).rgb, luminance);
+    const float top = dot(visible.sample(linearPixels, v - y).rgb, luminance);
+    const float bottom = dot(visible.sample(linearPixels, v + y).rgb, luminance);
+    const float baseLuma = (left + right + top + bottom) * 0.25f;
+    const float2 tx(1.f, 0.f), ty(0.f, 1.f);
+    const float2 heatGradient(heatDifference(thermal.sample(linearPixels, t - tx), thermal.sample(linearPixels, t + tx)),
+                              heatDifference(thermal.sample(linearPixels, t - ty), thermal.sample(linearPixels, t + ty)));
+    const float2 imageGradient(right - left, bottom - top);
+    // A thermal transition and a visible contour must agree locally before sharpening the heat field.
+    const float2 guideGradient(dot(float2(g.fieldToVisible.x, g.fieldToVisible.z), imageGradient),
+                               dot(float2(g.fieldToVisible.y, g.fieldToVisible.w), imageGradient));
+    const float heatEdge = smoothstep(0.045f, 0.20f, length(heatGradient));
+    const float orientation = abs(dot(heatGradient, guideGradient)) /
+                              max(length(heatGradient) * length(guideGradient), 0.0001f);
+    const float agreement = smoothstep(0.77f, 0.96f, orientation) * smoothstep(0.035f, 0.21f, length(imageGradient));
+    const float steering = heatEdge * agreement * confidence * 0.58f;
+    const float4 field = g.guidance.x > 0.5f && steering > 0.02f ?
+        mix(linear, guidedField(visible, thermal, v, t, light, g), steering) : linear;
     const float2 signal = field.rg / max(field.a, 0.00001f);
     const float band = saturate(signal.x) * 4.f;
     const int stop = min(3, int(band));
-    float3 color = mix(g.palette[stop].rgb, g.palette[stop + 1].rgb, band - float(stop));
+    const float3 color = mix(g.palette[stop].rgb, g.palette[stop + 1].rgb, band - float(stop));
+    const float paletteLuma = dot(color, luminance);
     const float strength = g.thermalDownAndStyle.z;
-    float amount = field.a * smoothstep(0.f, 0.24f, strength);
-    if (g.thermalDownAndStyle.w > 0.5f) {
-        color += light - dot(color, luminance);
-        amount = field.a * strength * smoothstep(0.12f, 0.88f, signal.y);
-    } else {
-        const float2 x(3.f, 0.f), y(0.f, 3.f);
-        const float3 base = (visible.sample(linearPixels, v - x).rgb + visible.sample(linearPixels, v + x).rgb +
-                             visible.sample(linearPixels, v - y).rgb + visible.sample(linearPixels, v + y).rgb) * 0.25f;
-        const float detail = clamp(light - dot(base, luminance), -0.15f, 0.15f);
-        color += detail * detailConfidence * (0.55f + strength * 0.65f);
-    }
-    output.write(float4(mix(camera, saturate(color), amount), 1.f), index);
+    const bool highlight = g.thermalDownAndStyle.w > 0.5f;
+    const float detail = clamp(light - baseLuma, -0.19f, 0.19f);
+    const float detailGain = g.guidance.x > 0.5f ? mix(1.f, 0.42f + 0.58f * agreement * confidence, heatEdge) : 1.f;
+    const float target = highlight ? light : saturate(mix(baseLuma, paletteLuma, 0.72f) + detail * detailGain);
+    const float amount = field.a * (highlight ? strength * smoothstep(0.32f, 0.85f, signal.y) :
+                                     smoothstep(0.f, 0.82f, strength));
+    output.write(float4(saturate(mix(camera, colorWithLuma(color, paletteLuma, target), amount)), 1.f), index);
 }

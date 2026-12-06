@@ -47,11 +47,16 @@ enum FusionTiming {
     }
 }
 
-struct FusionAdjustment: Equatable, Sendable {
+struct FusionAdjustment: Codable, Equatable, Sendable {
     var horizontal = 0.0
     var vertical = 0.0
     var scale = 1.0
     var rotation = 0.0
+
+    var isValid: Bool {
+        (-0.2...0.2).contains(horizontal) && (-0.2...0.2).contains(vertical) &&
+            (0.8...1.2).contains(scale) && (-8...8).contains(rotation)
+    }
 
     func applied(to calibration: FusionCalibration) -> FusionCalibration {
         if self == FusionAdjustment() { return calibration }
@@ -61,6 +66,37 @@ struct FusionAdjustment: Equatable, Sendable {
                                  scale: min(8, max(0.05, calibration.scale * scale)), rotation: angle,
                                  x: min(2, max(-2, calibration.x + horizontal)),
                                  y: min(2, max(-2, calibration.y + vertical * aspect)), mirror: calibration.mirror)
+    }
+}
+
+struct FusionManualAdjustments: Codable, Sendable {
+    private struct Entry: Codable, Sendable {
+        let base: FusionCalibration
+        let cameraID: String?
+        let correction: FusionAdjustment
+    }
+
+    private var entries: [Entry] = []
+
+    func correction(for base: FusionCalibration, cameraID: String?) -> FusionAdjustment {
+        entries.last { $0.base == base && $0.cameraID == cameraID && $0.correction.isValid }?.correction ?? .init()
+    }
+
+    mutating func save(_ correction: FusionAdjustment, for base: FusionCalibration, cameraID: String?) {
+        guard correction.isValid else { return }
+        entries.removeAll { $0.base == base && $0.cameraID == cameraID }
+        if correction != FusionAdjustment() { entries.append(.init(base: base, cameraID: cameraID, correction: correction)) }
+        if entries.count > 12 { entries.removeFirst(entries.count - 12) }
+    }
+
+    var code: String {
+        guard let data = try? JSONEncoder().encode(self) else { return "" }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    static func parse(_ code: String) -> Self {
+        guard code.utf8.count <= 8192, let decoded = try? JSONDecoder().decode(Self.self, from: Data(code.utf8)) else { return Self() }
+        return decoded
     }
 }
 
@@ -109,13 +145,29 @@ enum ThermalPreviewFlip: String, CaseIterable, Sendable {
 enum FusionMountDistance: String, CaseIterable {
     case room = "室内／已保存"
     case near = "近处参考"
+    case far = "远处参考"
 
-    var shortLabel: String { self == .near ? "近处" : "室内" }
+    var shortLabel: String {
+        switch self {
+        case .near: "近处"
+        case .room: "室内"
+        case .far: "远处"
+        }
+    }
 
     var fit: FusionCalibration {
         switch self {
-        case .room: .thirteenInchMount
+        case .room: .thirteenInchRoomMount
         case .near: .thirteenInchNearMount
+        case .far: .thirteenInchMount
+        }
+    }
+
+    func fit(in profile: FusionDistanceProfile) -> FusionCalibration {
+        switch self {
+        case .near: profile.near.fit
+        case .far: profile.far.fit
+        case .room: profile.far.fit.interpolated(to: profile.near.fit, fraction: 0.5)
         }
     }
 }
@@ -131,6 +183,14 @@ struct FusionCalibration: Codable, Equatable, Sendable {
     static let thirteenInchNearMount = FusionCalibration(
         rear: thirteenInchMount.rear, thermal: thirteenInchMount.thermal,
         scale: thirteenInchMount.scale, rotation: thirteenInchMount.rotation, x: 0.278, y: 0.058, mirror: false
+    )
+
+    // In the latest paired 13-inch reference, the toe is 54 pixels right and
+    // 10 pixels down from its far-preset projection in the 640×480 rear image.
+    static let thirteenInchRoomMount = FusionCalibration(
+        rear: thirteenInchMount.rear, thermal: thirteenInchMount.thermal,
+        scale: thirteenInchMount.scale, rotation: thirteenInchMount.rotation,
+        x: thirteenInchMount.x + 54.0 / 640, y: thirteenInchMount.y + 10.0 / 640, mirror: false
     )
 
     private let version = 1
@@ -208,6 +268,13 @@ struct FusionCalibration: Codable, Equatable, Sendable {
         rearPoints: [FusionPixel], thermalPoints: [FusionPixel], mirror: Bool
     ) -> Self? {
         measurement(rear: rear, thermal: thermal, rearPoints: rearPoints, thermalPoints: thermalPoints, mirror: mirror)?.fit
+    }
+
+    func interpolated(to other: Self, fraction: Double) -> Self {
+        let delta = (other.rotation - rotation + 540).truncatingRemainder(dividingBy: 360) - 180
+        let angle = (rotation + delta * fraction + 540).truncatingRemainder(dividingBy: 360) - 180
+        return Self(rear: rear, thermal: thermal, scale: scale + (other.scale - scale) * fraction,
+                    rotation: angle, x: x + (other.x - x) * fraction, y: y + (other.y - y) * fraction, mirror: mirror)
     }
 
     static func measurement(rear: FusionImageSize, thermal: FusionImageSize,

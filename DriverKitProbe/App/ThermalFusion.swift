@@ -6,7 +6,6 @@ struct FusionViewGeometry: Equatable, Sendable {
     let coverage: CGRect
     let crop: CGRect
     let source: String
-    var warp: FusionLocalMap? = nil
 }
 
 struct FusionViewPair: Sendable {
@@ -40,7 +39,7 @@ struct ThermalCamera: View {
 
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("tb4117.fusionCalibration") private var savedCode = ""
-    @AppStorage("tb4117.automaticAlignment") private var automaticAlignment = true
+    @AppStorage("tb4117.manualFusionAdjustments") private var adjustmentCode = ""
     @AppStorage("tb4117.mountAlignmentDistance") private var mountDistance = FusionMountDistance.room
     @AppStorage("tb4117.fusionViewMode") private var preferredMode: CameraMode = .thermal
     @AppStorage("tb4117.automaticThermalLag") private var automaticLag: Int?
@@ -53,6 +52,8 @@ struct ThermalCamera: View {
     @AppStorage("tb4117.microphoneEnabled") private var wantsMicrophone = false
     @AppStorage("tb4117.showCenterTemperature") private var showCenterTemperature = false
     @AppStorage("tb4117.showMaximumTemperature") private var markHotspot = false
+    @AppStorage("tb4117.showMinimumTemperature") private var showMinimumTemperature = false
+    @AppStorage("tb4117.showAverageTemperature") private var showAverageTemperature = false
     @AppStorage("tb4117.showModuleAnnotations") private var showModuleAnnotations = true
     @AppStorage("tb4117.mountReferenceFlip") private var mountReferenceFlip: Int?
     @AppStorage("tb4117.savedCalibrationFlip") private var savedCalibrationFlip: Int?
@@ -69,12 +70,7 @@ struct ThermalCamera: View {
     @State private var rearRefresh = 0
     @State private var calibration: FusionCalibration?
     @State private var distanceProfile: FusionDistanceProfile?
-    @State private var inferred: FusionCalibration?
-    @State private var automaticFit: FusionCalibration?
-    @State private var localAlignment: FusionLocalMap?
-    @State private var registrationUncertain = false
-    @State private var alignmentTarget: CGPoint?
-    @State private var selectingAlignmentTarget = false
+    @State private var adjustments = FusionManualAdjustments()
     @State private var output: CameraFrame?
     @State private var lastGeometry: FusionViewGeometry?
     @State private var presentedPair: FusionViewPair?
@@ -153,7 +149,7 @@ struct ThermalCamera: View {
                 let signal = FusionRenderer.liveSignal(thermal, input: thermalInput, grayPolarity: grayPolarity)
                 guard let image = FusionRenderer.fuse(rear: rear, thermal: thermal, signal: signal, calibration: geometry.fit,
                                                        crop: geometry.crop, strength: colorStrength, hotspot: hotspot,
-                                                       style: colorStyle, guided: true, warp: geometry.warp) else { return nil }
+                                                       style: colorStyle, guided: true) else { return nil }
                 return CameraFrame(image: tune(image, zoom: 1), mode: mode, time: rear.captureTime, arrival: thermal.arrival,
                                    annotations: annotations, thermalSource: signal?.source ?? .unrecognized)
             case .thermal:
@@ -183,16 +179,6 @@ struct ThermalCamera: View {
             let adjusted = FusionRenderer.adjusted(image, brightness: look.brightness, contrast: look.contrast, zoom: zoom)
             return FusionRenderer.annotated(adjusted, with: annotations)
         }
-    }
-
-    private struct AlignmentRequest: Equatable {
-        let preview: UUID?
-        let seeds: [FusionCalibration]
-        let orientation: ThermalOrientation
-        let focus: CGPoint?
-        let grayPolarity: Float
-        let thermalInput: ThermalInputPalette
-        let calibratedRange: FusionDistanceProfile?
     }
 
     private struct LagRequest: Equatable {
@@ -234,24 +220,9 @@ struct ThermalCamera: View {
         let reference = savedCalibrationFlip ?? mountReferenceFlip
         return reference == nil || reference == currentFlip ? calibration : nil
     }
-    private var preferringNearMount: Bool { mountDistance == .near && mount != nil }
-    private var preferredFits: [FusionCalibration] {
-        if let profile = applicableProfile {
-            return mountDistance == .near ? [profile.near.fit, profile.far.fit] : [profile.far.fit, profile.near.fit]
-        }
-        return (preferringNearMount ? [mount, savedFit] : [savedFit, mount]).compactMap { $0 }
-    }
-
     private var applicableProfile: FusionDistanceProfile? {
         guard let distanceProfile, savedFit == distanceProfile.far.fit else { return nil }
         return distanceProfile
-    }
-    private var alignmentRequest: AlignmentRequest? {
-        guard wantsFusion, temperatureRequest == nil, automaticAlignment,
-              !deviceControls.geometryUnconfirmed else { return nil }
-        return AlignmentRequest(preview: session.previewRequest, seeds: preferredFits, orientation: orientation,
-                                focus: alignmentTarget, grayPolarity: deviceControls.grayPolarity, thermalInput: thermalInput,
-                                calibratedRange: applicableProfile)
     }
 
     var body: some View {
@@ -311,13 +282,9 @@ struct ThermalCamera: View {
         .onChange(of: mountDistance) { _, _ in
             resetAlignment()
         }
-        .onChange(of: automaticAlignment) { _, enabled in
-            if !enabled {
-                automaticFit = nil
-                localAlignment = nil
-                alignmentTarget = nil
-                selectingAlignmentTarget = false
-            }
+        .onChange(of: adjustmentCode, initial: true) { _, code in
+            adjustments = FusionManualAdjustments.parse(code)
+            resetAlignment()
         }
         .onChange(of: mode) { _, _ in
             output = nil
@@ -325,10 +292,7 @@ struct ThermalCamera: View {
             clearTemperatureMap()
         }
         .onChange(of: calibrating) { _, enabled in
-            if enabled {
-                clearTemperatureMap()
-                selectingAlignmentTarget = false
-            }
+            if enabled { clearTemperatureMap() }
         }
         .onChange(of: colorStrength, initial: true) { _, value in appliedColorStrength = Float(value) }
         .onChange(of: colorStyle, initial: true) { _, value in appliedColorStyle = value }
@@ -341,9 +305,6 @@ struct ThermalCamera: View {
         }
         .task(id: presentingLive ? mode : nil) {
             if presentingLive { await presentFrames() } else { output = nil }
-        }
-        .task(id: alignmentRequest) {
-            if let request = alignmentRequest { await trackAlignment(request) }
         }
         .task(id: lagRequest) {
             if let request = lagRequest { await trackLag(request) }
@@ -388,11 +349,7 @@ struct ThermalCamera: View {
             if let map = temperatureMap {
                 temperatureViewfinder(map)
             } else if let frame = currentOutput(now, maxAge: Self.viewfinderHold) {
-                if selectingAlignmentTarget, frame.mode == .fused, let geometry = lastGeometry {
-                    alignmentTargetView(frame, geometry: geometry)
-                } else {
-                    processedView(frame, now: now)
-                }
+                processedView(frame, now: now)
             } else if active, mode == .fused, let thermal = recentThermal(now) {
                 ThermalImageSurface(image: thermal.image, orientation: orientation)
                     .accessibilityLabel("正在等待同步的纯热像")
@@ -470,18 +427,11 @@ struct ThermalCamera: View {
 
     @ViewBuilder
     private func temperatureBadges(_ now: ContinuousClock.Instant) -> some View {
-        if active, mode != .rear, mode != .thermal || deviceControls.channel?.status == 0, showCenterTemperature || markHotspot,
-           currentOutput(now)?.annotations.isEmpty != false {
-            let current = recentReadings(now)
-            let map = temperatureMap?.data
-            let center = map.map { $0.sample(x: $0.width / 2, y: $0.height / 2) } ?? current?.center.map { Float($0) }
-            let maximum = map?.maximum ?? current?.maximum.map { Float($0.celsius) }
+        if active, mode != .rear, currentOutput(now)?.annotations.isEmpty != false {
+            let values = temperatureValues(now)
             VStack(alignment: .trailing, spacing: 4) {
-                if showCenterTemperature {
-                    temperatureBadge("中心温", value: center, identifier: "camera.center-reading")
-                }
-                if markHotspot {
-                    temperatureBadge("最高温", value: maximum, identifier: "camera.maximum-reading")
+                ForEach(values) { reading in
+                    temperatureBadge(reading.title, value: reading.value, identifier: "camera.\(reading.id)-reading")
                 }
             }
             .font(.footnote.monospacedDigit().weight(.semibold))
@@ -490,8 +440,8 @@ struct ThermalCamera: View {
         }
     }
 
-    private func temperatureBadge(_ title: String, value: Float?, identifier: String) -> some View {
-        Text("\(title) \(value.map(celsius) ?? "—")")
+    private func temperatureBadge(_ title: String, value: Float, identifier: String) -> some View {
+        Text("\(title) \(celsius(value))")
             .foregroundStyle(.white)
             .padding(.horizontal, 9).padding(.vertical, 5)
             .background(.black.opacity(0.74), in: Capsule())
@@ -499,34 +449,26 @@ struct ThermalCamera: View {
     }
 
     private func temperatureAnnotations(_ now: ContinuousClock.Instant) -> [String] {
-        guard mode != .rear, mode != .thermal || deviceControls.channel?.status == 0 else { return [] }
-        let current = recentReadings(now)
-        let map = temperatureMap?.data
-        let center = map.map { $0.sample(x: $0.width / 2, y: $0.height / 2) } ?? current?.center.map { Float($0) }
-        let maximum = map?.maximum ?? current?.maximum.map { Float($0.celsius) }
-        return [(showCenterTemperature, "中心温", center), (markHotspot, "最高温", maximum)].compactMap { enabled, title, value in
-            enabled ? "\(title) \(value.map(celsius) ?? "—")" : nil
-        }
+        guard mode != .rear else { return [] }
+        return temperatureValues(now).map { "\($0.title) \(celsius($0.value))" }
     }
 
-    private func alignmentTargetView(_ frame: CameraFrame, geometry: FusionViewGeometry) -> some View {
-        GeometryReader { container in
-            let scale = min(container.size.width / CGFloat(frame.image.width), container.size.height / CGFloat(frame.image.height))
-            let width = CGFloat(frame.image.width) * scale, height = CGFloat(frame.image.height) * scale
-            Image(decorative: frame.image, scale: 1)
-                .resizable().frame(width: width, height: height)
-                .contentShape(Rectangle())
-                .gesture(SpatialTapGesture().onEnded { tap in
-                    guard width > 0, height > 0 else { return }
-                    let crop = geometry.crop
-                    alignmentTarget = CGPoint(x: (crop.minX + tap.location.x * crop.width / width) / Double(geometry.fit.rear.width),
-                                              y: (crop.minY + tap.location.y * crop.height / height) / Double(geometry.fit.rear.height))
-                    automaticAlignment = true
-                    selectingAlignmentTarget = false
-                    session.spatialReport = "空间对齐 · 正在匹配所选目标"
-                })
-                .accessibilityLabel("点选要对准的目标")
-                .position(x: container.size.width / 2, y: container.size.height / 2)
+    private struct TemperatureValue: Identifiable {
+        let id: String
+        let title: String
+        let value: Float
+    }
+
+    private func temperatureValues(_ now: ContinuousClock.Instant) -> [TemperatureValue] {
+        let current = recentReadings(now)
+        let map = temperatureMap?.data ?? (session.phase == .snapshot ? session.capture?.data : nil)
+        let center = map.map { $0.sample(x: $0.width / 2, y: $0.height / 2) } ?? current?.center.map { Float($0) }
+        let maximum = map?.maximum ?? current?.maximum.map { Float($0.celsius) }
+        return [(showCenterTemperature, "center", "中心温", center), (markHotspot, "maximum", "最高温", maximum),
+                (showMinimumTemperature, "minimum", "最低温", map?.minimum),
+                (showAverageTemperature, "average", "平均温", map?.average)].compactMap { enabled, id, title, value in
+            guard enabled, let value else { return nil }
+            return TemperatureValue(id: id, title: title, value: value)
         }
     }
 
@@ -584,13 +526,7 @@ struct ThermalCamera: View {
 
     private func footer(now: ContinuousClock.Instant) -> some View {
         VStack(spacing: 8) {
-            if selectingAlignmentTarget {
-                HStack {
-                    Text("点画面中要对准的主体").frame(maxWidth: .infinity, alignment: .leading)
-                    Button("取消") { selectingAlignmentTarget = false }
-                }
-                .font(.footnote).foregroundStyle(ThermalTheme.muted)
-            } else if let map = temperatureMap {
+            if let map = temperatureMap {
                 temperatureReadout(map)
             } else if temperatureRequest != nil {
                 ProgressView("正在读取温度图，请保持场景和 iPad 静止。")
@@ -759,12 +695,15 @@ struct ThermalCamera: View {
             if settingsPage == .module {
                 ThermalControls(model: deviceControls, deviceReady: session.phase == .live, busy: session.capturing,
                                 recording: media.locked, thermalPreview: session.fusionFrame, orientation: orientation,
+                                previewRequest: session.previewRequest,
                                 onOriginalThermal: {
                     showControls = false
                     showOriginalThermal = true
                     showModuleAnnotations = true
                     uprightOSD = false
                     preferredMode = .thermal
+                }, onDisplaySettings: {
+                    settingsPage = .display
                 }) {
                     showControls = false
                     onDiagnostics()
@@ -826,11 +765,14 @@ struct ThermalCamera: View {
             }
             if mode != .rear {
                 Divider()
-                if mode == .fused || deviceControls.channel?.status == 0 {
-                    Toggle("实测中心温", isOn: $showCenterTemperature).accessibilityIdentifier("camera.center-toggle")
-                    Toggle("实测最高温", isOn: $markHotspot).accessibilityIdentifier("camera.maximum-toggle")
-                    if deviceControls.channel?.status != 0, showCenterTemperature || markHotspot {
-                        Text("模组返回温度数据后可显示数值。").font(.footnote).foregroundStyle(ThermalTheme.muted)
+                Toggle("本机中心温", isOn: $showCenterTemperature).accessibilityIdentifier("camera.center-toggle")
+                Toggle("本机最高温", isOn: $markHotspot).accessibilityIdentifier("camera.maximum-toggle")
+                Toggle("本机最低温", isOn: $showMinimumTemperature).accessibilityIdentifier("camera.minimum-toggle")
+                Toggle("本机平均温", isOn: $showAverageTemperature).accessibilityIdentifier("camera.average-toggle")
+                if showCenterTemperature || markHotspot || showMinimumTemperature || showAverageTemperature {
+                    let snapshotNeeded = showMinimumTemperature || showAverageTemperature || deviceControls.channel?.status != 0
+                    if snapshotNeeded, temperatureMap == nil {
+                        Text("等待实测数据。测温快照提供四项温度。").font(.footnote).foregroundStyle(ThermalTheme.muted)
                     }
                 }
                 Picker("热像方向", selection: $orientation) {
@@ -845,6 +787,14 @@ struct ThermalCamera: View {
                     Toggle("查看模组原始画面", isOn: $showOriginalThermal)
                     Toggle("显示模组原始叠字", isOn: $showModuleAnnotations)
                     Toggle("模组温度叠字横排", isOn: $uprightOSD).disabled(!showModuleAnnotations)
+                } else if mode == .fused {
+                    Button("将模组切为白热", systemImage: "circle.lefthalf.filled") {
+                        if deviceControls.requestWhiteHot() { thermalInput = .whiteHot }
+                        settingsPage = .module
+                        if deviceControls.channel == nil { deviceControls.load() }
+                    }
+                    .buttonStyle(ThermalActionStyle())
+                    .disabled(session.phase != .live || media.locked || session.capturing || deviceControls.operation != nil)
                 }
                 if mode == .fused {
                     Button("抓取融合温度图", systemImage: "thermometer.medium") {
@@ -860,25 +810,14 @@ struct ThermalCamera: View {
 
     private var alignmentSettings: some View {
         VStack(alignment: .leading, spacing: 13) {
-            Toggle("自动微调对齐", isOn: $automaticAlignment)
             Text(session.spatialReport.isEmpty ? "等待同步画面" : session.spatialReport)
                 .font(.footnote.monospacedDigit()).foregroundStyle(ThermalTheme.muted)
             Toggle("13 英寸安装预置", isOn: $useMountPreset)
             if useMountPreset || applicableProfile != nil {
-                Picker("基础校准", selection: $mountDistance) {
-                    ForEach(FusionMountDistance.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                Picker("拍摄距离", selection: $mountDistance) {
+                    ForEach(FusionMountDistance.allCases, id: \.self) { Text($0.shortLabel).tag($0) }
                 }
-                .pickerStyle(.segmented)
-            }
-            Button("优先对齐画面中的主体", systemImage: "viewfinder") {
-                automaticAlignment = true
-                showControls = false
-                selectingAlignmentTarget = true
-            }
-            .buttonStyle(ThermalActionStyle()).disabled(!wantsFusion || lastGeometry == nil)
-            if alignmentTarget != nil {
-                Button("恢复自动选主体", systemImage: "viewfinder.circle") { alignmentTarget = nil }
-                    .buttonStyle(ThermalActionStyle())
+                .pickerStyle(.segmented).disabled(media.locked)
             }
             Button("后摄校准", systemImage: "scope") { showControls = false; onCalibration() }
                 .buttonStyle(ThermalActionStyle()).disabled(media.locked)
@@ -939,15 +878,10 @@ struct ThermalCamera: View {
     }
 
     private func resetAlignment() {
-        inferred = nil
-        automaticFit = nil
-        localAlignment = nil
-        registrationUncertain = false
-        alignmentTarget = nil
-        selectingAlignmentTarget = false
         output = nil
         lastGeometry = nil
         presentedPair = nil
+        session.spatialReport = ""
         clearTemperatureMap()
     }
 
@@ -1012,7 +946,7 @@ struct ThermalCamera: View {
         let rendered = await Task.detached(priority: .userInitiated) {
             guard FusionMotionHistory.isSteady(rear, latest, crop: geometry.crop) else { return (nil as FusionTemperatureMap?, false) }
             return (FusionRenderer.temperatureMap(rear: rear, data: capture.data, fit: geometry.fit,
-                                                 crop: geometry.crop, strength: strength, style: style, warp: geometry.warp), true)
+                                                 crop: geometry.crop, strength: strength, style: style), true)
         }.value
         guard !Task.isCancelled, temperatureRequest == request, wantsFusion else { return }
         guard let map = rendered.0 else {
@@ -1081,51 +1015,32 @@ struct ThermalCamera: View {
         return rearFrames[index]
     }
 
-    private func baseFit(rear: FusionFrame, thermal: FusionFrame) -> FusionCalibration? {
-        guard !deviceControls.geometryUnconfirmed else { return nil }
-        var candidates = preferredFits
-        if let profile = applicableProfile, !profile.matches(rear: rear.size, thermal: thermal.size, cameraID: rear.cameraID) {
-            candidates = [mount].compactMap { $0 }
-        }
-        return candidates.first { $0.matches(rear: rear.size, thermal: thermal.size) } ??
-            inferred.flatMap { $0.matches(rear: rear.size, thermal: thermal.size) ? $0 : nil }
-    }
-
-    private func localRange(rear: FusionFrame, thermal: FusionFrame, base: FusionCalibration) -> FusionRegistrationRange? {
-        let fallback: Float = mountDistance == .near ? 1 : 0
-        if let profile = applicableProfile, profile.matches(rear: rear.size, thermal: thermal.size, cameraID: rear.cameraID) {
-            return FusionRegistrationRange(far: profile.far.fit, near: profile.near.fit, fallbackDepth: fallback)
-        }
-        guard base == mount else { return nil }
-        return FusionRegistrationRange(far: .thirteenInchMount, near: .thirteenInchNearMount, fallbackDepth: fallback)
-    }
-
     private func geometry(rear: FusionFrame, thermal: FusionFrame) -> FusionViewGeometry? {
-        guard let base = baseFit(rear: rear, thermal: thermal) else { return nil }
-        let adjusted = base
-        let previous = lastGeometry?.base == adjusted ? lastGeometry?.coverage : nil
-        if automaticAlignment, let range = localRange(rear: rear, thermal: thermal, base: base),
-           let crop = FusionCrop.fitted(to: range, retaining: lastGeometry?.warp?.range == range ? previous : nil) {
-            let warp = localAlignment.flatMap { $0.range == range ? $0 : nil } ?? FusionLocalMap(range: range)
-            let reference = applicableProfile?.far.fit == range.far ? "双距离校准" : "13 英寸双距离预置"
-            let source = "\(reference) · \(warp.confidentRegions) 区共同轮廓"
-            return FusionViewGeometry(base: base, fit: base, coverage: crop,
-                                      crop: FusionCrop.zoomed(crop, by: appliedLook.zoom), source: source, warp: warp)
-        }
-        if let automaticFit, automaticFit.matches(rear: rear.size, thermal: thermal.size),
-           let crop = FusionCrop.fitted(to: automaticFit, retaining: previous) {
-            return FusionViewGeometry(base: adjusted, fit: automaticFit, coverage: crop,
-                                      crop: FusionCrop.zoomed(crop, by: appliedLook.zoom),
-                                      source: registrationUncertain ? "沿用最近对齐" : "自动微调")
-        }
-        guard let crop = FusionCrop.fitted(to: adjusted, retaining: previous) else { return nil }
-        let source = if applicableProfile != nil && preferredFits.contains(base) { "双距离校准 · \(mountDistance.shortLabel)" }
-                     else if base == mount { "13 英寸预置 · \(mountDistance.shortLabel)" }
-                     else if base == savedFit { "已保存校准" }
-                     else { "自动估计" }
-        let description = registrationUncertain ? "\(source) · 共同轮廓不足" : source
-        return FusionViewGeometry(base: adjusted, fit: adjusted, coverage: crop,
-                                  crop: FusionCrop.zoomed(crop, by: appliedLook.zoom), source: description)
+        guard !deviceControls.geometryUnconfirmed else { return nil }
+        let base: FusionCalibration
+        let source: String
+        if let profile = applicableProfile {
+            if profile.matches(rear: rear.size, thermal: thermal.size, cameraID: rear.cameraID) {
+                base = mountDistance.fit(in: profile)
+                source = "手动双距离 · \(mountDistance.shortLabel)"
+            } else if let mount, mount.matches(rear: rear.size, thermal: thermal.size) {
+                base = mount
+                source = "13 英寸手工预置 · \(mountDistance.shortLabel)"
+            } else { return nil }
+        } else if let savedFit, savedFit.matches(rear: rear.size, thermal: thermal.size) {
+            base = savedFit
+            source = "已锁定的标点校准"
+        } else if let mount, mount.matches(rear: rear.size, thermal: thermal.size) {
+            base = mount
+            source = "13 英寸手工预置 · \(mountDistance.shortLabel)"
+        } else { return nil }
+        let correction = adjustments.correction(for: base, cameraID: rear.cameraID)
+        let fit = correction.applied(to: base)
+        let previous = lastGeometry?.fit == fit ? lastGeometry?.coverage : nil
+        guard let coverage = FusionCrop.fitted(to: fit, retaining: previous) else { return nil }
+        let label = correction == FusionAdjustment() ? source : source + " · 微调已锁定"
+        return FusionViewGeometry(base: base, fit: fit, coverage: coverage,
+                                  crop: FusionCrop.zoomed(coverage, by: appliedLook.zoom), source: label)
     }
 
     private func livePair(at now: ContinuousClock.Instant) -> FusionViewPair? {
@@ -1267,66 +1182,6 @@ struct ThermalCamera: View {
                 }
             }
             try? await Task.sleep(for: .milliseconds(22))
-        }
-    }
-
-    private func trackAlignment(_ request: AlignmentRequest) async {
-        var pending: FusionCalibration?
-        var tracker: FusionLocalTracker?
-        var lastThermal: ContinuousClock.Instant?
-        var lastAccepted = ContinuousClock.now
-        while !Task.isCancelled {
-            let now = ContinuousClock.now
-            if let thermal = recentThermal(now), let rear = matchingRear(thermal) {
-                let seed = baseFit(rear: rear, thermal: thermal)
-                if let seed, let range = localRange(rear: rear, thermal: thermal, base: seed),
-                   FusionCrop.fitted(to: range, retaining: lastGeometry?.coverage) != nil {
-                    let residual = abs((thermal.captureTime - rear.captureTime) * 1000 - Double(baseLag))
-                    if thermal.arrival != lastThermal, residual <= 30 {
-                        lastThermal = thermal.arrival
-                        let matches = await Task.detached(priority: .utility) {
-                            FusionLocalRegistration.estimate(rear: rear, thermal: thermal, range: range,
-                                                             input: request.thermalInput, grayPolarity: request.grayPolarity)
-                        }.value
-                        guard !Task.isCancelled, alignmentRequest == request else { return }
-                        if tracker?.map.range != range { tracker = FusionLocalTracker(range: range) }
-                        if let matches { tracker?.observe(matches) }
-                        if tracker?.map != localAlignment { localAlignment = tracker?.map }
-                    }
-                    try? await Task.sleep(for: .milliseconds(160))
-                    continue
-                }
-                let fit = await Task.detached(priority: .utility) {
-                    FusionAutoRegistration.estimate(rear: rear, thermal: thermal, seed: seed,
-                                                    displayAngle: request.orientation, focus: request.focus,
-                                                    grayPolarity: request.grayPolarity, input: request.thermalInput,
-                                                    calibratedRange: request.calibratedRange)
-                }.value?.fit
-                guard !Task.isCancelled, alignmentRequest == request else { return }
-                if let fit {
-                    if let previous = pending, FusionAutoRegistration.fits(previous, fit) {
-                        if seed == nil { inferred = fit }
-                        let corrected = fit != seed ? fit : nil
-                        let belowUpdateThreshold = corrected.flatMap { candidate in
-                            automaticFit.map {
-                                hypot($0.x - candidate.x, $0.y - candidate.y) < 0.0025 &&
-                                    abs($0.scale - candidate.scale) < 0.004 && abs($0.rotation - candidate.rotation) < 0.3
-                            }
-                        } ?? false
-                        if !belowUpdateThreshold, automaticFit != corrected { automaticFit = corrected }
-                        registrationUncertain = false
-                        lastAccepted = .now
-                    }
-                    pending = fit
-                } else {
-                    pending = nil
-                    let missing = lastAccepted.duration(to: now)
-                    if missing >= .seconds(3) { registrationUncertain = true }
-                    if missing >= .seconds(5), request.focus == nil, let seed, let current = automaticFit,
-                       hypot(seed.x - current.x, seed.y - current.y) > 0.025 { automaticFit = nil }
-                }
-            }
-            try? await Task.sleep(for: .milliseconds(520))
         }
     }
 

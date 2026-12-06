@@ -7,6 +7,10 @@
 #include "../Shared/ProbeProtocol.h"
 
 namespace thermalxu {
+constexpr uint8_t LegacyHeaderSize = 3;
+constexpr uint16_t LegacyPacketSize = 512;
+constexpr size_t LegacyBlockCapacity = 47;
+
 enum class Version { incomplete, modern, unrecognized };
 
 inline uint8_t sentinel(size_t index) { return static_cast<uint8_t>(0xa5 ^ (index * 29)); }
@@ -55,6 +59,83 @@ constexpr LegacySetting legacySetting(uint64_t setting) {
     }
 }
 
+struct LegacyBlock {
+    uint8_t group;
+    uint8_t command;
+    uint8_t wireSize;
+    uint8_t offset;
+    uint8_t maximum;
+};
+
+constexpr LegacyBlock legacyBlock(uint64_t setting) {
+    switch (setting) {
+        case TB4117Flip: return {2, 6, 29, 1, 3};
+        case TB4117OverlayMax: return {3, 1, 47, 2, 1};
+        case TB4117OverlayMin: return {3, 1, 47, 3, 1};
+        case TB4117OverlayAverage: return {3, 1, 47, 4, 1};
+        case TB4117OverlayStream: return {3, 1, 47, 31, 1};
+        case TB4117OverlayCenter: return {3, 1, 47, 44, 1};
+        case TB4117StreamCoding: return {3, 5, 2, 1, 255};
+        default: return {};
+    }
+}
+
+inline bool validatedBlock(LegacyBlock field, const uint8_t* bytes, uint16_t size) {
+    if (size != field.wireSize && !(field.group == 3 && field.command == 1 && size == 32)) return false;
+    if (field.offset >= size || bytes[field.offset] > field.maximum) return false;
+    if (field.group != 3 || field.command != 1) return true;
+    // Empty or echoed settings cannot provide the unchanged measurement fields for a write.
+    const auto emissivity = uint32_t(bytes[16]) | (uint32_t(bytes[17]) << 8) |
+        (uint32_t(bytes[18]) << 16) | (uint32_t(bytes[19]) << 24);
+    return 1 <= emissivity && emissivity <= 100 &&
+        bytes[1] <= 1 && bytes[2] <= 1 && bytes[3] <= 1 && bytes[4] <= 1 && bytes[31] <= 1 &&
+        (size == 32 || bytes[44] <= 1);
+}
+
+inline bool editLegacyBlock(LegacyBlock field, const uint8_t* bytes, uint16_t size,
+                            uint64_t value, uint8_t (&packet)[LegacyHeaderSize + LegacyBlockCapacity]) {
+    if (size == 0 || size != field.wireSize || size > LegacyBlockCapacity ||
+        value > field.maximum || !validatedBlock(field, bytes, size)) return false;
+    const uint8_t header[] = {LegacyHeaderSize, 0x88, field.command};
+    memcpy(packet, header, sizeof(header));
+    memcpy(packet + LegacyHeaderSize, bytes, size);
+    packet[LegacyHeaderSize] = 1;
+    packet[LegacyHeaderSize + field.offset] = static_cast<uint8_t>(value);
+    return true;
+}
+
+struct LocalClock {
+    uint16_t year;
+    uint8_t month, day, hour, minute, second;
+};
+
+inline bool validClock(LocalClock clock) {
+    if (clock.year < 2000 || clock.year > 2099 || clock.month < 1 || clock.month > 12 ||
+        clock.hour > 23 || clock.minute > 59 || clock.second > 59) return false;
+    const uint8_t days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    return clock.day >= 1 && clock.day <= days[clock.month - 1] + (clock.month == 2 && clock.year % 4 == 0);
+}
+
+inline bool encodeClock(uint64_t value, uint8_t (&bytes)[10]) {
+    const LocalClock clock = {static_cast<uint16_t>(value), static_cast<uint8_t>(value >> 16),
+        static_cast<uint8_t>(value >> 24), static_cast<uint8_t>(value >> 32), static_cast<uint8_t>(value >> 40),
+        static_cast<uint8_t>(value >> 48)};
+    if (!validClock(clock) || (value >> 56) > 1) return false;
+    const uint8_t wire[] = {static_cast<uint8_t>(clock.year), static_cast<uint8_t>(clock.year >> 8),
+        clock.month, clock.day, clock.hour, clock.minute, clock.second, 0, 0, static_cast<uint8_t>(value >> 56)};
+    memcpy(bytes, wire, sizeof(wire));
+    return true;
+}
+
+template <typename SetCurrent>
+int32_t initializeLegacy(bool& initialized, SetCurrent set) {
+    if (initialized) return 0;
+    uint8_t setup[] = {0, 5};
+    const auto status = set(0x0300, setup, sizeof(setup));
+    initialized = status == 0;
+    return status;
+}
+
 // UHikCamera's Uvc10 path sends the command and its payload in a single SET_CUR.
 // Controls that update a shared settings block require a verified read before writing.
 template <typename SetCurrent>
@@ -62,15 +143,32 @@ int32_t sendLegacySetting(bool& initialized, uint64_t setting, uint64_t value, i
     const auto layout = legacySetting(setting);
     if (layout.size == 0 || value < layout.minimum || value > layout.maximum ||
         (setting == TB4117Palette && !knownPalette(static_cast<uint32_t>(value)))) return invalid;
-    if (!initialized) {
-        uint8_t setup[] = {0, 5};
-        const auto status = set(0x0300, setup, sizeof(setup));
-        if (status != 0) return status;
-        initialized = true;
-    }
+    const auto status = initializeLegacy(initialized, set);
+    if (status != 0) return status;
     uint8_t bytes[27] = {3, layout.operation, layout.command, 1};
     bytes[layout.valueOffset] = static_cast<uint8_t>(value);
     return set(0x0200, bytes, layout.size);
+}
+
+template <typename Request>
+int32_t getLegacy(uint8_t group, uint8_t command, bool channel, uint8_t request, uint8_t* output,
+                  uint16_t capacity, uint16_t& actual, int32_t malformed, Request transfer) {
+    actual = 0;
+    if (capacity == 0 || capacity > LegacyPacketSize - LegacyHeaderSize) return malformed;
+    const uint16_t selector = static_cast<uint16_t>(group) << 8;
+    uint8_t prefix[] = {LegacyHeaderSize, 0, command, 1};
+    const uint16_t sent = channel ? sizeof(prefix) : LegacyHeaderSize;
+    uint16_t transferred = 0;
+    auto status = transfer(0x21, request, selector, prefix, sent, transferred);
+    if (status != 0 || transferred != sent) return status != 0 ? status : malformed;
+    uint8_t response[LegacyPacketSize]{};
+    status = transfer(0xa1, request, selector, response, capacity + LegacyHeaderSize, transferred);
+    if (status != 0) return status;
+    if (transferred <= LegacyHeaderSize || transferred > capacity + LegacyHeaderSize ||
+        response[0] != LegacyHeaderSize || response[2] != command) return malformed;
+    actual = transferred - LegacyHeaderSize;
+    memcpy(output, response + LegacyHeaderSize, actual);
+    return 0;
 }
 
 }
