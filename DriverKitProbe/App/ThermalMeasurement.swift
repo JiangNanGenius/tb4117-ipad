@@ -260,7 +260,7 @@ struct ThermalMeasurement: View {
 
     private func readings(_ snapshot: ThermalSnapshot, statistics: ThermalStatistics?) -> some View {
         let size = FusionImageSize(width: snapshot.width, height: snapshot.height)
-        VStack(alignment: .leading, spacing: 13) {
+        return VStack(alignment: .leading, spacing: 13) {
             HStack {
                 ThermalPanelTitle(title: "温度读数", symbol: "thermometer.medium")
                 Spacer(minLength: 4)
