@@ -143,6 +143,9 @@ fileprivate struct ModuleInfo: Sendable {
 @MainActor
 @Observable
 final class ThermalControlModel {
+    private static let thermalPaletteKey = "tb4117.selectedModulePalette"
+    private static let restorePaletteKey = "tb4117.restoreModulePalette"
+
     struct Notice {
         let text: String
         let isError: Bool
@@ -152,6 +155,8 @@ final class ThermalControlModel {
     fileprivate private(set) var sentValues: [CameraField: Int32] = [:]
     private(set) var operation: String?
     private(set) var notice: Notice?
+    private(set) var loadedSettings = false
+    private(set) var changingPaletteAutomatically = false
     private(set) var flipValue: Int?
     private(set) var geometryUnconfirmed = false
     private(set) var channel: TB4117ChannelDiagnostics?
@@ -161,15 +166,93 @@ final class ThermalControlModel {
     private var lastWriteReport: String?
     private var maintenanceReport: String?
     private var restartFrom: UUID?
+    private var fusionPalette = FusionModulePalette(restore: ThermalControlModel.savedPalette(ThermalControlModel.restorePaletteKey))
+    private var paletteContext: FusionModulePalette.Context?
+    private var paletteRequestsSuspended = false
+    private var automaticPaletteFailure: String?
     @ObservationIgnored private var generation = UUID()
 
     var offersWriteOnlyControls: Bool { Self.offersWriteOnlyControls(channel) }
 
-    func requestWhiteHot() -> Bool {
-        guard operation == nil, let palette = values[.palette], palette.status == 0,
-              palette.writable != 0, palette.transport != 0 else { return false }
-        write(.palette, value: 1)
-        return true
+    var automaticPaletteStatus: String {
+        if let automaticPaletteFailure { return automaticPaletteFailure }
+        if changingPaletteAutomatically { return "正在切换模组调色板…" }
+        if let accepted = fusionPalette.accepted, accepted.preview == paletteContext?.preview,
+           accepted.palette == FusionModulePalette.whiteHot {
+            return accepted.readBack ? "模组已读回白热" : "已发送白热命令"
+        }
+        return "进入融合时自动切换模组白热。"
+    }
+
+    var canRetryAutomaticPalette: Bool {
+        paletteContext?.view == .fusion && automaticPaletteFailure != nil && operation == nil && !paletteRequestsSuspended
+    }
+
+    func followCameraPalette(_ context: FusionModulePalette.Context?, suspended: Bool) {
+        if paletteContext != context { automaticPaletteFailure = nil }
+        paletteContext = context
+        paletteRequestsSuspended = suspended
+        reconcileCameraPalette()
+    }
+
+    func retryAutomaticPalette() {
+        guard canRetryAutomaticPalette else { return }
+        automaticPaletteFailure = nil
+        reconcileCameraPalette(retryProbe: true)
+    }
+
+    func inputPalette(for preview: UUID?, arrival: ContinuousClock.Instant) -> ThermalInputPalette? {
+        fusionPalette.input(for: preview, arrival: arrival)
+    }
+
+    private static func savedPalette(_ key: String) -> Int32? {
+        FusionModulePalette.known(Int32(exactly: UserDefaults.standard.integer(forKey: key)))
+    }
+
+    private func persistPaletteRestoration() {
+        if let restore = fusionPalette.restore {
+            UserDefaults.standard.set(Int(restore), forKey: Self.restorePaletteKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: Self.restorePaletteKey)
+        }
+    }
+
+    private func reconcileCameraPalette(retryProbe: Bool = false) {
+        guard operation == nil, !paletteRequestsSuspended, automaticPaletteFailure == nil, let context = paletteContext else { return }
+        let read = values[.palette]
+        let current = read.flatMap { $0.status == 0 && $0.stage == UInt32(TB4117ControlComplete) ?
+            FusionModulePalette.known($0.value) : nil }
+        let preferred = Self.savedPalette(Self.thermalPaletteKey)
+        guard let command = fusionPalette.command(for: context, current: current, preferred: preferred) else { return }
+        if let read, read.status == 0, read.writable != 0, read.transport != 0 {
+            write(.palette, value: command.palette, automatic: command)
+        } else {
+            prepareCameraPalette(context, retry: retryProbe)
+        }
+    }
+
+    private func prepareCameraPalette(_ context: FusionModulePalette.Context, retry: Bool) {
+        changingPaletteAutomatically = true
+        perform("正在识别模组调色板…") {
+            var connection: UInt32 = 0
+            let driver = TB4117Connect(&connection)
+            defer { TB4117Close(connection) }
+            guard driver.hostStatus == 0 else {
+                return (Self.channelError(driver.hostStatus), Self.connectionError(driver.hostStatus), [String]())
+            }
+            let route = await Self.probeChannel(connection, retry: retry)
+            let palette = route.status == 0 || Self.offersWriteOnlyControls(route)
+                ? await Self.request(connection, field: .palette) : Self.connectionError(route.status)
+            return (route, palette, Self.controlAttempts(connection))
+        } complete: { route, palette, attempts in
+            self.changingPaletteAutomatically = false
+            self.channel = route
+            self.channelAttempts = attempts
+            self.store(.palette, palette)
+            if self.paletteContext == context, palette.status != 0 || palette.writable == 0 || palette.transport == 0 {
+                self.automaticPaletteFailure = palette.status == 0 ? "这台模组未提供可写的调色板。" : Self.describe(.palette, palette)
+            }
+        }
     }
 
     private nonisolated static func offersWriteOnlyControls(_ channel: TB4117ChannelDiagnostics?) -> Bool {
@@ -179,11 +262,11 @@ final class ThermalControlModel {
     var grayPolarity: Float {
         guard let palette = values[.palette], palette.status == 0,
               palette.writable != UInt32(TB4117WriteOnly), palette.stage != UInt32(TB4117ControlSent) else { return 0 }
-        return palette.value == 1 ? 1 : (palette.value == 2 ? -1 : 0)
+        return palette.value == FusionModulePalette.whiteHot ? 1 : (palette.value == FusionModulePalette.blackHot ? -1 : 0)
     }
 
     var report: String {
-        guard let channel else { return maintenanceReport ?? "模组控制 · 等待手动读取" }
+        guard let channel else { return maintenanceReport ?? "模组控制 · 等待初始化" }
         if channel.stage == UInt32(TB4117SnapshotLegacy) {
             return "模组控制 · 请拔插 TB‑4117 以加载新版驱动"
         }
@@ -216,6 +299,7 @@ final class ThermalControlModel {
             values[field].map { Self.describe(field, $0) }
         })
         if let lastWriteReport { lines.append(lastWriteReport) }
+        if let automaticPaletteFailure { lines.append("自动切换调色板 · \(automaticPaletteFailure)") }
         if let maintenanceReport { lines.append(maintenanceReport) }
         return lines.joined(separator: "\n")
     }
@@ -225,6 +309,10 @@ final class ThermalControlModel {
         values = [:]
         sentValues = [:]
         operation = nil
+        loadedSettings = false
+        changingPaletteAutomatically = false
+        paletteContext = nil
+        automaticPaletteFailure = nil
         if restartFrom == nil { notice = nil; maintenanceReport = nil }
         flipValue = nil
         geometryUnconfirmed = false
@@ -260,6 +348,7 @@ final class ThermalControlModel {
             let attempts = probe.flags & UInt32(TB4117ChannelWireDetails) != 0 ? Self.controlAttempts(connection) : []
             return (probe, readings, attempts)
         } complete: { probe, readings, attempts in
+            self.loadedSettings = true
             self.channel = probe
             self.channelAttempts = attempts
             self.values.removeAll()
@@ -406,11 +495,12 @@ final class ThermalControlModel {
         return date
     }
 
-    fileprivate func write(_ field: CameraField, value: Int32) {
+    fileprivate func write(_ field: CameraField, value: Int32, preview: UUID? = nil, automatic: FusionModulePalette.Command? = nil) {
         guard operation == nil, let read = values[field], read.status == 0,
               read.writable != 0, read.transport != 0 else { return }
         let transport = read.transport
         let previousGeometryUncertainty = geometryUnconfirmed
+        if automatic != nil { changingPaletteAutomatically = true }
         if field == .flip { geometryUnconfirmed = true }
         perform("正在写入\(field.title)…") {
             var connection: UInt32 = 0
@@ -444,8 +534,23 @@ final class ThermalControlModel {
             } else if field == .flip, result.stage < UInt32(TB4117ControlWrite) {
                 self.geometryUnconfirmed = previousGeometryUncertainty
             }
-            self.lastWriteReport = "最近操作 · 请求值 \(value) · \(Self.describe(field, result))"
-            self.notice = Notice(text: sent ? "\(field.title)命令已发送，请观察原始热像。" : success
+            if let automatic {
+                self.changingPaletteAutomatically = false
+                if success {
+                    self.fusionPalette.accept(automatic, readBack: !sent, at: .now)
+                    self.persistPaletteRestoration()
+                } else if self.paletteContext == automatic.context {
+                    self.automaticPaletteFailure = Self.describe(field, result)
+                }
+            } else if field == .palette, success, let preview, FusionModulePalette.known(value) != nil {
+                UserDefaults.standard.set(Int(value), forKey: Self.thermalPaletteKey)
+                self.fusionPalette.acceptSelection(value, preview: preview, readBack: !sent, at: .now)
+                self.persistPaletteRestoration()
+                self.automaticPaletteFailure = nil
+            }
+            let origin = automatic.map { $0.context.view == .fusion ? "融合自动切换" : "热像自动恢复" } ?? "最近操作"
+            self.lastWriteReport = "\(origin) · 请求值 \(value) · \(Self.describe(field, result))"
+            self.notice = Notice(text: sent ? "\(field.title)命令已发送" : success
                 ? "\(field.title)已写入并读回" : Self.describe(field, result), isError: !success)
         }
     }
@@ -471,6 +576,7 @@ final class ThermalControlModel {
             guard generation == current else { return }
             complete(result)
             operation = nil
+            reconcileCameraPalette()
         }
     }
 
@@ -493,11 +599,12 @@ final class ThermalControlModel {
         return result
     }
 
-    private nonisolated static func probeChannel(_ connection: UInt32) async -> TB4117ChannelDiagnostics {
-        let result = TB4117CheckThermalChannel(connection, 1)
+    private nonisolated static func probeChannel(_ connection: UInt32, retry: Bool = true) async -> TB4117ChannelDiagnostics {
+        let retryFlag: UInt32 = retry ? 1 : 0
+        let result = TB4117CheckThermalChannel(connection, retryFlag)
         guard result.status == 0xE00002D5 else { return result }
         try? await Task.sleep(for: .milliseconds(100))
-        return TB4117CheckThermalChannel(connection, 1)
+        return TB4117CheckThermalChannel(connection, retryFlag)
     }
 
     private nonisolated static func controlAttempts(_ connection: UInt32) -> [String] {
@@ -586,6 +693,7 @@ struct ThermalControls: View {
     let deviceReady: Bool
     let busy: Bool
     let recording: Bool
+    let allowManualPalette: Bool
     let thermalPreview: FusionFrame?
     let orientation: ThermalOrientation
     let previewRequest: UUID?
@@ -631,6 +739,9 @@ struct ThermalControls: View {
         .padding(18)
         .frame(idealWidth: 410, minHeight: 300, idealHeight: 475)
         .background(ThermalTheme.canvas)
+        .task(id: canEdit && !model.loadedSettings) {
+            if canEdit, !model.loadedSettings { model.load() }
+        }
         .scrollDismissesKeyboard(.interactively)
         .confirmationDialog("确认模组操作", isPresented: Binding(
             get: { maintenanceConfirmation != nil },
@@ -779,7 +890,10 @@ struct ThermalControls: View {
 
     @ViewBuilder
     private var palette: some View {
-        if let read = editable(.palette) {
+        if !allowManualPalette {
+            LabeledContent("模组伪彩", value: model.automaticPaletteStatus)
+                .font(.subheadline)
+        } else if let read = editable(.palette) {
             let writeOnly = read.writable == UInt32(TB4117WriteOnly)
             let sent = model.sentValues[.palette]
             let choices = PaletteOption.all.filter { Int32($0.id) >= read.minimum && Int32($0.id) <= read.maximum }
@@ -795,7 +909,7 @@ struct ThermalControls: View {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 88), spacing: 7)], spacing: 7) {
                     ForEach(choices) { entry in
                         let confirmed = !writeOnly && read.value == Int32(entry.id)
-                        Button { model.write(.palette, value: Int32(entry.id)) } label: {
+                        Button { model.write(.palette, value: Int32(entry.id), preview: previewRequest) } label: {
                             HStack(spacing: 5) {
                                 Capsule().fill(.linearGradient(colors: entry.colors.map { Color($0) },
                                                                startPoint: .leading, endPoint: .trailing))

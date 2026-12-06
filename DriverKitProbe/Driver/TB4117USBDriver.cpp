@@ -1295,7 +1295,8 @@ kern_return_t legacyCameraSetting(TB4117USBDriver_IVars* state, uint64_t setting
     };
     if (request == TB4117_LEGACY_READ_CURRENT) return readImageValue();
     const bool confirmed = (state->legacyImageAvailable & imageBit) != 0;
-    if (confirmed) {
+    const bool sendPalette = setting == TB4117Palette && request != UINT64_MAX;
+    if (confirmed && !sendPalette) {
         out[TB4117ControlValue] = state->legacyImageValues[setting];
         out[TB4117ControlWritable] = 1;
         out[TB4117ControlStage] = TB4117ControlComplete;
@@ -1315,7 +1316,10 @@ kern_return_t legacyCameraSetting(TB4117USBDriver_IVars* state, uint64_t setting
     const auto status = thermalxu::sendLegacySetting(state->legacyControlsInitialized, setting, request,
                                                      kIOReturnBadArgument, send);
     if (status != kIOReturnSuccess) return status;
-    if (confirmed) {
+    if (sendPalette) {
+        // The legacy palette setter can change the video while its getter returns a stale value.
+        state->legacyImageAvailable &= ~imageBit;
+    } else if (confirmed) {
         const auto readback = readImageValue();
         if (readback == kIOReturnSuccess) {
             if (out[TB4117ControlValue] == request) return kIOReturnSuccess;

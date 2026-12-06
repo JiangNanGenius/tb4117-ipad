@@ -9,8 +9,7 @@ struct ThermalAlignment: View {
     let uprightOSD: Bool
     let hardwareFlip: Int?
     let running: Bool
-    let thermalInput: ThermalInputPalette
-    let grayPolarity: Float
+    let interpretThermalInput: (ContinuousClock.Instant) -> (ThermalInputPalette, Float)
     let pair: FusionViewPair?
     let processed: CameraFrame?
     let latestRear: FusionFrame?
@@ -512,7 +511,8 @@ struct ThermalAlignment: View {
             return
         }
         let crop = FusionCrop.zoomed(overlap, by: zoom)
-        let color = style, amount = Float(strength), input = thermalInput, polarity = grayPolarity
+        let color = style, amount = Float(strength)
+        let (input, polarity) = interpretThermalInput(frozen.thermal.arrival)
         let image = await Task.detached(priority: .userInitiated) {
             if request.comparison {
                 return FusionRenderer.registrationPreview(rear: frozen.rear, thermal: frozen.thermal, calibration: request.fit, crop: crop)

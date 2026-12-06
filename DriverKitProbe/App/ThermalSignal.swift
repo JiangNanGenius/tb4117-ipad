@@ -13,6 +13,75 @@ enum ThermalInputPalette: Int, CaseIterable, Sendable {
     }
 }
 
+struct FusionModulePalette {
+    static let whiteHot: Int32 = 1
+    static let blackHot: Int32 = 2
+
+    enum View: Equatable { case fusion, thermal }
+
+    struct Context: Equatable {
+        let preview: UUID
+        let view: View
+    }
+
+    struct Command: Equatable {
+        let context: Context
+        let palette: Int32
+        let restore: Int32?
+    }
+
+    struct Accepted {
+        let preview: UUID
+        let palette: Int32
+        let readBack: Bool
+        let settledAt: ContinuousClock.Instant
+    }
+
+    private(set) var accepted: Accepted?
+    private(set) var restore: Int32?
+
+    init(restore: Int32? = nil) {
+        self.restore = Self.known(restore)
+    }
+
+    static func known(_ value: Int32?) -> Int32? {
+        guard let value, value == whiteHot || value == blackHot || (10...22).contains(value) else { return nil }
+        return value
+    }
+
+    func command(for context: Context, current: Int32?, preferred: Int32?) -> Command? {
+        switch context.view {
+        case .fusion:
+            if accepted?.preview == context.preview, accepted?.palette == Self.whiteHot { return nil }
+            let previous = restore ?? Self.known(current) ?? Self.known(preferred)
+            return Command(context: context, palette: Self.whiteHot, restore: previous == Self.whiteHot ? nil : previous)
+        case .thermal:
+            guard let restore else { return nil }
+            return Command(context: context, palette: restore, restore: nil)
+        }
+    }
+
+    mutating func accept(_ command: Command, readBack: Bool, at time: ContinuousClock.Instant) {
+        acceptSelection(command.palette, preview: command.context.preview, readBack: readBack, at: time)
+        restore = command.restore
+    }
+
+    mutating func acceptSelection(_ palette: Int32, preview: UUID, readBack: Bool, at time: ContinuousClock.Instant) {
+        accepted = Accepted(preview: preview, palette: palette, readBack: readBack, settledAt: time.advanced(by: .milliseconds(180)))
+        restore = nil
+    }
+
+    func input(for preview: UUID?, arrival: ContinuousClock.Instant) -> ThermalInputPalette? {
+        guard let accepted, accepted.preview == preview else { return nil }
+        guard arrival >= accepted.settledAt else { return .automatic }
+        switch accepted.palette {
+        case Self.whiteHot: return .whiteHot
+        case Self.blackHot: return .blackHot
+        default: return .automatic
+        }
+    }
+}
+
 struct ThermalSignal: Sendable {
     enum Source: String, Sendable {
         case iron = "JPEG 铁红／蓝紫 · 相对热强度"
@@ -82,7 +151,7 @@ struct ThermalSignal: Sendable {
         case .iron: 0
         case .automatic: grayPolarity
         }
-        // A grayscale JPEG alone cannot tell us which end is hot. Require the input setting or device readback.
+        // A grayscale JPEG alone cannot tell us which end is hot. Use the active palette interpretation.
         if nearlyGray, polarity != 0 {
             var levels = [UInt8](repeating: 0, count: count)
             var valid = levels

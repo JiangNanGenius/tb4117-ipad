@@ -51,6 +51,7 @@ struct ThermalWorkspace: View {
     @AppStorage("tb4117.manualThermalLag") private var manualThermalLag: Int?
     @AppStorage("tb4117.automaticThermalLag") private var cachedThermalLag: Int?
     @AppStorage("tb4117.lastHardwareFlip") private var lastHardwareFlip: Int?
+    @AppStorage("tb4117.fusionViewMode") private var cameraMode: CameraMode = .thermal
     @State private var page: ThermalPage
     @State private var thermalEnabled = true
     @State private var session = ThermalSession()
@@ -81,6 +82,14 @@ struct ThermalWorkspace: View {
         Binding(get: { thermalOrientation }, set: { thermalOrientationCode = $0.rawValue })
     }
 
+    private var paletteContext: FusionModulePalette.Context? {
+        guard page == .camera, thermalEnabled, scenePhase == .active, session.phase == .live,
+              let preview = session.previewRequest, cameraMode != .rear else { return nil }
+        return .init(preview: preview, view: cameraMode == .fused ? .fusion : .thermal)
+    }
+
+    private var paletteSuspended: Bool { session.capturing || media.locked }
+
     init(page: ThermalPage = .camera) {
         _page = State(initialValue: page)
     }
@@ -98,7 +107,8 @@ struct ThermalWorkspace: View {
                 VStack(spacing: 0) {
                     if !sidebar { compactHeader }
                     if page == .camera || page == .alignment {
-                        ThermalCamera(session: session, deviceControls: controls, media: media, orientation: orientationBinding,
+                        ThermalCamera(session: session, deviceControls: controls, media: media, preferredMode: $cameraMode,
+                                      orientation: orientationBinding,
                                       uprightOSD: $uprightOSD, useMountPreset: useMountPreset, running: thermalEnabled,
                                       calibrating: page == .alignment, width: contentWidth, height: geometry.size.height,
                                       onStartThermal: startThermal, onStopThermal: pauseThermal,
@@ -133,6 +143,12 @@ struct ThermalWorkspace: View {
         .tint(ThermalTheme.accent)
         .onChange(of: manualThermalLag, initial: true) { _, value in session.manualFusionLag = value }
         .onChange(of: cachedThermalLag, initial: true) { _, value in session.cachedFusionLag = value }
+        .onChange(of: paletteContext, initial: true) { _, context in
+            controls.followCameraPalette(context, suspended: paletteSuspended)
+        }
+        .onChange(of: paletteSuspended) { _, suspended in
+            controls.followCameraPalette(paletteContext, suspended: suspended)
+        }
         .task(id: session.previewRequest) {
             if let request = session.previewRequest { await session.runPreview(request) }
         }

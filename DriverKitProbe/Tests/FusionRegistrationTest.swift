@@ -16,6 +16,7 @@ struct FusionRegistrationTest {
         verifyManualAlignment(far: far, near: near)
         verifyRearFraming()
         verifyThermalPalettes()
+        verifyAutomaticModulePalette()
         verifyOpticalCalibration(base: far)
         verifyMeasurementStatistics()
         let range = FusionRegistrationRange(far: far, near: near, fallbackDepth: 0)!
@@ -99,6 +100,46 @@ struct FusionRegistrationTest {
         let existing = FusionDistanceProfile(near: stored.near, far: stored.far)
         precondition(FusionDistanceProfile.parse(existing.code!)?.matches(rear: far.rear, thermal: far.thermal, cameraID: "wide") == true)
         print("Stable crop, low texture, temporal confirmation, sensor coordinates and saved calibration passed")
+    }
+
+    private static func verifyAutomaticModulePalette() {
+        let preview = UUID(), reconnected = UUID(), time = ContinuousClock.now
+        let fusion = FusionModulePalette.Context(preview: preview, view: .fusion)
+        let thermal = FusionModulePalette.Context(preview: preview, view: .thermal)
+        var switching = FusionModulePalette()
+        precondition(switching.command(for: thermal, current: nil, preferred: 13) == nil)
+        let writeOnly = switching.command(for: fusion, current: nil, preferred: 13)!
+        precondition(writeOnly.palette == 1 && writeOnly.restore == 13)
+        switching.accept(writeOnly, readBack: false, at: time)
+        precondition(switching.accepted?.readBack == false)
+        precondition(switching.command(for: fusion, current: nil, preferred: 13) == nil)
+        precondition(switching.input(for: preview, arrival: time.advanced(by: .milliseconds(120))) == .automatic)
+        precondition(switching.input(for: preview, arrival: time.advanced(by: .milliseconds(181))) == .whiteHot)
+        precondition(switching.input(for: reconnected, arrival: time.advanced(by: .seconds(1))) == nil)
+
+        let reapply = switching.command(for: .init(preview: reconnected, view: .fusion), current: 1, preferred: nil)!
+        precondition(reapply.palette == 1 && reapply.restore == 13)
+        let restore = switching.command(for: thermal, current: nil, preferred: 13)!
+        precondition(restore.palette == 13 && restore.restore == nil)
+        switching.accept(restore, readBack: false, at: time)
+        precondition(switching.command(for: thermal, current: nil, preferred: 13) == nil)
+        precondition(switching.input(for: preview, arrival: time.advanced(by: .seconds(1))) == .automatic)
+
+        let previousBlack = switching.command(for: fusion, current: 2, preferred: 13)!
+        precondition(previousBlack.restore == 2)
+        switching.accept(previousBlack, readBack: true, at: time)
+        precondition(switching.accepted?.readBack == true)
+        let nextLaunch = FusionModulePalette(restore: switching.restore)
+        precondition(nextLaunch.command(for: .init(preview: reconnected, view: .thermal), current: nil, preferred: nil)?.palette == 2)
+        switching.acceptSelection(2, preview: preview, readBack: false, at: time)
+        precondition(switching.restore == nil && switching.input(for: preview, arrival: time.advanced(by: .seconds(1))) == .blackHot)
+
+        var unknown = FusionModulePalette()
+        let first = unknown.command(for: fusion, current: nil, preferred: 9)!
+        precondition(first.restore == nil)
+        unknown.accept(first, readBack: false, at: time)
+        precondition(unknown.command(for: thermal, current: nil, preferred: nil) == nil)
+        print("Fusion selects white-hot with write-only control, ignores queued frames, and restores the known thermal palette")
     }
 
     private static func verifyOpticalCalibration(base: FusionCalibration) {

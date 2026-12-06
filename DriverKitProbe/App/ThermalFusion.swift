@@ -23,6 +23,7 @@ struct ThermalCamera: View {
     let session: ThermalSession
     let deviceControls: ThermalControlModel
     let media: CameraMedia
+    @Binding var preferredMode: CameraMode
     @Binding var orientation: ThermalOrientation
     @Binding var uprightOSD: Bool
     @Binding var useMountPreset: Bool
@@ -42,7 +43,6 @@ struct ThermalCamera: View {
     @AppStorage("tb4117.fusionCalibration") private var savedCode = ""
     @AppStorage("tb4117.manualFusionAdjustments") private var adjustmentCode = ""
     @AppStorage("tb4117.mountAlignmentDistance") private var mountDistance = FusionMountDistance.room
-    @AppStorage("tb4117.fusionViewMode") private var preferredMode: CameraMode = .thermal
     @AppStorage("tb4117.automaticThermalLag") private var automaticLag: Int?
     @AppStorage("tb4117.manualThermalLag") private var manualLag: Int?
     @AppStorage("tb4117.fusionColorStrength") private var colorStrength = 0.65
@@ -234,7 +234,7 @@ struct ThermalCamera: View {
                 ScrollView {
                     ThermalAlignment(session: session, width: width, height: height, orientation: orientation,
                                      uprightOSD: uprightOSD, hardwareFlip: currentFlip, running: running,
-                                     thermalInput: thermalInput, grayPolarity: deviceControls.grayPolarity,
+                                     interpretThermalInput: interpretThermalInput,
                                      pair: presentedPair, processed: output, latestRear: rearFrames.last,
                                      rearProblem: rearProblem, needsPermission: rearNeedsPermission,
                                      onStartThermal: onStartThermal, onSettings: onSettings,
@@ -666,9 +666,6 @@ struct ThermalCamera: View {
         Button {
             if !showControls, mode == .thermal {
                 settingsPage = .module
-                if session.phase == .live, !session.capturing, !media.locked, deviceControls.channel == nil {
-                    deviceControls.load()
-                }
             }
             showControls.toggle()
         } label: {
@@ -697,6 +694,7 @@ struct ThermalCamera: View {
     }
 
     private func capturableOutput(_ now: ContinuousClock.Instant) -> CameraFrame? {
+        guard mode == .rear || !deviceControls.changingPaletteAutomatically else { return nil }
         guard let frame = currentOutput(now), !needsOriginals(frame) || originalFrames(for: frame) != nil else { return nil }
         return frame
     }
@@ -718,7 +716,8 @@ struct ThermalCamera: View {
             .accessibilityIdentifier("camera.settings-section")
             if settingsPage == .module {
                 ThermalControls(model: deviceControls, deviceReady: session.phase == .live, busy: session.capturing,
-                                recording: media.locked, thermalPreview: session.fusionFrame, orientation: orientation,
+                                recording: media.locked, allowManualPalette: mode != .fused,
+                                thermalPreview: session.fusionFrame, orientation: orientation,
                                 previewRequest: session.previewRequest,
                                 onOriginalThermal: {
                     showControls = false
@@ -769,7 +768,7 @@ struct ThermalCamera: View {
                     settingSlider(appliedColorStyle == .highlight ? "高亮强度" : "融合强度", value: $colorStrength,
                                   range: 0...1, neutral: 0.65)
                 }
-                Picker("热像输入", selection: $thermalInput) {
+                Picker(mode == .fused ? "备用热像输入" : "热像输入", selection: $thermalInput) {
                     ForEach(ThermalInputPalette.allCases, id: \.self) { Text($0.title).tag($0) }
                 }
                 .disabled(temperatureMap != nil || temperatureRequest != nil)
@@ -819,13 +818,13 @@ struct ThermalCamera: View {
                     Toggle("显示模组原始叠字", isOn: $showModuleAnnotations)
                     Toggle("模组温度叠字横排", isOn: $uprightOSD).disabled(!showModuleAnnotations)
                 } else if mode == .fused {
-                    Button("将模组切为白热", systemImage: "circle.lefthalf.filled") {
-                        if deviceControls.requestWhiteHot() { thermalInput = .whiteHot }
-                        settingsPage = .module
-                        if deviceControls.channel == nil { deviceControls.load() }
+                    Label(deviceControls.automaticPaletteStatus, systemImage: "circle.lefthalf.filled")
+                        .font(.footnote).foregroundStyle(ThermalTheme.muted)
+                        .accessibilityIdentifier("camera.automatic-palette")
+                    if deviceControls.canRetryAutomaticPalette {
+                        Button("重试切换白热", systemImage: "arrow.clockwise", action: deviceControls.retryAutomaticPalette)
+                            .buttonStyle(ThermalActionStyle())
                     }
-                    .buttonStyle(ThermalActionStyle())
-                    .disabled(session.phase != .live || media.locked || session.capturing || deviceControls.operation != nil)
                 }
                 if mode == .fused {
                     Button("抓取融合温度图", systemImage: "thermometer.medium") {
@@ -833,7 +832,8 @@ struct ThermalCamera: View {
                         temperatureRequest = UUID()
                     }
                     .buttonStyle(ThermalActionStyle())
-                    .disabled(!wantsFusion || lastGeometry == nil || temperatureRequest != nil || session.capturing || media.locked)
+                    .disabled(!wantsFusion || lastGeometry == nil || temperatureRequest != nil || session.capturing || media.locked ||
+                              deviceControls.operation != nil)
                 }
             }
         }
@@ -1102,6 +1102,13 @@ struct ThermalCamera: View {
                               residualMilliseconds: abs((thermal.captureTime - rear.captureTime) * 1000 - Double(lag)))
     }
 
+    private func interpretThermalInput(at arrival: ContinuousClock.Instant) -> (ThermalInputPalette, Float) {
+        if let input = deviceControls.inputPalette(for: session.previewRequest, arrival: arrival) {
+            return (input, 0)
+        }
+        return (thermalInput, deviceControls.grayPolarity)
+    }
+
     private func work(at now: ContinuousClock.Instant, still: FusionFrame?, pair: FusionViewPair?) -> (Work, RenderKey)? {
         let thermal = recentThermal(now)
         let rear: FusionFrame?
@@ -1127,19 +1134,19 @@ struct ThermalCamera: View {
         }
         let strength = mode == .fused ? appliedColorStrength : 0
         let style = mode == .thermal && appliedColorStyle == .highlight ? .amber : appliedColorStyle
-        let polarity = deviceControls.grayPolarity
+        let (input, polarity) = interpretThermalInput(at: source.arrival)
         let point = markHotspot && mode != .rear ? recentReadings(now)?.maximum : nil
         let annotations = temperatureAnnotations(now)
         let work = Work(rear: rear, thermal: mode == .thermal ? source : pair?.thermal, geometry: geometry, mode: mode,
                         orientation: orientation, flip: thermalPreviewFlip, uprightOSD: uprightOSD, showModuleAnnotations: showModuleAnnotations,
                         hotspot: point, colorStrength: strength,
-                        colorStyle: style, grayPolarity: polarity, thermalInput: thermalInput,
+                        colorStyle: style, grayPolarity: polarity, thermalInput: input,
                         showOriginalThermal: showOriginalThermal, measurement: mode == .thermal && thermal == nil ? session.capture?.data : nil,
                         look: appliedLook, annotations: annotations,
                         live: mode != .thermal || thermal != nil)
         return (work, RenderKey(arrival: source.arrival, geometry: geometry, orientation: orientation, flip: thermalPreviewFlip,
                                 uprightOSD: uprightOSD, showModuleAnnotations: showModuleAnnotations,
-                                colorStrength: strength, colorStyle: style, grayPolarity: polarity, thermalInput: thermalInput,
+                                colorStrength: strength, colorStyle: style, grayPolarity: polarity, thermalInput: input,
                                 showOriginalThermal: showOriginalThermal,
                                 hotspot: point, look: appliedLook, annotations: annotations))
     }
